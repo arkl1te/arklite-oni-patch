@@ -1,7 +1,9 @@
 #!/bin/bash
-# Zips the maps listed in maps.list, each as <Map>.zip, and packs them with notes.md (MAPS.md with
-# the version and the map list) into one Arklite-maps-<version>.zip, the layout of v0.4.0's maps
-# zip: the files at its top, no folder. That zip goes to the latest GitHub release (the one marked
+# Zips the maps listed in maps.list into one Arklite-maps-<version>.zip: their folders at its top
+# (<Map>/level50_Final.dat ..., no zip inside the zip, so unzipping it into CustomLevels installs
+# every map at once) and notes.md (MAPS.md with the version and the map list; Custom Game lists only
+# folders, so it does no harm there). Up to 0.6.0 it held one <Map>.zip per map. That zip goes to
+# the latest GitHub release (the one marked
 # Latest, e.g. v0.5.0), next to its Arklite-<version>.zip, replacing an earlier upload of it:
 #   https://github.com/<repo>/releases/download/v<version>/Arklite-maps-<version>.zip
 # The release's title and notes are never changed.
@@ -42,16 +44,17 @@ done
 python3 -I tools/mapcheck.py "$AE_DATA" "${MAPS[@]/#/$CUSTOMLEVELS/}"
 
 rm -rf dist/maps "dist/$MAPS_ZIP"; mkdir -p dist/maps
+# -X: no extra file attributes; <Map>/... at the top, ready to unzip into CustomLevels.
+(cd "$CUSTOMLEVELS" && zip -qrX "$OLDPWD/dist/$MAPS_ZIP" "${MAPS[@]}")
 list=""
 for m in "${MAPS[@]}"; do
-	# -X: no extra file attributes; the zip holds <Map>/..., ready to unzip into CustomLevels.
-	(cd "$CUSTOMLEVELS" && zip -qrX "$OLDPWD/dist/maps/$m.zip" "$m")
-	size="$(du -k "dist/maps/$m.zip" | cut -f1)"
+	# its packed size in the zip (unzip -Zl: column 6 of each file's line)
+	size="$(unzip -Zl "dist/$MAPS_ZIP" "$m/*" | awk '$1 ~ /^-/ { s += $6 } END { printf "%d", s / 1024 }')"
 	list+="- **$m** ($((size / 1024)).$(( (size % 1024) * 10 / 1024 )) MB)"$'\n'
-	echo "zipped dist/maps/$m.zip"
+	echo "zipped $m"
 done
 awk -v v="$VERSION" -v maps="$list" '{ gsub(/@VERSION@/, v); if ($0 == "@MAPS@") printf "%s", maps; else print }' MAPS.md > dist/maps/notes.md
-(cd dist/maps && zip -qX "../$MAPS_ZIP" ./*.zip notes.md)
+(cd dist/maps && zip -qX "../$MAPS_ZIP" notes.md)
 echo "made dist/$MAPS_ZIP"
 
 if [ $DRY = 1 ]; then echo "dry run: nothing uploaded"; exit 0; fi

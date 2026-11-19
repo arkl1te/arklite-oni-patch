@@ -2,7 +2,7 @@ Custom maps for Oni, made with Catwalk. They need **Arklite @VERSION@ or later**
 
 **Install:** 
 
-1. unzip a map into `Oni/AE/GameDataFolder/CustomLevels/`, so you get `CustomLevels/<Map>/level50_Final.dat`. 
+1. unzip it into `Oni/AE/GameDataFolder/CustomLevels/`, so you get `CustomLevels/<Map>/level50_Final.dat` for each map (or copy just the map folders you want there). 
 
 2. Start Oni and pick the map from **Custom Game** on the main menu. You don't strictly need to download them: when you join a server running one of these maps, the map downloads by itself.
 
