@@ -8,7 +8,7 @@
  *   frame. The tab last open opens first again, for as long as Oni runs.
  *
  *   Display   Resolution, Quality, Gamma (Oni's), HUD Scaling, HUD Centering, Pause Background,
- *             Cursor Scale, Show FPS (more_options.c); Apply (the resolution).
+ *             Cursor Scale, Menu UI Scale (menu_scale.c), Show FPS (more_options.c); Apply (the resolution).
  *   Audio     Sound, Music and Voice Volume (volume.c), Subtitles (Oni's), When Game Pauses.
  *   Gameplay  Difficulty (Oni's); Multiplayer: the Lag-o-meter, the original invisibility shader on
  *             one's own cloaked body (invis.c). (Problem reports stay on: only Arklite.ini's
@@ -108,7 +108,7 @@ enum {
 	ID_HUD = 220, ID_CENTER, ID_PAUSE_BG, ID_FPS, ID_PAUSE_KEEP, ID_PAUSE_THEME, ID_PAUSE_SILENCE, ID_SENS,
 	ID_SENS_FIELD, ID_KEYS, ID_PAD, ID_PAD_INVERT, ID_AIM, ID_LAGOMETER, ID_CLOAK, ID_FMT_JPEG,
 	ID_FMT_PNG, ID_FMT_BMP, ID_SHOT_QUALITY, ID_TEST_BUILD, ID_CURSOR, ID_VERTICAL, ID_DEAD, ID_FINE, ID_SOUTHPAW,
-	ID_PAD_LIST, ID_SKIP_STOCK,
+	ID_PAD_LIST, ID_SKIP_STOCK, ID_MENU_SCALE,
 };
 enum { PAGE_DISPLAY, PAGE_AUDIO, PAGE_GAMEPLAY, PAGE_INPUT, PAGE_CONTROLLER, PAGE_OTHER, PAGES };
 static const char *const g_pageNames[PAGES] = { "Display", "Audio", "Gameplay", "Input", "Controller", "Other" };
@@ -280,7 +280,7 @@ static WMtWindow *item(u32 id) { return g_dialog ? WMrDialog_GetItemByID(g_dialo
 /* ---- Showing the values ------------------------------------------------------------------------ */
 
 enum { V_SOUND, V_MUSIC, V_VOICE, V_QUALITY, V_GAMMA, V_HUD, V_CENTER, V_PAUSE_BG, V_AIM, V_SHOT_QUALITY, V_CURSOR,
-       V_VERTICAL, V_DEAD, V_PAD_STATUS };
+       V_VERTICAL, V_DEAD, V_PAD_STATUS, V_MENU_SCALE };
 
 static void value_text(int slot, const char *text) { if (g_value[slot]) ui_set_text(g_value[slot], text); }
 
@@ -340,6 +340,11 @@ static void show_all(void)
 	value_percent(V_PAUSE_BG, g_cur.mo[MO_PAUSE_BG]);
 	set_slider(ID_CURSOR, (g_cur.mo[MO_CURSOR] - MO_CURSOR_MIN) / MO_CURSOR_STEP);
 	value_percent(V_CURSOR, g_cur.mo[MO_CURSOR]);
+	{   /* (a setting above what this resolution fits shows, and works, as the most it fits) */
+		int menu = g_cur.mo[MO_MENU_SCALE] < menu_scale_fit() ? g_cur.mo[MO_MENU_SCALE] : menu_scale_fit();
+		set_slider(ID_MENU_SCALE, (menu - 100) / MO_MENU_SCALE_STEP);
+		value_percent(V_MENU_SCALE, menu);
+	}
 	set_check(ID_FPS, g_cur.mo[MO_SHOW_FPS]);
 	set_check(ID_SKIP_STOCK, g_cur.mo[MO_SKIP_STOCK]);
 
@@ -810,7 +815,11 @@ static void build_display(void)
 	slider(ID_PAUSE_BG, ROW_Y(5) + 5, 0, 100, V_PAUSE_BG);
 	label("Cursor Scale:", LABEL_X, ROW_Y(6) + 5, LABEL_W);
 	slider(ID_CURSOR, ROW_Y(6) + 5, 0, (MO_CURSOR_MAX - MO_CURSOR_MIN) / MO_CURSOR_STEP, V_CURSOR);
-	checkbox("Show FPS", ID_FPS, LABEL_X, ROW_Y(7) + 5, CHECK_W);
+	/* Menu UI Scale: 100% up to what fits this resolution (menu_scale.c); greyed out when 100% is all */
+	label("Menu UI Scale:", LABEL_X, ROW_Y(7) + 5, LABEL_W);
+	slider(ID_MENU_SCALE, ROW_Y(7) + 5, 0, (menu_scale_fit() - 100) / MO_MENU_SCALE_STEP, V_MENU_SCALE);
+	if (item(ID_MENU_SCALE)) WMrWindow_SetEnabled(item(ID_MENU_SCALE), menu_scale_fit() > 100);
+	checkbox("Show FPS", ID_FPS, LABEL_X, ROW_Y(8) + 5, CHECK_W);
 	/* Apply: only the resolution waits for it; full size, at the frame's bottom right, just above
 	 * its bottom line (FRAME_Y + FRAME_H - 7) and inside its right one */
 	page_add(ui_add(g_dialog, g_row, g_close, 0, ~0u, "Apply", ID_APPLY, VALUE_X + VALUE_W - BUTTON_W,
@@ -855,7 +864,7 @@ static void build_controller(void)
 	{
 		WMtWindow *diff = WMrDialog_GetItemByID(g_dialog, ID_DIFFICULTY);
 		WMtWindow *pad = diff ? ui_add(g_dialog, g_row, diff, 0, WIN_STYLE(diff) | PMcStyle_NoResize | PMcStyle_BuildAtRuntime,
-		                               "", ID_PAD, CONTROL_X, ROW_Y(0), 120, WIN_H(diff)) : 0;
+		                               "", ID_PAD, CONTROL_X, ROW_Y(0), 112, WIN_H(diff)) : 0;
 		if (pad) {
 			WMrPopupMenu_Reset(pad);
 			for (u32 i = 0; i < 4; i++) {
@@ -867,7 +876,7 @@ static void build_controller(void)
 		}
 		page_add(pad);
 	}
-	g_value[V_PAD_STATUS] = label("", CONTROL_X + 128, ROW_Y(0), VALUE_X + VALUE_W - CONTROL_X - 128);
+	g_value[V_PAD_STATUS] = label("", CONTROL_X + 118, ROW_Y(0), VALUE_X + VALUE_W - CONTROL_X - 118);   /* (110: "Not connected" on one line) */
 	label("Aim speed:", LABEL_X, ROW_Y(1), LABEL_W);
 	slider(ID_AIM, ROW_Y(1), 1, 20, V_AIM);
 	label("Vertical aim:", LABEL_X, ROW_Y(2), LABEL_W);
@@ -1041,7 +1050,7 @@ static void options_init(WMtWindow *dialog)
 	build_other();
 	{
 		static const int ids[] = { ID_SOUND, ID_MUSIC, ID_VOICE, ID_QUALITY, ID_GAMMA, ID_HUD, ID_CENTER, ID_PAUSE_BG,
-		                           ID_SENS, ID_AIM, ID_SHOT_QUALITY, ID_CURSOR, ID_VERTICAL, ID_DEAD };
+		                           ID_SENS, ID_AIM, ID_SHOT_QUALITY, ID_CURSOR, ID_VERTICAL, ID_DEAD, ID_MENU_SCALE };
 		for (u32 i = 0; i < sizeof ids / sizeof ids[0]; i++) g_ourSliders[g_nSliders++] = ids[i];
 	}
 	g_refreshing = 0;
@@ -1142,6 +1151,10 @@ static void note_slider(u32 id)
 	case ID_CURSOR:
 		g_cur.mo[MO_CURSOR] = MO_CURSOR_MIN + clamp(v, 0, (MO_CURSOR_MAX - MO_CURSOR_MIN) / MO_CURSOR_STEP) * MO_CURSOR_STEP;
 		value_percent(V_CURSOR, g_cur.mo[MO_CURSOR]);
+		break;
+	case ID_MENU_SCALE:   /* (menu_scale.c takes it once the button is up) */
+		g_cur.mo[MO_MENU_SCALE] = 100 + clamp(v, 0, (menu_scale_fit() - 100) / MO_MENU_SCALE_STEP) * MO_MENU_SCALE_STEP;
+		value_percent(V_MENU_SCALE, g_cur.mo[MO_MENU_SCALE]);
 		break;
 	case ID_AIM:
 		g_cur.pad.aim = clamp(v, 1, 20);

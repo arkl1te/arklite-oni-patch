@@ -316,6 +316,8 @@ void chat_server(const char *text)
 		bold(m, 0, i);
 	} else if ((i = find(m->line, " left the game")) > 0 && i + 14 == len) {
 		bold(m, 0, i);
+	} else if ((i = find(m->line, " and the server are out of sync")) > 0 && i + 31 == len) {   /* net.c compare_hash */
+		bold(m, 0, i);
 	} else if ((i = find(m->line, " called a vote: ")) > 0) {   /* net.c "Votes" */
 		bold(m, 0, i);
 	} else if (find(m->line, "Vote passed") == 0 || find(m->line, "Vote failed") == 0) {

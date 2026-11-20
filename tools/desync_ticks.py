@@ -42,6 +42,10 @@ def load(path):
     magic, version, tick, n, npl, nchars, img, rec = struct.unpack_from("<8I", data)
     if magic != 0x54444B41 or version != 1 or img != IMG:
         sys.exit(f"{path}: not an Arklite tick-by-tick desync file")
+    # A record holds the inputs of the players' places only (net.c TickRec input[PLS]), but from
+    # 2026-11-15 (spectator places) to 0.6.0 the header gave every netcode place (8): take the
+    # count from the record's size, which is always right.
+    npl = (rec - 24 - 48 - nchars * (8 + IMG)) // 48
     ticks, pos = {}, 32
     for _ in range(n):
         t, s0, s1, nplayers, guessed, nc = struct.unpack_from("<6I", data, pos)

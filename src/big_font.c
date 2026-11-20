@@ -159,6 +159,9 @@ static void *ONI_FC font_private(void *descriptor, void *instance)
 	return TMrTemplate_PrivateData_GetDataPtr(descriptor, instance);
 }
 
+/* A font's private data (its cache texture and cells): ours, or Oni's (menu_text.c) */
+void *big_font_private(void *font) { return font_private(*(void **)0x6b5444, font); }
+
 /* ---- Making a font ------------------------------------------------------------------------- */
 
 /* Windows-1252 0x80..0x9f; 0 where 1252 has no character */
@@ -167,7 +170,7 @@ static const u16 g_cp1252[32] = {
 	0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
 };
 
-static u16 to_unicode(int code)
+u16 big_font_unicode(int code)
 {
 	if (code < 32 || code == 127) return 0;
 	if (code >= 0x80 && code < 0xa0) return g_cp1252[code - 0x80];
@@ -281,7 +284,7 @@ static int make_font(Slot *s, int index, int points, int style, const u8 *header
 	desc = tm.tmDescent;
 	ch = asc + desc;
 	for (int code = 0; code < 256; code++) {
-		u16 wc = to_unicode(code);
+		u16 wc = big_font_unicode(code);
 		SIZE size = { 0, 0 };
 		if (!wc || !GetTextExtentPoint32W(dc, &wc, 1, &size) || size.cx <= 0) continue;
 		adv[code] = (u8)(size.cx < 255 ? size.cx : 255);
@@ -353,7 +356,7 @@ static int make_font(Slot *s, int index, int points, int style, const u8 *header
 	for (int pass = 0; pass < 2; pass++)
 		for (int code = 0; code < 256; code++) {
 			u8 *g = array + code * 0x14;
-			u16 wc = to_unicode(code);
+			u16 wc = big_font_unicode(code);
 			int w = adv[code];
 
 			if ((code >= 32 && code < 127) != !pass) continue;

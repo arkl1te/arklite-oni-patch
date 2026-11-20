@@ -944,6 +944,20 @@ static void col_install(void)
  * CollisionEffect (55) and CreateDecal (58) classes, action +4) passes too. Stock level0: 627
  * of 733 decorative classes, the Daodan glows (super*, murosuper*) among them.
  *
+ * Nor a class whose particles a gameplay particle's emitter watches (decor_watch_scan, at each
+ * network level's start): an emitter with the Distance rate (3, +0x54) emits again once its last
+ * particle is far enough, and while it has none (its data's last_particle) it emits at
+ * once, every 1/6000 s, which splits its parent's update into those steps (P3iCheckEmitter,
+ * P3iEmitParticle: a creation that fails leaves last_particle as it was); an emitter linked to
+ * another's last emission (link type 2-9, +0x50) hands that particle to its own. So whether that
+ * particle exists, and where it went, moves the parent. 2026-11-20 (v0.6.0, three players): the
+ * Super Ball Gun's ball trails w5_sbg_f03 (decorative, off at Low) from a Distance emitter; on a
+ * joiner at Low the trail was refused, the ball ran in 1/6000 s steps, bounced a tick off and hit
+ * a player at tick 773 on the host and 774 on that PC, for 18 and 16 points: DESYNC at tick 780.
+ * A watched class counts as gameplay (it exists on every PC and draws from the tick's stream),
+ * and so does every class that makes one. Only watchers that are gameplay themselves count: a
+ * class that only looks may watch what it likes.
+ *
  * Where the particle code draws for a class, it runs inside one of these, wrapped at every call
  * (Oni.exe; the class decides, and a nested call for another class decides again):
  *   0x455e40 P3rCreateParticle (ECX class, EDX time), 13 calls
@@ -960,6 +974,7 @@ static void col_install(void)
 #define P3cClasses            0x65c520
 #define P3cClassSize          0x98
 #define P3cMaxClasses         0x800
+#define P3gClassCount         (*(u16 *)0x6a8666)
 #define P3_DEF(c)             (*(u8 **)((c) + 0x48))
 #define P3_DEF_DECORATIVE(d)  (*(u32 *)((d) + 4) & 1)
 #define P3_DEF_FLAGS2(d)      (*(u32 *)((d) + 8))
@@ -993,8 +1008,26 @@ static const u32 g_update_calls[] = { 0x45ca5f, 0x45cc48 };
 static u8 *g_decor_def[P3cMaxClasses];
 static u8 g_decor_kind[P3cMaxClasses];
 static u32 g_decor_classes, g_decor_looks;
+static int g_decor_uncounted;              /* decor_watch_scan works classes out: not "used" */
+static int g_decor_level_counts;           /* the counts started over at this network level's start */
+/* per class index: the definition a gameplay particle's emitter watches it for (see the top) */
+static u8 *g_watch_def[P3cMaxClasses];
+#define P3_EMITTER_LINK(e)    (*(const u32 *)((e) + 0x50))
+#define P3_EMITTER_RATE(e)    (*(const u32 *)((e) + 0x54))
+#define P3cEmitterRate_Distance 3
+#define P3cEmitterLink_LastEmission 2      /* 2..9: emitter (link - 2)'s last particle */
+#define P3cEmitterLink_LastEmissionEnd 10
 
 static int decor_looks_only(const u8 *cls, int depth);
+
+/* the index of a particle class pointer, or -1 */
+static int decor_class_index(const u8 *cls)
+{
+	if (!cls || (u32)cls < P3cClasses || (u32)cls >= P3cClasses + P3cMaxClasses * P3cClassSize ||
+	    ((u32)cls - P3cClasses) % P3cClassSize || !P3_DEF(cls))
+		return -1;
+	return (int)(((u32)cls - P3cClasses) / P3cClassSize);
+}
 
 static int decor_makes_ok(const u8 *cls, int depth)
 {
@@ -1012,6 +1045,7 @@ static int decor_looks_only(const u8 *cls, int depth)
 	    ((u32)cls - P3cClasses) % P3cClassSize || !(d = P3_DEF(cls)))
 		return 0;
 	i = ((u32)cls - P3cClasses) / P3cClassSize;
+	if (g_watch_def[i] == d) return 0;   /* a gameplay particle's emitter watches it */
 	if (g_decor_def[i] == d && g_decor_kind[i] != 3) return g_decor_kind[i] == 1;
 	if (g_decor_def[i] == d) return 0;   /* makes itself again higher up: counted as not only looking */
 	if (depth > 16 || !P3_DEF_DECORATIVE(d)) {
@@ -1038,9 +1072,60 @@ static int decor_looks_only(const u8 *cls, int depth)
 	for (u32 k = 0; ok && P3_EMITTERS(d) && k < P3_NUM_EMITTERS(d); k++)
 		ok = decor_makes_ok(*(u8 *const *)(P3_EMITTERS(d) + k * P3cEmitterSize + 0x40), depth);
 	g_decor_kind[i] = ok ? 1 : 2;
-	g_decor_classes++;
-	g_decor_looks += ok;
+	if (!g_decor_uncounted) {
+		g_decor_classes++;
+		g_decor_looks += ok;
+	}
 	return ok;
+}
+
+/* The classes a gameplay particle's emitter watches (see the top): every class's emitters, until
+ * no new one turns up (a class turned gameplay can watch others in turn). Then every class is
+ * worked out again as it's used, and the level's counts start over. Returns how many classes
+ * that would have only looked count as gameplay now; names: the first few. */
+static u32 decor_watch_scan(char *names, u32 size)
+{
+	u32 n = P3gClassCount < P3cMaxClasses ? P3gClassCount : P3cMaxClasses, turned = 0, k = 0;
+	int changed = 1;
+
+	memset(g_watch_def, 0, sizeof g_watch_def);
+	if (size) names[0] = 0;
+	g_decor_uncounted = 1;
+	for (int pass = 0; changed && pass < 16; pass++) {
+		changed = 0;
+		memset(g_decor_def, 0, sizeof g_decor_def);
+		for (u32 i = 0; i < n; i++) {
+			const u8 *cls = (const u8 *)P3cClasses + i * P3cClassSize, *d = P3_DEF(cls), *em;
+			u32 ne;
+			if (!d || !(em = P3_EMITTERS(d)) || !(ne = P3_NUM_EMITTERS(d)) || decor_looks_only(cls, 0)) continue;
+			for (u32 e = 0; e < ne; e++) {
+				const u8 *x = em + e * P3cEmitterSize, *child = 0;
+				u32 link = P3_EMITTER_LINK(x);
+				int j;
+				if (P3_EMITTER_RATE(x) == P3cEmitterRate_Distance) child = *(u8 *const *)(x + 0x40);
+				for (int twice = 0; twice < 2; twice++, child = 0) {
+					if (twice && link >= P3cEmitterLink_LastEmission && link < P3cEmitterLink_LastEmissionEnd &&
+					    link - P3cEmitterLink_LastEmission < ne)
+						child = *(u8 *const *)(em + (link - P3cEmitterLink_LastEmission) * P3cEmitterSize + 0x40);
+					if ((j = decor_class_index(child)) < 0 || g_watch_def[j] == P3_DEF(child)) continue;
+					if (decor_looks_only(child, 0)) {
+						turned++;
+						if (turned <= 3 && k + 70 < size) {
+							fmt(names + k, "%s%.60s", k ? ", " : "", (const char *)child);
+							while (names[k]) k++;
+						}
+					}
+					g_watch_def[j] = P3_DEF(child);
+					changed = 1;
+				}
+			}
+		}
+	}
+	memset(g_decor_def, 0, sizeof g_decor_def);
+	g_decor_uncounted = 0;
+	g_decor_classes = g_decor_looks = 0;
+	g_decor_level_counts = 1;
+	return turned;
 }
 
 /* The wrappers: the class decides while the call runs, then the caller's choice again */
@@ -1216,7 +1301,6 @@ static void decor_install(void)
 #define ONrParticleQuality_Changed 0x508ef0   /* Options: reads the new quality, jumps to P3rChangeDetail */
 #define ONcParticleQuality_ChangedJmp 0x50f115
 #define P3cFlag2_DetailDisable 0x60
-#define P3gClassCount         (*(u16 *)0x6a8666)
 
 static void *g_quality_cb;       /* Oni's callback, while P3rLevelBegin runs */
 static u32 g_quality_pc;         /* this PC's quality (0 High, 1 Medium, 2 Low) */
@@ -1240,6 +1324,7 @@ static u32 particle_level_begin(void)
 	if (!net_active()) {
 		g_quality_same = 0;
 		g_quality_mask = 0;
+		g_decor_level_counts = 0;
 		return P3rLevelBegin();
 	}
 	g_quality_cb = P3gQualityCallback;
@@ -1248,6 +1333,12 @@ static u32 particle_level_begin(void)
 	P3gQualityCallback = g_quality_cb;
 	g_quality_same = 1;
 	g_quality_mask = quality_mask(g_quality_pc);
+	{
+		char watched[256];
+		u32 w = decor_watch_scan(watched, sizeof watched);
+		if (w) log_msg("decorative particles: %u classes that only look are watched by a gameplay particle's emitter, so count as gameplay (%s%s)",
+		               w, watched, w > 3 ? ", ..." : "");
+	}
 	/* the classes this PC's quality used to turn off although they can matter to the game */
 	u32 n = 0, looks = 0;
 	char names[256];
@@ -1447,10 +1538,12 @@ static void glass_install(void)
 	log_msg("glass: in network games a rollback mends the panes it takes back, and every PC breaks a pane into as many shards");
 }
 
-/* Logged once a level: how many classes were worked out so far, and how many only look */
+/* Logged once a level: how many classes were worked out so far (in a network game: since the
+ * level began, decor_watch_scan), and how many only look */
 void lockstep_decor_level_log(void)
 {
-	if (g_decor_classes) log_msg("decorative particles: %u classes used so far, %u of them only look", g_decor_classes, g_decor_looks);
+	if (g_decor_classes) log_msg("decorative particles: %u classes used %s, %u of them only look", g_decor_classes,
+	                              g_decor_level_counts ? "in this level" : "so far", g_decor_looks);
 }
 
 static void local_rng_install(void)

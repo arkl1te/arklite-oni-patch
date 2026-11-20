@@ -73,6 +73,7 @@ Oni's own key bindings to `key_config.txt` (only the lines that changed). The re
 | | `pause_music` | `keep` | `keep` (level music goes on, and fades out over 1.5 s when Quit, New Game, Load Game or Custom Game leaves the level), `theme` (original menu theme) or `silence` |
 | | `show_fps` | 0 | 1: FPS counter in the top right corner, refreshed every 6 frames |
 | | `skip_stock_options` | 0 | 1: Options in the main and pause menus opens Arklite's page at once (Oni's opens hidden and closes with it) |
+| | `menu_scale` | 100 | Menu UI Scale: the menus' size, 100–400% in steps of 25 (Options > More... > Display). Used up to the biggest step at which 640 x 480 fits the screen; a new value takes effect when the mouse button is let go |
 | | `cursor_scale` | 100 | The menus' mouse arrow, 50–400% in steps of 25 (Options > More... > Display), around its tip |
 | | `mouse_sensitivity` | 1.000 | Multiplies the mouse's aiming and turning, 0.001–99.99 (the slider covers 0.10–4.00). Daodan's own `[windows] mousesensitivity` in `daodan.ini` multiplies on top when Daodan reads the mouse (raw input) |
 | `[volume]` | `sound`, `music`, `voice` | Overall Volume | 0–100 each; a missing key starts at your old Overall Volume |
@@ -747,13 +748,16 @@ A joiner's camera, sound, HUD, laser sight and crosshair follow that joiner's ow
 
 The logs (`AE/logs/Arklite_<date>_<time>.log`; `Arklite-join_...` for a joiner started with
 `ARKLITE_JOIN`) say whether the games started the same, and once a second the host and each joiner
-compare the game state. `DESYNC` means the games came apart; the log lists this PC's characters at
+compare the game state. `DESYNC` means the games came apart: those two PCs show "Out of sync with
+another PC" in red, and the host tells every player in the chat ("Name and the server are out of
+sync"), once a session for each player. The log lists this PC's characters at
 that tick, and each PC writes `AE/logs/Arklite-desync-host_<date>_<time>.bin` or `...-join_...`
 (`-join3` for player 3, and so on). `tools/desync_diff.py` compares two of them and prints every
 value that differs. Each PC also writes `Arklite-desyncticks-host_...` / `...-join_...` (about
 16 MB): the last 256 ticks one by one (every character, both random-number seeds and the inputs
 each tick ran with), and `tools/desync_ticks.py` compares the two PCs' files and names the first
-tick and the values where the games split. In a two-player match with input delay, each PC also records the whole game to
+tick and the values where the games split (it reads the files of 0.6.0 and older too, whose header
+gave 8 players a tick where a tick holds 5). In a two-player match with input delay, each PC also records the whole game to
 `AE/Arklite-net-host.akr` or `AE/Arklite-net-join.akr` (a few MB a minute; `record=0` under `[net]`
 turns it off), and `tools/akr_diff.py` compares the two recordings tick by tick and names the first
 tick, value and random-number calls that differ.

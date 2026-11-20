@@ -286,6 +286,8 @@ int WINAPI DllMain(void *instance, u32 reason, void *reserved)
 	mp_board_install();
 	menu_wheel_install();
 	keys_install();   /* (Arklite's keys, before the threads that poll them) */
+	menu_scale_install();
+	menu_text_install();
 	screenshot_install();
 	flare_depth_install();
 	invis_install();

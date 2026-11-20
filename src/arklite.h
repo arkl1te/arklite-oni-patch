@@ -156,7 +156,8 @@ void  more_options_install(void);
 /* The values the Options dialog edits (options.c), indexed by MO_*: HUD Scale (percent), HUD
  * Centering (percent, MO_CENTER_43 for 4:3), Pause Background (percent), Show FPS (0/1), the pause
  * music (PAUSE_MUSIC_*), mouse sensitivity (thousandths) */
-enum { MO_HUD_SCALE, MO_HUD_CENTER, MO_PAUSE_BG, MO_SHOW_FPS, MO_PAUSE_MUSIC, MO_SENS, MO_CURSOR, MO_SKIP_STOCK, MO_COUNT };
+enum { MO_HUD_SCALE, MO_HUD_CENTER, MO_PAUSE_BG, MO_SHOW_FPS, MO_PAUSE_MUSIC, MO_SENS, MO_CURSOR, MO_SKIP_STOCK, MO_MENU_SCALE,
+       MO_COUNT };
 #define MO_HUD_SCALE_MIN  50
 #define MO_HUD_SCALE_MAX  300
 #define MO_HUD_SCALE_STEP 5
@@ -171,6 +172,12 @@ enum { MO_HUD_SCALE, MO_HUD_CENTER, MO_PAUSE_BG, MO_SHOW_FPS, MO_PAUSE_MUSIC, MO
 #define MO_CURSOR_STEP    25
 void  cursor_draw(void *partspec, int x, int y);   /* the menus' arrow at the cursor, scaled (char_menu.c, fx_menu.c) */
 int   mo_skip_stock(void);                 /* Options opens Arklite's page straight away ([options] skip_stock_options) */
+int   menu_scale_percent(void);            /* Menu UI Scale, percent ([options] menu_scale; menu_scale.c) */
+#define MO_MENU_SCALE_STEP 25              /* from 100% up to what fits the screen (menu_scale_fit) */
+#define MO_MENU_SCALE_MAX  400
+void  menu_scale_install(void);            /* menu_scale.c */
+int   menu_scale_fit(void);                /* the biggest Menu UI Scale 640 x 480 fits the screen at, percent */
+void  ONI_FC menu_scale_display(void);     /* WMrDisplay (0x476140), at the scale */
 void  mo_get(int *v);
 void  mo_defaults(int *v);
 void  mo_set(const int *v, int save);      /* in use at once; save: Arklite.ini too */
@@ -260,7 +267,19 @@ int  hud_center_43_step(int step);
 
 void hud_smooth_frame(void);                   /* before the HUD draws at a scale other than 1 */
 u8  *hud_smooth_swap(float scale, u32 *saved); /* the draw's texture, now our resampled copy, or 0 */
+u8  *smooth_swap(float scale, int area, u32 *saved);   /* the same, area: the Area filter (menu_scale.c) */
 void hud_smooth_restore(u8 *texture, u32 saved);
+void smooth_bind(u32 name);                    /* on texture unit 0, as Oni's driver binds; it binds again after */
+void smooth_store_default(void);               /* GL's pixel store at its defaults (Oni leaves its own set)... */
+void smooth_store_restore(void);               /* ...and back */
+
+/* ---- menu_text.c -------------------------------------------------------------------------- */
+
+void menu_text_install(void);
+void menu_text_begin(float scale, float cx, float cy);   /* around a menu frame drawn at a scale */
+void menu_text_end(void);
+typedef u32 (ONI_FC *MenuPrimFn)(const float *, const void *);
+int  menu_text_draw(MenuPrimFn sprite, const float *points, const float *uvs, float scale, float cx, float cy);
 
 /* ---- random_class.c----------------------------------------------------------------------- */
 
@@ -662,6 +681,8 @@ void  big_font_prepare(void);   /* every font texture made (before rollback star
 /* The family to draw with: family itself, or a copy with Tahoma points (plain and bold),
  * big_points and vote_points (bold) appended where family lacks them, made from the system's Tahoma */
 void *big_font_family(void *family, int points, int big_points, int vote_points);
+void *big_font_private(void *font);   /* a font's private data: big_font.c's own, or Oni's */
+u16   big_font_unicode(int code);      /* a byte of Oni's text (Windows-1252) as Unicode, 0: none */
 int  mp_hud_text_width(const char *s, int n);   /* the first n characters (n < 0: all), trailing spaces included */
 int  mp_hud_text_width_plain(const char *s, int n);   /* the same in mp_hud_text_plain's style */
 

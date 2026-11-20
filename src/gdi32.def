@@ -16,3 +16,4 @@ EXPORTS
   SetTextAlign@8
   GetGlyphIndicesW@20
   GetCharWidth32W@16
+  GetGlyphOutlineW@28

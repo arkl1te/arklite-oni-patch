@@ -24,6 +24,7 @@ Arklite's aim is to be the Oni update that never came.
 - **Sound, Music and Voice volume bars**, with all character speech and taunts on Voice.
 - **An FPS counter**, off by default, in Options > More... > Display.
 - **A bigger mouse arrow in the menus**: Cursor Scale in Options > More... > Display, 50% to 400%.
+- **Bigger menus**: Menu UI Scale in Options > More... > Display, in steps of 25%, as big as the screen fits (225% at 1920x1080). Text is drawn in Tahoma at the bigger size, and pictures are resized with the Area filter (as in OBS).
 - **Mouse sensitivity** in Options > More... > Input: a slider from 0.10 to 4.00, and a box beside it for any exact value, higher or lower (1.000 is Oni's own speed).
 - **Mouse wheel in the menus**: it scrolls lists, moves the slider under the cursor and turns the pages of the F1 screen.
 - **Transparent pause menu**, and the level music keeps playing behind it if you like, fading out when you leave.

@@ -16,7 +16,14 @@
  * GL name, size or flags change; all are dropped when the level or the GL context changes.
  * The GL functions come from opengl32.dll, which Oni uses; glActiveTextureARB and
  * glClientActiveTextureARB from Oni's table (*0x560604 +0x568, +0x56c), used when the driver
- * multitextures (*0x560600 +0x584), as the driver does before it binds on unit 0. */
+ * multitextures (*0x560600 +0x584), as the driver does before it binds on unit 0.
+ *
+ * The menus (menu_scale.c, Menu UI Scale) use the same copies with the "Area" filter instead, as
+ * OBS's Area scaling: each copy pixel is the average of the source texels it covers, each weighted
+ * by how much of the pixel it covers. Upscaled, a pixel covers one texel or two, so the picture
+ * stays sharp (200% is each texel doubled exactly) and only the seams between texels are blended
+ * at the scales between. A texture can have a copy for each scale and filter at once (the HUD's
+ * and the menus' are kept apart). */
 #include "arklite.h"
 
 __declspec(dllimport) void * WINAPI VirtualAlloc(void *, u32, u32, u32);
@@ -76,10 +83,11 @@ typedef struct {
 	u32  name, flags;   /* the texture's GL name and flags when the copy was made */
 	u16  width, height;
 	float scale;
+	int  area;          /* the Area filter (the menus'), not Lanczos (the HUD's) */
 	u32  copy;          /* our GL name, 0 if the copy failed */
 } Copy;
 
-static Copy  g_copies[48];
+static Copy  g_copies[128];
 static int   g_copyCount, g_nextEvict;
 static void *g_context;
 static int   g_level = -1;
@@ -179,11 +187,32 @@ static int wrap_index(int i, int n, int clamp)
 	return i < 0 ? i + n : i;
 }
 
-/* Source pixels one output pixel reads: all within the filter's reach of its center */
-static int axis_tap_count(int in, int out)
+/* Source pixels one output pixel reads: all within the filter's reach of its center (Area: the
+ * ones it covers, in / out of them and one more on each side at most) */
+static int axis_tap_count(int in, int out, int area)
 {
 	float stretch = out < in ? (float)in / out : 1.0f;
+	if (area) return (int)stretch + 2;
 	return 2 * (int)(cLobes * stretch) + 4;
+}
+
+/* Area: output o covers source [o / scale, (o + 1) / scale); each texel weighs the length of it
+ * that it covers, over the whole length */
+static int axis_taps_area(int in, int out, int clamp, int *index, float *weight)
+{
+	float scale = (float)out / in, len = 1.0f / scale;
+	int taps = axis_tap_count(in, out, 1);
+
+	for (int o = 0; o < out; o++) {
+		float x0 = o * len, x1 = x0 + len;
+		int first = floor_i(x0);
+		for (int k = 0; k < taps; k++) {
+			float a = (float)(first + k), b = a + 1.0f, lo = a > x0 ? a : x0, hi = b < x1 ? b : x1;
+			index[o * taps + k] = wrap_index(first + k, in, clamp);
+			weight[o * taps + k] = hi > lo ? (hi - lo) / len : 0.0f;
+		}
+	}
+	return taps;
 }
 
 /* For each of out outputs from in inputs: taps source indexes and weights (normalized) */
@@ -191,7 +220,7 @@ static int axis_taps(int in, int out, int clamp, int *index, float *weight)
 {
 	float scale = (float)out / in, stretch = scale < 1.0f ? 1.0f / scale : 1.0f;
 	float support = cLobes * stretch;
-	int taps = axis_tap_count(in, out);
+	int taps = axis_tap_count(in, out, 0);
 
 	for (int o = 0; o < out; o++) {
 		float center = (o + 0.5f) / scale - 0.5f, sum = 0.0f;
@@ -216,9 +245,9 @@ static u8 to_byte(float v)
 }
 
 /* RGBA bytes sw x sh -> dw x dh, alpha premultiplied while filtering */
-static int resample(const u8 *src, int sw, int sh, u8 *dst, int dw, int dh, int clampU, int clampV)
+static int resample(const u8 *src, int sw, int sh, u8 *dst, int dw, int dh, int clampU, int clampV, int area)
 {
-	int tapsX = axis_tap_count(sw, dw), tapsY = axis_tap_count(sh, dh);
+	int tapsX = axis_tap_count(sw, dw, area), tapsY = axis_tap_count(sh, dh, area);
 	int maxTaps = tapsX > tapsY ? tapsX : tapsY;
 	u32 bytes = (u32)(dw + dh) * maxTaps * 8 + (u32)dw * sh * 16;
 	u8 *work = VirtualAlloc(0, bytes, 0x3000, 4);
@@ -231,8 +260,8 @@ static int resample(const u8 *src, int sw, int sh, u8 *dst, int dw, int dh, int 
 	iy = (int *)(wx + dw * maxTaps);
 	wy = (float *)(iy + dh * maxTaps);
 	row = wy + dh * maxTaps;   /* dw x sh premultiplied RGBA */
-	tx = axis_taps(sw, dw, clampU, ix, wx);
-	ty = axis_taps(sh, dh, clampV, iy, wy);
+	tx = area ? axis_taps_area(sw, dw, clampU, ix, wx) : axis_taps(sw, dw, clampU, ix, wx);
+	ty = area ? axis_taps_area(sh, dh, clampV, iy, wy) : axis_taps(sh, dh, clampV, iy, wy);
 
 	for (int y = 0; y < sh; y++) {
 		const u8 *line = src + (u32)y * sw * 4;
@@ -284,8 +313,8 @@ static void drop_all(int deleteCopies)
 	g_copyCount = 0;
 }
 
-/* Our resampled copy of texture for scale s, or 0 */
-static u32 make_copy(u8 *texture, float s)
+/* Our resampled copy of texture for scale s (Lanczos, or Area), or 0 */
+static u32 make_copy(u8 *texture, float s, int area)
 {
 	int gw = 0, gh = 0, dw, dh, clampU, clampV;
 	u8 *src, *dst;
@@ -307,7 +336,7 @@ static u32 make_copy(u8 *texture, float s)
 	gl.GetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, src);
 	clampU = (TXMP_FLAGS(texture) & 0x4) != 0;
 	clampV = (TXMP_FLAGS(texture) & 0x8) != 0;
-	if (gl.GetError() == GL_NO_ERROR && resample(src, gw, gh, dst, dw, dh, clampU, clampV)) {
+	if (gl.GetError() == GL_NO_ERROR && resample(src, gw, gh, dst, dw, dh, clampU, clampV, area)) {
 		gl.GenTextures(1, &copy);
 		bind_unit0(copy);
 		gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -326,29 +355,90 @@ static u32 make_copy(u8 *texture, float s)
 	return copy;
 }
 
-static u32 copy_for(u8 *texture, float s)
+static u32 copy_for(u8 *texture, float s, int area)
 {
 	Copy *c = 0;
 
-	for (int i = 0; i < g_copyCount; i++)
-		if (g_copies[i].texture == texture) { c = &g_copies[i]; break; }
+	for (int i = 0; i < g_copyCount; i++)   /* this texture's copy for this scale and filter */
+		if (g_copies[i].texture == texture && g_copies[i].scale == s && g_copies[i].area == area) { c = &g_copies[i]; break; }
 	if (c && c->name == TXMP_GLNAME(texture) && c->flags == TXMP_FLAGS(texture) &&
-	    c->width == TXMP_WIDTH(texture) && c->height == TXMP_HEIGHT(texture) && c->scale == s)
+	    c->width == TXMP_WIDTH(texture) && c->height == TXMP_HEIGHT(texture))
 		return c->copy;
 	if (c) drop(c, 1);
-	else if (g_copyCount < (int)(sizeof g_copies / sizeof g_copies[0])) c = &g_copies[g_copyCount++];
-	else { c = &g_copies[g_nextEvict]; g_nextEvict = (g_nextEvict + 1) % g_copyCount; drop(c, 1); }
+	for (int i = 0; i < g_copyCount && !c; i++)   /* a dropped copy's place (an upload drops them) */
+		if (!g_copies[i].texture) c = &g_copies[i];
+	if (!c && g_copyCount < (int)(sizeof g_copies / sizeof g_copies[0])) c = &g_copies[g_copyCount++];
+	if (!c) { c = &g_copies[g_nextEvict]; g_nextEvict = (g_nextEvict + 1) % g_copyCount; drop(c, 1); }
 	c->texture = texture;
 	c->name = TXMP_GLNAME(texture);
 	c->flags = TXMP_FLAGS(texture);
 	c->width = TXMP_WIDTH(texture);
 	c->height = TXMP_HEIGHT(texture);
 	c->scale = s;
-	c->copy = make_copy(texture, s);   /* 0 is kept too, so a failure isn't retried every frame */
+	c->area = area;
+	c->copy = make_copy(texture, s, area);   /* 0 is kept too, so a failure isn't retried every frame */
 	return c->copy;
 }
 
-/* ---- For hud_scale.c ------------------------------------------------------------------------ */
+/* ---- Uploads ---------------------------------------------------------------------------------- */
+
+/* Oni writes into some textures as it goes (the font's glyph cache, as text is drawn) and uploads
+ * them again: deleted and made anew, which often gives the same GL name back, so a copy can't tell
+ * by the name. Oni's glTexImage2D and glTexSubImage2D (its table *0x560604, +0x4b4 and +0x4cc, as
+ * its loader 0x40a72a and 0x40a7c6 stores them) come here first: after the upload, the copies of
+ * the texture bound (the one uploaded) are dropped and made again when next drawn. Our own uploads
+ * go to opengl32 straight. The table is checked every frame, in case Oni (or Daodan) fills it again. */
+#define cTableTexImage2D    0x4b4
+#define cTableTexSubImage2D 0x4cc
+#define GL_TEXTURE_BINDING_2D 0x8069
+
+typedef void (WINAPI *TexImageFn)(u32, int, int, int, int, int, u32, u32, const void *);
+static TexImageFn g_oniTexImage2D, g_oniTexSubImage2D;
+
+static void forget_bound(u32 target)
+{
+	int bound = 0;
+	if (target != GL_TEXTURE_2D || !g_copyCount) return;
+	gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	for (int i = 0; i < g_copyCount; i++)
+		if (g_copies[i].texture && g_copies[i].name == (u32)bound) drop(&g_copies[i], 1);
+}
+
+static void WINAPI tex_image_2d(u32 target, int level, int internal, int w, int h, int border, u32 format, u32 type,
+                                const void *pixels)
+{
+	g_oniTexImage2D(target, level, internal, w, h, border, format, type, pixels);
+	forget_bound(target);
+}
+
+static void WINAPI tex_sub_image_2d(u32 target, int level, int x, int y, int w, int h, u32 format, u32 type,
+                                    const void *pixels)
+{
+	g_oniTexSubImage2D(target, level, x, y, w, h, format, type, pixels);
+	forget_bound(target);
+}
+
+static void hook_slot(u32 offset, TexImageFn *original, TexImageFn ours)
+{
+	TexImageFn *slot = (TexImageFn *)(GLgFunctions + offset);
+	if (*slot == ours || !*slot) return;
+	*original = *slot;
+	*slot = ours;
+}
+
+static void hook_uploads(void)
+{
+	if (!GLgFunctions) return;
+	hook_slot(cTableTexImage2D, &g_oniTexImage2D, tex_image_2d);
+	hook_slot(cTableTexSubImage2D, &g_oniTexSubImage2D, tex_sub_image_2d);
+}
+
+/* ---- For hud_scale.c, menu_scale.c and menu_text.c -------------------------------------------- */
+
+/* menu_text.c's uploads: bound on unit 0 as the driver binds, GL's pixel store around them */
+void smooth_bind(u32 name) { bind_unit0(name); }
+void smooth_store_default(void) { pixel_store_default(); }
+void smooth_store_restore(void) { pixel_store_restore(); }
 
 void hud_smooth_frame(void)
 {
@@ -356,6 +446,7 @@ void hud_smooth_frame(void)
 	int level;
 
 	if (!load_gl()) return;
+	hook_uploads();
 	context = gl.GetCurrentContext();
 	level = ONrLevel_GetCurrent();
 	if (context != g_context) drop_all(0);   /* its names went with the old context */
@@ -364,13 +455,16 @@ void hud_smooth_frame(void)
 	g_level = level;
 }
 
-u8 *hud_smooth_swap(float s, u32 *saved)
+u8 *hud_smooth_swap(float s, u32 *saved) { return smooth_swap(s, 0, saved); }
+
+/* The menus' (menu_scale.c): the Area filter */
+u8 *smooth_swap(float s, int area, u32 *saved)
 {
 	u8 *texture = M3gDrawState ? M3gDrawState[4] : 0;
 	u32 copy;
 
 	if (!texture || !gl.ok || !g_context || !TXMP_GLNAME(texture) || TXMP_DIRTY(texture)) return 0;
-	if (!(copy = copy_for(texture, s))) return 0;
+	if (!(copy = copy_for(texture, s, area))) return 0;
 	*saved = TXMP_GLNAME(texture);
 	TXMP_GLNAME(texture) = copy;
 	GLgBound = cNotBound;

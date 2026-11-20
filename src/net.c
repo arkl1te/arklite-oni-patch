@@ -621,6 +621,11 @@ static struct { u32 tick, hash, n, seeds[2]; CharSum chars[MAX_CHARS]; } g_mine[
 static u32 g_published[HASH_SLOTS];      /* rollback: the tick each slot's hash went out for (verified) */
 static u32 g_last_hash_tick, g_last_hash;
 static u32 g_checks, g_bad_checks, g_first_bad;
+/* host: the players it told everyone are out of sync with it, this session (bit per place). The
+ * hashes are compared between the host and each joiner only, so a desync showed on those two PCs
+ * alone: 2026-11-20 (v0.6.0), a dedicated server's third player came apart from it and the other
+ * player, in sync with the server, saw no sign of it for the 3 minutes the match went on. */
+static u32 g_oos_said;
 /* Per hash slot, the full image of each character in use (character, then active data), for
  * the dump written at the first desync: Arklite-desync-host.bin / -join.bin */
 typedef struct { u32 index, pad; u8 img[IMG_SIZE]; } CharImage;
@@ -1289,7 +1294,7 @@ static void tring_capture(u32 ticks)
 static void tring_dump(u32 tick)
 {
 	char name[48], path[MAX_PATH];
-	u32 head[8] = { 0x54444b41 /* "AKDT" */, 1, tick, 0, NPL, TRING_CHARS, IMG_SIZE, sizeof(TickRec) }, w, n = 0;
+	u32 head[8] = { 0x54444b41 /* "AKDT" */, 1, tick, 0, PLS, TRING_CHARS, IMG_SIZE, sizeof(TickRec) }, w, n = 0;   /* (PLS: a record's inputs; NPL until 0.6.0) */
 	HANDLE f;
 
 	if (!g_tring) return;
@@ -1345,6 +1350,10 @@ static void compare_hash(int l, u32 slot)
 			dump_images(slot, tick);
 			tring_dump(tick);
 			report_net(REPORT_DESYNC, g_session, net_local_slot(), tick, g_dump_img, g_dump_ticks, rollback_check_path());
+		}
+		if (g_mode == NET_HOST && l < 32 && !(g_oos_said >> l & 1)) {   /* every player hears of it */
+			g_oos_said |= 1u << l;
+			server_line(mp_name(l), "and the server are out of sync");
 		}
 	}
 }
@@ -3346,7 +3355,7 @@ static void dl_draw(const char *a, const char *b, u32 percent)
 {
 	dl_set(a, b, percent);
 	M3rFrame_Begin(0);
-	WMrDisplay();
+	menu_scale_display();   /* (WMrDisplay at the Menu UI Scale) */
 	M3rFrame_End();
 }
 
@@ -5086,7 +5095,7 @@ static void ONI_FC level_fade_frame(void *splash, u32 edx, float alpha)
 {
 	if (g_cover && g_mode == NET_JOIN && cover_popup()) {
 		M3rFrame_Begin(0);
-		WMrDisplay();
+		menu_scale_display();   /* (WMrDisplay at the Menu UI Scale) */
 		M3rFrame_End();
 		return;
 	}
@@ -6187,6 +6196,7 @@ static void session_begin(u32 level)
 	memset(g_peer_ping, 0xff, sizeof g_peer_ping);
 	g_last_hash_tick = g_last_hash = 0;
 	g_checks = g_bad_checks = g_first_bad = 0;
+	g_oos_said = 0;
 	memset(g_published, 0, sizeof g_published);
 	memset(g_pred, 0, sizeof g_pred);
 	g_absent = 0;
