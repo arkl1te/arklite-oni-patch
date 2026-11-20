@@ -20,7 +20,7 @@ Without Arklite's release in that folder the test build still works; switched of
 
 ## Back to the release
 
-- **Options > More...**: uncheck **Test build**, then restart Oni. Check it again to come back.
+- **Options > More... > Other**: uncheck **Test build**, then restart Oni. Check it again to come back.
 - Or remove the test build: `uninstall-test.bat` (Linux: `./uninstall-test.sh`). It deletes the test
   build with its options, logs and saves; your release is untouched.
 

@@ -1187,11 +1187,19 @@ static void typed(u32 c)
 	else replace(g_cur, g_cur, ins);
 }
 
+/* A key that also sends a character (WM_CHAR): space, digits, letters, the numpad's, punctuation */
+static int types_char(u32 vk)
+{
+	return vk == 0x20 || (vk >= 0x30 && vk <= 0x39) || (vk >= 0x41 && vk <= 0x5a) || (vk >= 0x60 && vk <= 0x6f) ||
+	       (vk >= 0xba && vk <= 0xc0) || (vk >= 0xdb && vk <= 0xdf);
+}
+
 static long WINAPI window_proc(void *hwnd, u32 msg, u32 wp, long lp)
 {
 	if (!g_open) {
-		if (msg == WM_KEYDOWN && wp == VK_RETURN && !(lp & 0x40000000) && allowed() && !dev_mode()) {   /* (developer mode: Enter is its camera key) */
+		if (msg == WM_KEYDOWN && ak_is_wm_key(AK_CHAT, wp) && !(lp & 0x40000000) && allowed() && !dev_mode()) {   /* (developer mode: Enter is its camera key) */
 			open_chat();
+			g_skip_char = types_char(wp);   /* (a letter as the chat key isn't typed) */
 			return 0;
 		}
 		/* developer mode (a test build's network game): T opens the chat, and its letter isn't typed */
@@ -1433,7 +1441,11 @@ void chat_draw(int width, int height)
 		if (x + dx + w > width - x) dx = width - x - w - x;
 		if (dx > 0) x += dx;
 	}
-	if (hint) mp_hud_text_plain(dev_mode() ? "Press T to chat (developer mode: ENTER is its camera key)" : "Press ENTER to chat",
+	char chat_hint[64], key_up[32];
+	str_cpy(key_up, sizeof key_up, ak_text(AK_CHAT));
+	for (char *c = key_up; *c; c++) *c = to_upper(*c);
+	fmt(chat_hint, "Press %s to chat", key_up);
+	if (hint) mp_hud_text_plain(dev_mode() ? "Press T to chat (developer mode: ENTER is its camera key)" : chat_hint,
 	                            x + PAD, hint_y, MP_LEFT, GRAY);
 	else if (g_open) mp_hud_text_plain("ESC: close | ENTER: send", x + PAD, hint_y, MP_LEFT, GRAY);
 

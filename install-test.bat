@@ -10,7 +10,7 @@ rem An AE folder has Oni.exe and AE's binkw32.dll (the Daodan DLL, over 1 MB; On
 rem
 rem The release isn't touched:
 rem   AE\arklite-test\Arklite.dll   this test build
-rem   AE\arklite-test\build.txt     its commit and date (Options > More... shows them)
+rem   AE\arklite-test\build.txt     its commit and date (Options > More... > Other shows them)
 rem   AE\arklite-test\active        Oni runs the test build while this file is there
 rem   AE\arklite-test\Arklite.ini, persist.dat, saves\
 rem                                 its own options and saves: copies of the release's, made the first
@@ -18,7 +18,7 @@ rem                                 time only (a newer test build keeps the test
 rem   AE\realbink.dll               Arklite's loader, a version that can run the test build (it runs
 rem                                 the release as before whenever arklite-test\active isn't there)
 rem   AE\bink_orig.dll              AE's original realbink.dll (Bink), kept as install.bat keeps it
-rem Options > More... switches between the test build and the release (from the next start).
+rem Options > More... > Other switches between the test build and the release (from the next start).
 setlocal EnableExtensions
 set "HERE=%~dp0"
 if "%HERE:~-1%"=="\" set "HERE=%HERE:~0,-1%"
@@ -102,7 +102,7 @@ copy /y "%HERE%\arklite_loader.dll" "%AE%\realbink.dll" >nul || goto denied
 type nul > "%AE%\arklite-test\active" || goto denied
 set /p DESC=<"%HERE%\build.txt"
 echo Arklite test build %DESC% installed into "%AE%\arklite-test".
-echo Start Oni as usual: the bottom of the screen shows the test build. Options ^> More... switches back
+echo Start Oni as usual: the bottom of the screen shows the test build. Options ^> More... ^> Other switches back
 echo to the release; uninstall-test.bat removes the test build and its saves.
 if defined SAME echo The zip was extracted straight into AE, so its Arklite.dll had replaced the release's there.
 if not defined RELEASE echo Note: no Arklite release in "%AE%": switched off, Oni runs without Arklite. install.bat from a release zip puts one beside the test build.

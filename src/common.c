@@ -179,6 +179,70 @@ const char *ini_path(void)
 	return path;
 }
 
+/* A comment line in Arklite.ini under [section] (the section made at the end if it's missing),
+ * once: the file is left alone when it has the comment's text already. Arklite.ini is written key
+ * by key with WritePrivateProfileStringA, which can't write comments, and the profile functions
+ * skip lines that start with ';' and keep them. Called at startup, before any key is read or
+ * written (Wine's profile code keeps a copy of the file). */
+__declspec(dllimport) int WINAPI ReadFile(HANDLE, void *, u32, u32 *, void *);
+void *memcpy(void *, const void *, unsigned);
+
+void ini_comment(const char *section, const char *comment)
+{
+	static char text[65536], out[65536 + 1024];
+	char head[64];
+	u32 got = 0, n = 0, written, len;
+	HANDLE f = CreateFileA(ini_path(), 0x80000000 /* GENERIC_READ */, 3, 0, 3 /* OPEN_EXISTING */, 0x80, 0);
+	const char *at = 0;
+
+	if (f != INVALID_HANDLE_VALUE) {
+		if (!ReadFile(f, text, sizeof text - 1, &got, 0)) got = 0;
+		CloseHandle(f);
+		if (got >= sizeof text - 1) return;   /* (not a file Arklite wrote) */
+	}
+	text[got] = 0;
+	if (str_contains_i(text, comment)) return;
+	fmt(head, "[%s]", section);
+	for (const char *s = text; *s; ) {   /* the section's line */
+		const char *e = s;
+		while (*e && *e != '\n') e++;
+		if ((u32)(e - s) >= str_len(head) && str_ieq_n(skip_space(s), head, str_len(head))) {
+			at = *e ? e + 1 : e;
+			break;
+		}
+		s = *e ? e + 1 : e;
+	}
+	if (at) {
+		len = (u32)(at - text);
+		memcpy(out, text, len);
+		n = len;
+		if (n && out[n - 1] != '\n') { out[n++] = '\r'; out[n++] = '\n'; }
+	} else {
+		memcpy(out, text, got);
+		n = got;
+		if (n && out[n - 1] != '\n') { out[n++] = '\r'; out[n++] = '\n'; }
+		len = str_len(head);
+		memcpy(out + n, head, len);
+		n += len;
+		out[n++] = '\r';
+		out[n++] = '\n';
+	}
+	len = str_len(comment);
+	memcpy(out + n, comment, len);
+	n += len;
+	out[n++] = '\r';
+	out[n++] = '\n';
+	if (at) {
+		len = got - (u32)(at - text);
+		memcpy(out + n, at, len);
+		n += len;
+	}
+	f = CreateFileA(ini_path(), 0x40000000 /* GENERIC_WRITE */, 0, 0, 2 /* CREATE_ALWAYS */, 0x80, 0);
+	if (f == INVALID_HANDLE_VALUE) return;
+	WriteFile(f, out, n, &written, 0);
+	CloseHandle(f);
+}
+
 /* ---- Windows ------------------------------------------------------------------------------ */
 
 void win_insert_after(WMtWindow *win, WMtWindow *after)

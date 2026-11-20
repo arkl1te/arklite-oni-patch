@@ -51,6 +51,7 @@
 #define WHEEL_DELTA     120
 #define GWL_WNDPROC     (-4)
 #define WHEEL_ROWS      3
+#define WHEEL_SHORT_LIST 8      /* lists showing fewer rows move one row a notch */
 #define SLIDER_STEPS    20      /* notches from one end of a slider to the other */
 
 typedef long (WINAPI *WNDPROC)(void *, u32, u32, long);
@@ -161,7 +162,8 @@ static void wheel_list(WMtWindow *list, int notches)
 	rows = (int)WMrMessage_Send(list, LBcMessage_GetNumLines, 0, 0);
 	last = rows - LB_VISIBLE(p);
 	if (last <= 0 || LB_RATIO(p) <= 0.0f) return;   /* all of it shows */
-	first = LB_START(p) - notches * WHEEL_ROWS;
+	/* a short list (Options' key table: 6 rows) a row a notch, or 3 rows would be half of it */
+	first = LB_START(p) - notches * (LB_VISIBLE(p) < WHEEL_SHORT_LIST ? 1 : WHEEL_ROWS);
 	if (first < 0) first = 0;
 	if (first > last) first = last;
 	if (first != LB_START(p))
@@ -219,7 +221,7 @@ static void ONI_FC scrollbar_timer_press(WMtWindow *sb, u32 msg, u32 p1, u32 p2)
 
 static void ONI_FC list_key(WMtWindow *list, u32 msg, u32 key, u32 p2)
 {
-	if (key == LIcKeyCode_F12 || screenshot_key(key)) return;
+	if (key == ak_key(AK_SCREENSHOT) || screenshot_key(key) || options_capturing()) return;
 	WMiListBox_Key(list, msg, key, p2);
 }
 

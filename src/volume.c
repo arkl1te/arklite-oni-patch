@@ -388,6 +388,22 @@ void volume_music_fade(long db)
 	refresh_channels();
 }
 
+/* Options > More... (options.c): 0 sound, 1 music, 2 voice; heard at once, saved when save is set (the dialog saves every change) */
+int volume_get(int c)
+{
+	settings_load();
+	return c >= 0 && c < CAT_COUNT ? g_volume[c] : 0;
+}
+
+void volume_set(int c, int v, int save)
+{
+	settings_load();
+	if (c < 0 || c >= CAT_COUNT) return;
+	g_volume[c] = v < 0 ? 0 : v > 100 ? 100 : v;
+	if (save) settings_save(c);
+	refresh_channels();
+}
+
 /* ---- Options dialog -------------------------------------------------------------------------- */
 
 static int g_initializing;
@@ -400,6 +416,7 @@ static void ONI_FC slider_mouse(WMtWindow *w, u32 msg, u32 p1, u32 p2)
 	int ours = 0;
 
 	for (int c = 0; c < CAT_COUNT; c++) ours |= w == g_sliders[c];
+	ours |= options_slider(w);   /* (every slider of the Options dialog) */
 	if (msg != WMcMessage_MouseDown || !ours || !WMrWindow_IsEnabled(w) || !(s = WMrWindow_GetData(w, 0))
 	    || !WMrWindow_GlobalToLocal(w, global, local)) {
 		WMrSlider_Mouse(w, msg, p1, p2);
@@ -485,10 +502,8 @@ static u8 ONI_FC options_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	u32 id = p1 & 0xffff;
 	u8 handled;
 
-	/* Esc arrives as Close (id 2, click) with no window; a real Close click passes the button. */
-	if (msg == WMcMessage_Command && id == 2 && (p1 >> 16) == WMcNotify_Click && !p2 && more_options_cancel(dialog))
-		return 1;
-	if (msg == WMcMessage_Command && more_options_command(dialog, id, p1 >> 16)) return 1;
+	/* More...: Arklite's Options (options.c) over this one; then this page shows what it applied */
+	if (msg == WMcMessage_Command && options_more_command(dialog, id, p1 >> 16)) return 1;
 	if (msg == WMcMessage_Command && (id == ID_SOUND || id == ID_MUSIC || id == ID_VOICE)) {
 		int c = id == ID_SOUND ? CAT_SOUND : id == ID_MUSIC ? CAT_MUSIC : CAT_VOICE;
 		WMtWindow *slider = WMrDialog_GetItemByID(dialog, id);
@@ -504,15 +519,33 @@ static u8 ONI_FC options_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 		return 1;   /* never the stock handler, which writes Overall Volume to persist.dat */
 	}
 
-	if (msg == WMcMessage_Destroy) more_options_end(dialog);
 	g_initializing = msg == WMcMessage_InitDialog;
 	handled = original(dialog, msg, p1, p2);
 	if (msg == WMcMessage_InitDialog) {
 		add_volume_rows(dialog);
-		more_options_init(dialog);
+		options_more_button(dialog);
 	}
 	g_initializing = 0;
 	return handled;
+}
+
+/* For options.c's copy of the dialog: its Music and Voice rows, and a dialog's three sliders set
+ * to the values in use (they become the sliders a click jumps on) */
+void volume_dialog_rows(WMtWindow *dialog)
+{
+	g_initializing = 1;
+	add_volume_rows(dialog);
+	g_initializing = 0;
+}
+
+void volume_dialog_refresh(WMtWindow *dialog)
+{
+	static const u32 ids[CAT_COUNT] = { ID_SOUND, ID_MUSIC, ID_VOICE };
+	settings_load();
+	for (int c = 0; c < CAT_COUNT; c++) {
+		g_sliders[c] = WMrDialog_GetItemByID(dialog, ids[c]);
+		if (g_sliders[c]) WMrSlider_SetValue(g_sliders[c], g_volume[c]);
+	}
 }
 
 /* ---- Install ------------------------------------------------------------------------------- */

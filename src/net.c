@@ -5463,9 +5463,9 @@ static void host_go(int warm);
 static u32 over_frame(u32 count, const u8 *actions, u32 now, u32 *ticks_run)
 {
 	static int help_down;
-	int down = fire_down(), help = focused() && (GetAsyncKeyState(VK_F1) & 0x8000) != 0;
+	int down = fire_down(), help = focused() && oni_action_down(ONI_ACTION_PAUSESCREEN);
 
-	/* F1 from the key itself: the records skip frames while the clock stands (and are stripped) */
+	/* F1 (the keys bound to pausescreen) from the key itself: the records skip frames while the clock stands (and are stripped) */
 	if (help && !help_down && !live_menu_open() && !chat_blocking()) ONgGameState[GS_HELP_REQUEST] = 1;
 	help_down = help;
 	/* (fire held when the guard ends doesn't count: it must go down again) */
@@ -6914,7 +6914,7 @@ static u32 run_update(u32 n, u32 *ticks_run)
 static int f3_pressed(void)
 {
 	u32 pid = 0;
-	int down = (GetAsyncKeyState(VK_F3) & 0x8000) != 0 && !dev_mode(), pressed;   /* (developer mode: F3 is cutscene2) */
+	int down = (GetAsyncKeyState((int)ak_vk(AK_READY)) & 0x8000) != 0 && !dev_mode(), pressed;   /* (developer mode: F3 is cutscene2) */
 	void *w = GetForegroundWindow();
 
 	if (w) GetWindowThreadProcessId(w, &pid);
@@ -8988,7 +8988,7 @@ static void vote_note(u32 id, u32 state, u32 kind, const char *caller, const cha
 	}
 	vote_what(what, sizeof what, kind, subject, reason);
 	if (state == NET_VOTE_OPEN) {
-		fmt(t, "%s called a vote: %s. Y: yes, N: no", caller, what);
+		fmt(t, "%s called a vote: %s. %s: yes, %s: no", caller, what, ak_text(AK_VOTE_YES), ak_text(AK_VOTE_NO));
 		mp_sound("console_already_used");
 	} else {
 		fmt(t, state == NET_VOTE_PASSED ? "Vote passed: %s" : "Vote failed: %s", what);
@@ -9356,7 +9356,7 @@ static int vote_frame(u32 now)
 static void vote_keys(void)
 {
 	int ctrl = dev_mode_ctrl();   /* (developer mode: Ctrl+Shift/Alt+Y and +N are its keys) */
-	int y = !ctrl && (GetAsyncKeyState('Y') & 0x8000) != 0, n = !ctrl && (GetAsyncKeyState('N') & 0x8000) != 0;
+	int y = !ctrl && (GetAsyncKeyState((int)ak_vk(AK_VOTE_YES)) & 0x8000) != 0, n = !ctrl && (GetAsyncKeyState((int)ak_vk(AK_VOTE_NO)) & 0x8000) != 0;
 	int yes = y && !g_vn_y, no = n && !g_vn_n;
 	NetVote v;
 

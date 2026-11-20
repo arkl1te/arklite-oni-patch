@@ -269,7 +269,9 @@ static void draw_board(void)
 
 	y = ROWS_Y + (row > 2 ? row : 2) * ROW_H + 14;
 	if (h.state == NETHUD_LOBBY || h.state == NETHUD_STARTING || h.warmup) {
-		text_wrapped("Warm-up: the match starts when enough players are ready (F3).", y, WHITE, 1);
+		char line[96];
+		fmt(line, "Warm-up: the match starts when enough players are ready (%s).", ak_text(AK_READY));
+		text_wrapped(line, y, WHITE, 1);
 		return;
 	}
 	if (h.state != NETHUD_OFF && h.over) {

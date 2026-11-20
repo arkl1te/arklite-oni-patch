@@ -1,4 +1,4 @@
-/* HUD scale (Options > More... > HUD Scale).
+/* HUD scale (Options > More... > Display > HUD Scaling).
  *
  * The HUD (ONiInGameUI_DisplayHUD, 0x4fff50, called once a frame at 0x4fbbc4) is laid out in
  * screen pixels at a fixed size (0x504270): the left ring's center (0x5ecfa0) sits half its
@@ -6,7 +6,7 @@
  * bottom-right, and the rings have fixed radii (40..64 px). So it gets smaller as the resolution
  * goes up.
  *
- * HUD Centering (Options > More...) slides each side toward the middle of the screen after the
+ * HUD Centering (Options > More... > Display) slides each side toward the middle of the screen after the
  * scale: at 0% the rings stay in their corners, at 100% their boxes (10 px in from the corner plus
  * the ring's background, both scaled) end 10 px (scaled) apart in the middle, as far apart as
  * each was from its edge. Everything nearest a left corner moves with the left ring, the rest

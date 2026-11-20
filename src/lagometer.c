@@ -44,6 +44,14 @@ static void load(void)
 
 int lagometer_on(void) { load(); return g_on; }
 
+/* Options > More... > Gameplay: shown or not at once, saved when save is set (the dialog saves every change) */
+void lagometer_set(int on, int save)
+{
+	load();
+	g_on = on != 0;
+	if (save) WritePrivateProfileStringA("hud", "lagometer", g_on ? "1" : "0", ini_path());
+}
+
 void lagometer_toggle(void)
 {
 	load();

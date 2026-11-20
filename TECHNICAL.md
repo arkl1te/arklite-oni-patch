@@ -60,7 +60,9 @@ To uninstall by hand: close Oni, delete `AE/Arklite.dll` and `AE/realbink.dll`, 
 
 ## Settings
 
-The Options dialog writes `[options]` and `[volume]`; `[players]` and `[multiplayer]` are only in the file. Edit
+Options > More... (as soon as a value changes) writes `[options]`, `[volume]`, `[keys]`, `[screenshots]`, `[players]`
+(every `p2_` key but `p2` and `p2_name`: the Controller page), `[hud] lagometer` and `[multiplayer] original_cloak_shader`, and
+Oni's own key bindings to `key_config.txt` (only the lines that changed). The rest is only in the file. Edit
 `AE/Arklite.ini` with Oni closed:
 
 | Section | Key | Default | What |
@@ -70,18 +72,28 @@ The Options dialog writes `[options]` and `[volume]`; `[players]` and `[multipla
 | | `pause_background` | 33 | Opacity of the black behind the pause menu, 0–100 |
 | | `pause_music` | `keep` | `keep` (level music goes on, and fades out over 1.5 s when Quit, New Game, Load Game or Custom Game leaves the level), `theme` (original menu theme) or `silence` |
 | | `show_fps` | 0 | 1: FPS counter in the top right corner, refreshed every 6 frames |
+| | `skip_stock_options` | 0 | 1: Options in the main and pause menus opens Arklite's page at once (Oni's opens hidden and closes with it) |
+| | `cursor_scale` | 100 | The menus' mouse arrow, 50–400% in steps of 25 (Options > More... > Display), around its tip |
 | | `mouse_sensitivity` | 1.000 | Multiplies the mouse's aiming and turning, 0.001–99.99 (the slider covers 0.10–4.00). Daodan's own `[windows] mousesensitivity` in `daodan.ini` multiplies on top when Daodan reads the mouse (raw input) |
 | `[volume]` | `sound`, `music`, `voice` | Overall Volume | 0–100 each; a missing key starts at your old Overall Volume |
+| `[keys]` | `screenshot`, `photo_mode`, `chat`, `character_menu`, `ready`, `vote_yes`, `vote_no` | `fkey12`, `fkey4`, `enter`, `fkey2`, `fkey3`, `y`, `n` | Arklite's own keys, by Oni's key names (as in `key_config.txt`: `fkey9`, `leftshift`, `t`...); `none`: no key. Keyboard keys only. Oni's actions stay in `key_config.txt` |
+| `[screenshots]` | `format` | `png` | `png`, `jpeg` or `bmp`: F12, the screenshot key and record_screen's frames (a `/bug` report's shot is always a PNG) |
+| | `quality` | 9 | JPEG quality, 1–10 (GDI+'s 10–100) |
 | `[players]` | `p2` | 1 | 0: no player 2 |
 | | `p2_name` | Player 2 | Player 2's name, shown in the score and over their head |
 | | `p2_pad` | 0 | Which gamepad plays player 2, 0–3 |
 | | `p2_aim_speed` | 8 | Aim per tick at full right stick |
 | | `p2_invert_y` | 0 | 1: invert the right stick's up/down |
+| | `p2_vertical_aim` | 50 | Up/down aim speed in percent of left/right, 10–100 |
+| | `p2_dead_zone` | 20 | Stick dead zone in percent, 5–50 |
+| | `p2_fine_aim` | 1 | 1: the aim stick's curve is squared (fine aim near the center); 0: linear |
+| | `p2_southpaw` | 0 | 1: move with the right stick, aim with the left |
+| | `p2_button_<a, b, x, y, lb, rb, lt, rt, l3, r3, back, start, up, down, left, right>` | the built-in layout | An action for that button or trigger: `jump`, `crouch`, `punch`, `kick`, `block`, `walk`, `action`, `hypo`, `reload`, `swap`, `drop`, `fire1`, `fire2`, `fire3` or `none` |
 | `[net]` | `host` | 0 | 1: host a network game, as `ARKLITE_HOST=1` does. Set it back to 0 for single player |
 | | `join` | (empty) | `<ip>[:port]`: join that host, as `ARKLITE_JOIN` does. Empty it for single player |
 | | `port` | 27777 | The host's UDP port, if `ARKLITE_HOST` doesn't give one. The Host dialog saves its Port here |
 | | `stun`, `stun2` | `stun.l.google.com:19302`, `stun.cloudflare.com:3478` | The public STUN servers your game asks for its internet address (`/ip`, `/punch`), every 25 s while it's in a network game; the second one if the first doesn't answer. Empty both to never ask |
-| | `helper` | `51.20.130.46:27780` | The Arklite helper: the server list in Join, and introductions that open a host's router for its players (see below). Empty: none. A test build's default is the dev helper, `:27781` |
+| | `helper` | `51.20.130.46:27780` | The Arklite helper (the Master Server, as the README and the Options page call it; Arklite writes that in a comment under `[net]`): the server list in Join, and introductions that open a host's router for its players (see below). Empty: none. A test build's default is the dev helper, `:27781` |
 | | `upnp` | 1 | 1: while this PC hosts, ask the router (UPnP) to forward the UDP port to it, and take the forwarding back when hosting stops. 0: don't; forward the port by hand if players on the internet should join |
 | | `record` | 1 | 0: don't record network games to `Arklite-net-host.akr` / `-join.akr`. Only matches of two players with input delay are recorded |
 | `[host]` | `listed` | 1 | 0: your game stays off the server list (players who know your address still get introduced) |
@@ -108,7 +120,8 @@ The Options dialog writes `[options]` and `[volume]`; `[players]` and `[multipla
 | | `characters` | every character loaded | The **F2** menu's characters, when you want your own list instead of every character in the game and your mods: class names separated by commas, e.g. `konoko_generic,griffin_generic,ninja_med_1` (at most 96). To pick a character's variations yourself, separate them with `\|`: `konoko_generic\|k3\|k4_A` |
 | | `name` | Player | Your name in multiplayer games. You can also change it in the **F2** menu, which saves it here |
 | | `cloak_preset` | 0 | 1: a phase cloak shows its wearer the stylized look (5%, ripple, tones, outline, fringes) on their own screen instead of the plain 30% body (see "Phase cloak") |
-| `[reports]` | `send` | 1 | 0: never send problem reports (see "Problem reports" under Troubleshooting) |
+| `[reports]` | `send` | 1 | 0: never send problem reports (see "Problem reports" under Troubleshooting). Only here, not in Options: Arklite writes a warning above it, since in a 2-player match one PC that doesn't send leaves a bug without its data |
+| `[multiplayer]` | `original_cloak_shader` | 0 | 1 (Options > More... > Gameplay, "Use original invisibility shader"): in network games a cloaked player sees their own body as Oni draws it (fading out, the shimmer) instead of Arklite's 30% body. Other cloaked players look the same either way |
 | `[singleplayer]` | `use_new_cloak_shader` | 0 | 1: a phase cloak shows its wearer the same look off the network (single player, local Custom Game) as in network games, instead of Oni's shimmer |
 | `[chat]` | `fade` | 10 | Seconds a chat message stays on screen while the chat is closed; 0: they stay |
 | `[photo]` | `speed` | 100 | Photo mode's flight speed in hundredths (100 = 1.00 times, 160 units a second), 10–2000 (the panel saves it) |
@@ -832,7 +845,7 @@ AE's Bink and put Arklite's loader in as `install.bat` does. It lives in `AE/ark
 
 - **Its files**: its own `Arklite.ini`, logs, custom-level saves and Oni's `persist.dat`, copied from
   the release's at the first install. The release's files are never read or written by it.
-- **The switch**: Arklite's loader runs it while `AE/arklite-test/active` exists. Options > More...
+- **The switch**: Arklite's loader runs it while `AE/arklite-test/active` exists. Options > More... > Other
   switches between the builds (from the next start); `uninstall-test` deletes the folder.
 - **On screen**: "Arklite test <commit> · <date>" at the bottom of every frame, screenshots and
   recordings included, and in the window title.

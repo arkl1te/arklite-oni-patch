@@ -16,7 +16,7 @@
  * A test build shows "Arklite test <commit> · <date>" at the bottom of every frame (menus, game,
  * photo mode, so recordings and F12 screenshots carry it) and in the window title, and talks to
  * the dev helper (port 27781: its own server list, and problem reports filed by commit).
- * Options > More... switches between the builds (test_build_choose) when a test build is there. */
+ * Options > More... > Other switches between the builds (test_build_choose) when a test build is there. */
 #include "arklite.h"
 
 __declspec(dllimport) int    WINAPI MessageBoxA(void *, const char *, const char *, u32);
@@ -46,7 +46,7 @@ void net_helper_address(char *out, u32 size)
 #endif
 }
 
-/* ---- The build switch (both builds: Options > More...) ------------------------------------ */
+/* ---- The build switch (both builds: Options > More... > Other) ------------------------------------ */
 
 #define TEST_DLL    TEST_DIR "\\Arklite.dll"
 #define TEST_ACTIVE TEST_DIR "\\active"
@@ -114,7 +114,7 @@ void test_build_install(void)
 		log_msg("test build: %u of Oni's %u references to persist.dat aren't where they were: closing, so the release's "
 		        "save file stays untouched", bad, n);
 		MessageBoxA(0, "This Arklite test build can't keep its save file apart from the release's in this Oni.exe, "
-		               "so Oni closes.\n\nOptions > More... can't switch back from here: delete AE\\" TEST_DIR "\\active "
+		               "so Oni closes.\n\nOptions > More... > Other can't switch back from here: delete AE\\" TEST_DIR "\\active "
 		               "(or run uninstall-test) to play the release.", "Arklite test build", 0x10 /* MB_ICONERROR */);
 		ExitProcess(1);
 	}

@@ -449,7 +449,7 @@ static WMtWindow *add_field(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *fon
 	return e;
 }
 
-/* For dialogs outside this file (more_options.c) */
+/* For dialogs outside this file (options.c) */
 void ui_fields_begin(WMtWindow *dialog, u32 default_id) { fields_begin(dialog, default_id); }
 void ui_fields_end(void) { fields_end(); }
 void ui_fields_frame(void) { fields_frame(); }
@@ -1065,7 +1065,7 @@ static void host_map_select(int i)
 /* ---- The Map dropdown's menu: Oni's menus have no backing in psui_oniUI (the names would float
  * over the mods list), so ours gets the frames' fill twice and the fields' outline under it ---- */
 
-static WMtWindow *g_mapMenu;
+static WMtWindow *g_mapMenu, *g_backed[4];   /* (g_backed: ui_popup_backing's, the newest last) */
 static WMtProc g_menuProc;
 
 static u32 ONI_FC map_menu_proc(WMtWindow *w, u32 msg, u32 p1, u32 p2)
@@ -1074,7 +1074,9 @@ static u32 ONI_FC map_menu_proc(WMtWindow *w, u32 msg, u32 p1, u32 p2)
 	void *dc, *fill, *box;
 	short at[2] = { 0, 0 };
 
-	if (w == g_mapMenu && msg == WMcMessage_Paint && (ui = ONiUI_GetContext()) && (fill = *(void **)(ui + UI_OUTLINE)) &&
+	int backed = w == g_mapMenu;
+	for (int i = 0; i < 4 && !backed; i++) backed = w && w == g_backed[i];
+	if (backed && msg == WMcMessage_Paint && (ui = ONiUI_GetContext()) && (fill = *(void **)(ui + UI_OUTLINE)) &&
 	    (box = *(void **)(ui + UI_EDIT_FIELD)) && (dc = DCrDraw_Begin(w))) {
 		DCrDrawPart(dc, fill, PS_MIDDLE_MIDDLE, at, WIN_W(w), WIN_H(w), 0xff);
 		DCrDrawPart(dc, fill, PS_MIDDLE_MIDDLE, at, WIN_W(w), WIN_H(w), 0xff);
@@ -1092,6 +1094,23 @@ static void map_menu_backing(WMtWindow *popup)
 	g_mapMenu = data ? *(WMtWindow **)(data + 8) : 0;
 	if (!g_mapMenu) return;
 	proc = (u32 *)(*(u8 **)((u8 *)g_mapMenu + 0x14) + 4);
+	if (*proc != (u32)map_menu_proc) {
+		g_menuProc = (WMtProc)*proc;
+		*proc = (u32)map_menu_proc;
+	}
+}
+
+/* The same backing for another dialog's dropdown (options.c), up to four at once */
+void ui_popup_backing(WMtWindow *popup)
+{
+	u8 *data = popup ? WMrWindow_GetLong(popup, 0) : 0;
+	WMtWindow *menu = data ? *(WMtWindow **)(data + 8) : 0;
+	u32 *proc;
+
+	if (!menu) return;
+	for (int i = 0; i < 3; i++) g_backed[i] = g_backed[i + 1];
+	g_backed[3] = menu;
+	proc = (u32 *)(*(u8 **)((u8 *)menu + 0x14) + 4);
 	if (*proc != (u32)map_menu_proc) {
 		g_menuProc = (WMtProc)*proc;
 		*proc = (u32)map_menu_proc;

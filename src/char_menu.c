@@ -1331,7 +1331,7 @@ void char_menu_frame(void)
 	g_was_editing = mp_name_editing();
 	if (w) GetWindowThreadProcessId(w, &pid);
 	focus = w && pid == GetCurrentProcessId();
-	f2 = key(VK_F2, focus, 0);
+	f2 = key((int)ak_vk(AK_CHAR_MENU), focus, 0);
 	tab = key(VK_TAB, focus, 0);
 	prev = key(VK_Q, focus, 0) | key(VK_PRIOR, focus, 0);
 	next = key(VK_E, focus, 0) | key(VK_NEXT, focus, 0);
@@ -1752,14 +1752,16 @@ void char_menu_draw(int width, int height)
 		mp_hud_text_plain(line, g_pan_x + g_pan_w / 2, ty + 2 * (lh + gap), MP_CENTER, GREY);
 	}
 
-	mp_hud_text(mp_name_editing() ? "Type your name   Enter: keep   Esc: cancel" :
-	            g_any_vars ? "Arrows: pick   Enter or click: choose   Q/E or wheel: variation   Tab: name   F2/Esc: close" :
-	                         "Arrows: pick   Enter or click: choose   Tab: name   F2/Esc: close",
-	            width / 2, bottom + lh, MP_CENTER, GREY);
+	{
+		char hint[160];
+		if (mp_name_editing()) str_cpy(hint, sizeof hint, "Type your name   Enter: keep   Esc: cancel");
+		else fmt(hint, g_any_vars ? "Arrows: pick   Enter or click: choose   Q/E or wheel: variation   Tab: name   %s/Esc: close"
+		                          : "Arrows: pick   Enter or click: choose   Tab: name   %s/Esc: close", ak_text(AK_CHAR_MENU));
+		mp_hud_text(hint, width / 2, bottom + lh, MP_CENTER, GREY);
+	}
 	if (g_in_window) {   /* the menus' arrow, as WMrCursor_Draw (0x468770) draws it */
 		const u8 *cursor = WMrCursor_Get(WM_CURSOR_ARROW);
-		float at[4] = { (float)(g_mx - 16), (float)(g_my - 16), 0.5f, 2.0f };
-		if (cursor && *(void **)(cursor + 4)) PSrPartSpec_Draw(*(void **)(cursor + 4), PS_MIDDLE_MIDDLE, at, 32, 32, 255);
+		if (cursor && *(void **)(cursor + 4)) cursor_draw(*(void **)(cursor + 4), g_mx, g_my);   /* (scaled as the menus' is) */
 	}
 }
 

@@ -1,5 +1,7 @@
-/* F12 saves a screenshot to AE\screenshots\Oni_<date>_<time>.png, then plays the game-saved sound
- * (impulse autosave), anywhere a frame is drawn: in a level, in the menus and on loading screens.
+/* F12 (or the key Options > More... > Input gives it) saves a screenshot to AE\screenshots\Oni_<date>_<time>.png
+ * (or .jpg or .bmp: Options > More... > Other > Screenshots, Arklite.ini [screenshots] format and quality),
+ * then plays the game-saved sound (impulse autosave), anywhere a frame is drawn: in a level, in
+ * the menus and on loading screens. A /bug report's shot is always a PNG.
  *
  * Both of Oni's frame presents (gl_display_back_buffer 0x408340 and the Matrox variant 0x408360)
  * call SwapBuffers through the import at 0x529038; those two calls come here, which reads the
@@ -121,7 +123,7 @@ static char g_rec_stem[MAX_PATH];
 static volatile u32 g_rec_saved, g_rec_failed;
 
 /* camera: bug_camera_text at capture; record: a recording's frame, saved as path (no extension) */
-typedef struct { u8 *pixels; int w, h, stride, reduce, key, record; char camera[96], path[MAX_PATH]; } Shot;
+typedef struct { u8 *pixels; int w, h, stride, reduce, key, record, format, quality; char camera[96], path[MAX_PATH]; } Shot;
 static Shot g_shot;
 
 static int focused(void)
@@ -179,11 +181,11 @@ static u32 WINAPI key_thread(void *unused)
 	for (u32 polls = 0;; polls++) {
 		int fg = focused(), f12, game, shot = 0;
 		if (polls % 25 == 0 && g_game_keys) n = bound_keys(vk, anywhere);   /* `bind` in the console: within 250 ms */
-		f12 = fg && (GetAsyncKeyState(VK_F12) & 0x8000) != 0;
+		f12 = fg && !options_capturing() && ak_vk(AK_SCREENSHOT) && (GetAsyncKeyState((int)ak_vk(AK_SCREENSHOT)) & 0x8000) != 0;
 		/* where Oni itself reads the keys (and chat.c doesn't take them) */
 		game = LIgMode == LIcMode_Game && !chat_blocking() && !photo_active();
 		for (int i = 0; i < n; i++) {
-			int down = fg && (GetAsyncKeyState(vk[i]) & 0x8000) != 0;
+			int down = fg && !options_capturing() && (GetAsyncKeyState(vk[i]) & 0x8000) != 0;
 			if (down && !was[vk[i]] && (anywhere[i] || game)) shot = 1;
 			was[vk[i]] = (u8)down;
 		}
@@ -200,6 +202,10 @@ static u32 WINAPI key_thread(void *unused)
 typedef struct { u32 version; void *debug_cb; int no_bg_thread, no_codecs; } GdiplusStartupInput;
 typedef struct { u32 d1; u16 d2, d3; u8 d4[8]; } GUID;
 static const GUID g_png_clsid = { 0x557cf406, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+static const GUID g_jpeg_clsid = { 0x557cf401, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+static const GUID g_quality_guid = { 0x1d5be4b5, 0xfa4a, 0x452d, { 0x9c, 0xdd, 0x5d, 0xb3, 0x51, 0x05, 0xe7, 0xeb } };   /* EncoderQuality */
+typedef struct { GUID guid; u32 count, type; void *value; } EncoderParameter;   /* type 4: ULONG */
+typedef struct { u32 count; EncoderParameter p[1]; } EncoderParameters;
 #define PixelFormat24bppRGB 0x21808   /* B, G, R bytes */
 
 static int (WINAPI *gdip_Startup)(u32 *, const GdiplusStartupInput *, void *);
@@ -229,20 +235,59 @@ static int gdiplus_ready(void)
 	return state == 1;
 }
 
-static int save_png(const Shot *s, const char *path)
+/* A PNG, or a JPEG at quality 1..10 (GDI+'s 10..100) */
+static int save_gdip(const Shot *s, const char *path, int jpeg, int quality)
 {
 	u16 wide[MAX_PATH];
 	void *bitmap = 0;
 	int status;
-	u32 i = 0;
+	u32 i = 0, q = (u32)(quality < 1 ? 1 : quality > 10 ? 10 : quality) * 10;
+	EncoderParameters params = { 1, { { g_quality_guid, 1, 4, &q } } };
 	for (; path[i] && i < MAX_PATH - 1; i++) wide[i] = (u8)path[i];   /* our own ASCII name */
 	wide[i] = 0;
 	if (gdip_CreateBitmapFromScan0(s->w, s->h, s->stride, PixelFormat24bppRGB, s->pixels, &bitmap) || !bitmap)
 		return 0;
-	status = gdip_SaveImageToFile(bitmap, wide, &g_png_clsid, 0);
+	status = gdip_SaveImageToFile(bitmap, wide, jpeg ? &g_jpeg_clsid : &g_png_clsid, jpeg ? &params : 0);
 	gdip_DisposeImage(bitmap);
-	if (status) log_msg("screenshot: GDI+ PNG save failed (status %d)", status);
+	if (status) log_msg("screenshot: GDI+ %s save failed (status %d)", jpeg ? "JPEG" : "PNG", status);
 	return status == 0;
+}
+
+/* ---- Format (Options > More... > Other > Screenshots; Arklite.ini [screenshots] format, quality) ----- */
+
+static int g_format = SHOT_PNG, g_quality = 9, g_formatLoaded;
+static const char *const g_formatNames[] = { "jpeg", "png", "bmp" };
+static const char *const g_formatExt[] = { ".jpg", ".png", ".bmp" };
+
+static void format_load(void)
+{
+	char v[16];
+	if (g_formatLoaded) return;
+	g_formatLoaded = 1;
+	GetPrivateProfileStringA("screenshots", "format", "png", v, sizeof v, ini_path());
+	for (int i = 0; i < 3; i++) if (str_ieq_n(v, g_formatNames[i], sizeof v)) g_format = i;
+	if (str_ieq_n(v, "jpg", sizeof v)) g_format = SHOT_JPEG;
+	g_quality = (int)GetPrivateProfileIntA("screenshots", "quality", 9, ini_path());
+	if (g_quality < 1 || g_quality > 10) g_quality = 9;
+}
+
+void screenshot_format_get(int *format, int *quality)
+{
+	format_load();
+	*format = g_format;
+	*quality = g_quality;
+}
+
+void screenshot_format_set(int format, int quality, int save)
+{
+	char v[16];
+	format_load();
+	g_format = format >= SHOT_JPEG && format <= SHOT_BMP ? format : SHOT_PNG;
+	g_quality = quality < 1 ? 1 : quality > 10 ? 10 : quality;
+	if (!save) return;
+	WritePrivateProfileStringA("screenshots", "format", g_formatNames[g_format], ini_path());
+	fmt(v, "%d", g_quality);
+	WritePrivateProfileStringA("screenshots", "quality", v, ini_path());
 }
 
 static void put32(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); }
@@ -330,9 +375,9 @@ static u32 WINAPI write_thread(void *unused)
 
 	CreateDirectoryA(SHOT_DIR, 0);
 	if (s->record) {   /* a recording's frame: no sound, a line in the log only if it fails */
-		fmt(path, "%s.png", s->path);
-		ok = gdiplus_ready() && save_png(s, path);
-		if (!ok) {
+		fmt(path, "%s%s", s->path, g_formatExt[s->format]);
+		ok = s->format == SHOT_BMP ? save_bmp(s, path) : gdiplus_ready() && save_gdip(s, path, s->format == SHOT_JPEG, s->quality);
+		if (!ok && s->format != SHOT_BMP) {
 			DeleteFileA(path);
 			fmt(path, "%s.bmp", s->path);
 			ok = save_bmp(s, path);
@@ -347,13 +392,15 @@ static u32 WINAPI write_thread(void *unused)
 	char to[MAX_PATH];
 	str_cpy(to, sizeof to, g_to);
 	g_to[0] = 0;
+	int format = to[0] ? SHOT_PNG : s->format;   /* (a /bug report's shot: always a PNG) */
 	if (to[0]) fmt(path, "%s.png", to);
-	if (gdiplus_ready()) {
-		if (!to[0]) shot_name(path, ".png");
-		ok = save_png(s, path);
+	else shot_name(path, g_formatExt[format]);
+	if (format == SHOT_BMP) ok = save_bmp(s, path);
+	else if (gdiplus_ready()) {
+		ok = save_gdip(s, path, format == SHOT_JPEG, s->quality);
 		if (!ok) DeleteFileA(path);
 	} else ok = 0;
-	if (!ok) {
+	if (!ok && format != SHOT_BMP) {
 		if (to[0]) fmt(path, "%s.bmp", to);
 		else shot_name(path, ".bmp");
 		ok = save_bmp(s, path);
@@ -438,6 +485,9 @@ static void capture(void *dc, int reduce, int key, int record)
 	g_shot.reduce = reduce < 0 ? 0 : reduce > SHOT_REDUCE_MAX ? SHOT_REDUCE_MAX : reduce;
 	g_shot.key = key;
 	g_shot.record = record;
+	format_load();
+	g_shot.format = g_format;
+	g_shot.quality = g_quality;
 	g_busy = 1;
 	if (!CreateThread(0, 0, write_thread, 0, 0, 0)) {
 		log_msg("screenshot: couldn't start the writer");
@@ -464,16 +514,18 @@ static void record_begin(void)
 	GetLocalTime(&t);
 	fmt(base, SHOT_DIR "\\Oni_%04d-%02d-%02d_%02d-%02d-%02d", t.year, t.month, t.day, t.hour, t.minute, t.second);
 	str_cpy(g_rec_stem, sizeof g_rec_stem, base);
+	format_load();
 	for (int n = 2; n < 100; n++) {   /* another recording begun in the same second */
-		fmt(probe, "%s_frame00001.png", g_rec_stem);
-		if (GetFileAttributesA(probe) == INVALID_FILE_ATTRIBUTES) {
-			fmt(probe, "%s_frame00001.bmp", g_rec_stem);
-			if (GetFileAttributesA(probe) == INVALID_FILE_ATTRIBUTES) break;
+		int free = 1;
+		for (int f = 0; f < 3 && free; f++) {
+			fmt(probe, "%s_frame00001%s", g_rec_stem, g_formatExt[f]);
+			free = GetFileAttributesA(probe) == INVALID_FILE_ATTRIBUTES;
 		}
+		if (free) break;
 		fmt(g_rec_stem, "%s_%d", base, n);
 	}
 	g_rec_saved = g_rec_failed = 0;
-	fmt(probe, "%s_frame#####.png", g_rec_stem);
+	fmt(probe, "%s_frame#####%s", g_rec_stem, g_formatExt[g_format]);
 	if (!GetFullPathNameA(probe, sizeof full, full, 0)) str_cpy(full, sizeof full, probe);
 	log_msg("screenshot: record_screen on: every frame to %s (gs_screen_shot_reduce %d)", full, ONgScreenShotReduce);
 }

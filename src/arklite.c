@@ -7,7 +7,7 @@
  *   - Custom Game (custom_game.c, mp_menu.c): a main-menu button that lists and starts the levels in
  *     GameDataFolder\CustomLevels and any installed non-original level, alone or as a network
  *     host, and joins network games from a list of saved servers.
- *   - Pause menu music (Options > More... > When Game Pauses; more_options.c). Pressing
+ *   - Pause menu music (Options > More... > Audio > When Game Pauses; more_options.c). Pressing
  *     Escape during a level opens the main menu dialog (0x96). Its init handler (0x4d2cd0,
  *     msg 0x3d) starts "main_menu_win" at full volume and then fades it to 1.0 over 0.5 s
  *     (call at 0x4d2d6a). Unless the setting is "Play Main Theme" we turn that fade into
@@ -20,14 +20,14 @@
  *     volume.c), so the level's music goes on under the menu.
  *     Quit, New Game and Load Game fade it out over 1.5 s before leaving (exit_music_fade), where
  *     the engine only faded the menu's own music slot and the level's stopped dead.
- *   - Pause menu background opacity (Options > More..., 33% by default). Before running the
+ *   - Pause menu background opacity (Options > More... > Display, 33% by default). Before running the
  *     dialog, 0x4d2c70 sets the desktop background (desktop msg 0x3c) to partspec list entry
  *     1, InGameBackground = ps_black_none_none, which the desktop draws full screen over the
  *     level (the modal loop still renders the game through its draw hook, 0x4fb480). The
  *     desktop's paint handler draws a partspec background with the call at 0x476f0c (to
  *     0x4698b0, alpha 0xff). We route that call through a function that sets the alpha from
  *     the setting when the partspec is InGameBackground, so the paused game shows through.
- *   - HUD scale and HUD Centering (hud_scale.c, set in Options > More...): the rings from the
+ *   - HUD scale and HUD Centering (hud_scale.c, set in Options > More... > Display): the rings from the
  *     corners to side by side in the middle, the multiplayer corner text with them.
  *   - Sound, Music and Voice volume (volume.c): Options > Overall Volume becomes three sliders.
  *   - No dream-lab classes in random costumes (random_class.c): AE's shared level0 put the
@@ -234,6 +234,12 @@ int WINAPI DllMain(void *instance, u32 reason, void *reserved)
 	}
 	log_msg("Arklite %s loaded", ARKLITE_VERSION);
 	log_cpu();
+	/* (before any key is read or written) the config's own word for the helper players know as the Master Server */
+	ini_comment("net", "; helper: the Arklite helper, aka the Master Server (server list, introductions, problem reports), "
+	                   "as address:port. Not set: the one Arklite comes with.");
+	ini_comment("reports", "; WARNING: send=0 stops this PC sending problem reports (desyncs, crashes, players dropped) to the\r\n"
+	                       "; Master Server. Arklite has few players: in a 2-player match, one PC that doesn't send is enough\r\n"
+	                       "; to leave a bug that keeps happening without the data to fix it. Please leave it on.");
 	test_build_install();   /* a test build: Oni's persist.dat in its own folder, before Oni reads it */
 	crash_log_install(instance);
 	heap_check_install();   /* before rollback_install: rollback.c's heap hooks go through it */
@@ -279,6 +285,7 @@ int WINAPI DllMain(void *instance, u32 reason, void *reserved)
 	text_install();
 	mp_board_install();
 	menu_wheel_install();
+	keys_install();   /* (Arklite's keys, before the threads that poll them) */
 	screenshot_install();
 	flare_depth_install();
 	invis_install();

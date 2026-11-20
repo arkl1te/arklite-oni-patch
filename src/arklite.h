@@ -79,6 +79,7 @@ void patch_write(u32 addr, const void *bytes, u32 n);
 void win_insert_after(WMtWindow *win, WMtWindow *after);
 
 const char *ini_path(void);                    /* full path of AE\Arklite.ini */
+void ini_comment(const char *section, const char *comment);   /* a ';' line under [section], once */
 
 unsigned str_len(const char *s);
 int  str_cpy(char *d, unsigned size, const char *s);   /* always NUL-terminates, 0 if truncated */
@@ -152,10 +153,86 @@ void sound_pause_channels(int keep_music);
 enum { PAUSE_MUSIC_KEEP, PAUSE_MUSIC_THEME, PAUSE_MUSIC_SILENCE };
 
 void  more_options_install(void);
-void  more_options_init(WMtWindow *dialog);                    /* after the Options dialog's init */
-int   more_options_command(WMtWindow *dialog, u32 id, u32 notify);   /* 1 if it was ours */
-int   more_options_cancel(WMtWindow *dialog);   /* Esc: 1 if it only left the More page */
-void  more_options_end(WMtWindow *dialog);      /* the dialog is going (WMcMessage_Destroy) */
+/* The values the Options dialog edits (options.c), indexed by MO_*: HUD Scale (percent), HUD
+ * Centering (percent, MO_CENTER_43 for 4:3), Pause Background (percent), Show FPS (0/1), the pause
+ * music (PAUSE_MUSIC_*), mouse sensitivity (thousandths) */
+enum { MO_HUD_SCALE, MO_HUD_CENTER, MO_PAUSE_BG, MO_SHOW_FPS, MO_PAUSE_MUSIC, MO_SENS, MO_CURSOR, MO_SKIP_STOCK, MO_COUNT };
+#define MO_HUD_SCALE_MIN  50
+#define MO_HUD_SCALE_MAX  300
+#define MO_HUD_SCALE_STEP 5
+#define MO_CENTER_43      (-1)
+#define MO_CENTER_STEP    5
+#define MO_SENS_DEFAULT   1000
+#define MO_SENS_SLIDE_MIN 100      /* the slider: 0.10..4.00 in steps of 0.05 */
+#define MO_SENS_SLIDE_STEP 50
+#define MO_SENS_STEPS     78
+#define MO_CURSOR_MIN     50       /* the menu cursor's scale, percent */
+#define MO_CURSOR_MAX     400
+#define MO_CURSOR_STEP    25
+void  cursor_draw(void *partspec, int x, int y);   /* the menus' arrow at the cursor, scaled (char_menu.c, fx_menu.c) */
+int   mo_skip_stock(void);                 /* Options opens Arklite's page straight away ([options] skip_stock_options) */
+void  mo_get(int *v);
+void  mo_defaults(int *v);
+void  mo_set(const int *v, int save);      /* in use at once; save: Arklite.ini too */
+int   mo_sens_tidy(int t);                 /* clamped to 0.001..99.99, hundredths from 10 up */
+void  mo_sens_text(char *out, int t);      /* 1.000, 12.50 */
+const char *mo_center_text(int v);         /* "4:3", "35%" */
+
+/* ---- options.c: Options > More... (Display, Audio, Gameplay, Input, Controller, Other) ------ */
+
+void options_more_button(WMtWindow *dialog);   /* volume.c: Oni's Options page gets More... */
+int  options_more_command(WMtWindow *dialog, u32 id, u32 notify);   /* 1: it was More... (Arklite's Options ran) */
+void volume_dialog_rows(WMtWindow *dialog);      /* volume.c: Music and Voice under Sound */
+void volume_dialog_refresh(WMtWindow *dialog);   /* volume.c: the three sliders show the values in use */
+int  options_capturing(void);              /* the key table waits for a key: lists get no keys */
+int  options_slider(WMtWindow *w);         /* one of the dialog's sliders (volume.c: a click on the track jumps there) */
+
+/* ---- keys.c: Arklite's keys (Arklite.ini [keys]) and Oni's (key_config.txt) ----------------- */
+
+enum { AK_SCREENSHOT, AK_PHOTO, AK_CHAT, AK_CHAR_MENU, AK_READY, AK_VOTE_YES, AK_VOTE_NO, AK_COUNT };
+void keys_install(void);
+u32  ak_vk(int k);                         /* its VK_ code, for GetAsyncKeyState */
+u8   ak_key(int k);                        /* its Oni key code */
+u8   ak_default(int k);
+const char *ak_label(int k);               /* "Photo mode" */
+const char *ak_text(int k);                /* its key, for hints: "F4" */
+int  ak_is_wm_key(int k, u32 wp);          /* WM_KEYDOWN's wParam is that key */
+void ak_set(const u8 *keys);               /* AK_COUNT key codes: in use and saved */
+u8   key_code(const char *name);           /* Oni's key name -> key code (0: none) */
+void key_label(u8 code, char *out);        /* what the player reads ("Left Shift"), 32 bytes */
+u32  key_vk(u8 code);                      /* key code -> VK_ code (0: none) */
+u8   key_from_vk(u32 vk);                  /* VK_ code -> key code (0: none) */
+int  oni_actions(void);                    /* the table's Oni actions */
+const char *oni_action_label(int i);
+int  oni_bindings_load(u8 (*keys)[2]);     /* from key_config.txt; 0 if there's none */
+int  oni_bindings_save(const u8 (*keys)[2]);   /* key_config.txt written and Oni bound again */
+void oni_bindings_defaults(u8 (*keys)[2]); /* Oni's own defaults */
+int  oni_action_down(u32 action);          /* a key bound to that action (Oni's description) is down */
+#define ONI_ACTION_PAUSESCREEN 0x52de0c
+
+/* Settings the Options dialog edits elsewhere: in use at once, saved when save is set */
+int  volume_get(int c);                    /* 0 sound, 1 music, 2 voice: 0..100 */
+void volume_set(int c, int v, int save);
+/* Player 2's controller: its buttons and triggers (PAD_*), each mapped to an action bit (27 jump ...
+ * 40 fire3; 0 none); the sticks always move and aim */
+enum { PAD_A, PAD_B, PAD_X, PAD_Y, PAD_LB, PAD_RB, PAD_LT, PAD_RT, PAD_L3, PAD_R3, PAD_BACK, PAD_START,
+       PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_INPUTS };
+typedef struct {
+	int pad, aim, invert;        /* XInput 0-3, aim speed 1-20, Y inverted */
+	int vertical, dead_zone;     /* vertical aim in percent of the horizontal (10-100), dead zone percent (5-50) */
+	int fine_aim, southpaw;      /* squared stick curve; move with the right stick, aim with the left */
+	u8 map[PAD_INPUTS];
+} PadSettings;
+void players_pad_get(PadSettings *p);
+void players_pad_set(const PadSettings *p, int save);
+void players_pad_defaults(PadSettings *p);
+int  players_pad_inputs(int pad);          /* buttons down (bit PAD_*), -1: not connected */
+void lagometer_set(int on, int save);
+int  invis_original_self(void);            /* [multiplayer] original_cloak_shader */
+void invis_set_original_self(int on, int save);
+enum { SHOT_JPEG, SHOT_PNG, SHOT_BMP };
+void screenshot_format_get(int *format, int *quality);   /* quality 1..10 (JPEG) */
+void screenshot_format_set(int format, int quality, int save);
 int   pause_music_mode(void);
 u32   pause_background_alpha(void);   /* 0..255 */
 float hud_scale(void);                /* 1.0 = original size */
@@ -526,6 +603,7 @@ WMtWindow *ui_add(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *src, u32 cls,
 void ui_set_frame(WMtWindow *w, int x, int y, int width, int height);
 void ui_list_set_frame(WMtWindow *w, int x, int y, int width, int height);   /* a listbox: its row count follows */
 void ui_set_text(WMtWindow *w, const char *text);
+void ui_popup_backing(WMtWindow *popup);   /* its dropped-down menu gets a solid backing */
 void ui_set_text_fit(WMtWindow *w, const char *text);   /* cut with "..." to the window's width */
 /* Tahoma Bold 10 (the menus' font): width in pixels, and src cut with "..." to fit width */
 int  ui_text_width(const char *s);

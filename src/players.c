@@ -171,8 +171,8 @@ typedef struct {
 } XINPUT_STATE;
 typedef u32 (WINAPI *XInputGetState_t)(u32, XINPUT_STATE *);
 
-static int g_enabled, g_pad, g_invert_y;
-static float g_aim_speed = 8.0f;
+static int g_enabled;
+static PadSettings g_ps = { 0, 8, 0, 50, 20, 1, 0, { 0 } };   /* player 2's controller (Options > More... > Controller) */
 static XInputGetState_t g_xinput;
 
 #define PL              PLAYERS_MAX
@@ -284,14 +284,61 @@ static u8 ONI_FC auto_aim(u8 *shooter, u8 *active, u8 *target)
 
 static void set_bit(u32 *rec, int bit) { rec[bit >> 5] |= 1u << (bit & 31); }
 
+/* A stick's axis past the dead zone, 0..1 from its edge on; squared ("fine aim near the center")
+ * unless that's off */
 static float stick(short v)
 {
-	float f = v / 32767.0f;
+	float f = v / 32767.0f, dead = g_ps.dead_zone * 0.01f;
 	float a = f < 0 ? -f : f;
-	if (a < 0.2f) return 0;                     /* dead zone */
-	a = (a - 0.2f) / 0.8f;
+	if (a < dead) return 0;
+	a = (a - dead) / (1.0f - dead);
 	if (a > 1) a = 1;
-	return (f < 0 ? -1 : 1) * a * a;            /* fine aim near the center */
+	if (g_ps.fine_aim) a *= a;
+	return (f < 0 ? -1 : 1) * a;
+}
+
+/* The controller's buttons and triggers, by PAD_* input: XInput's button bits, triggers past 64 */
+static const u16 g_padBit[PAD_INPUTS] = {
+	[PAD_A] = 0x1000, [PAD_B] = 0x2000, [PAD_X] = 0x4000, [PAD_Y] = 0x8000, [PAD_LB] = 0x0100, [PAD_RB] = 0x0200,
+	[PAD_L3] = 0x0040, [PAD_R3] = 0x0080, [PAD_BACK] = 0x0020, [PAD_START] = 0x0010, [PAD_UP] = 0x0001,
+	[PAD_DOWN] = 0x0002, [PAD_LEFT] = 0x0004, [PAD_RIGHT] = 0x0008,
+};
+
+static u32 pad_inputs(const XINPUT_STATE *s)
+{
+	u32 down = 0;
+	for (int i = 0; i < PAD_INPUTS; i++)
+		if (g_padBit[i] && (s->buttons & g_padBit[i])) down |= 1u << i;
+	if (s->lt > 64) down |= 1u << PAD_LT;
+	if (s->rt > 64) down |= 1u << PAD_RT;
+	return down;
+}
+
+/* Which buttons are down on controller pad (0-3): bit PAD_*; -1 when it isn't connected */
+int players_pad_inputs(int pad)
+{
+	XINPUT_STATE s;
+	if (!g_xinput || g_xinput((u32)(pad & 3), &s)) return -1;
+	return (int)pad_inputs(&s);
+}
+
+/* The layout Arklite had built in: A jump, B crouch, X punch, Y kick, L3 block, LB walk, RB action,
+ * Back hypo, d-pad up reload, left and right swap, down drop, RT fire, LT alternate fire, R3 crouch */
+void players_pad_defaults(PadSettings *p)
+{
+	static const u8 map[PAD_INPUTS] = {
+		[PAD_A] = 27, [PAD_B] = 28, [PAD_X] = 29, [PAD_Y] = 30, [PAD_L3] = 31, [PAD_LB] = 32, [PAD_RB] = 33,
+		[PAD_BACK] = 34, [PAD_UP] = 35, [PAD_LEFT] = 36, [PAD_RIGHT] = 36, [PAD_DOWN] = 37, [PAD_RT] = 38,
+		[PAD_LT] = 39, [PAD_R3] = 40,
+	};
+	p->pad = 0;
+	p->aim = 8;
+	p->invert = 0;
+	p->vertical = 50;
+	p->dead_zone = 20;
+	p->fine_aim = 1;
+	p->southpaw = 0;
+	memcpy(p->map, map, sizeof map);
 }
 
 static void poll_pad(u32 *rec, u32 ticks)
@@ -300,29 +347,25 @@ static void poll_pad(u32 *rec, u32 ticks)
 	const short move = 12000;
 
 	memset(rec, 0, 0x30);
-	if (!g_xinput || g_xinput(g_pad, &s)) return;   /* no gamepad: player 2 stands */
+	if (!g_xinput || g_xinput((u32)g_ps.pad, &s)) return;   /* no gamepad: player 2 stands */
+	if (g_ps.southpaw) {   /* left-handed: move with the right stick, aim with the left */
+		short x = s.lx, y = s.ly;
+		s.lx = s.rx; s.ly = s.ry;
+		s.rx = x; s.ry = y;
+	}
 	if (s.ly > move) set_bit(rec, 21);
 	if (s.ly < -move) set_bit(rec, 22);
 	if (s.lx < -move) set_bit(rec, 25);
 	if (s.lx > move) set_bit(rec, 26);
-	if (s.buttons & 0x1000) set_bit(rec, 27);      /* A */
-	if (s.buttons & 0x2000) set_bit(rec, 28);      /* B */
-	if (s.buttons & 0x4000) set_bit(rec, 29);      /* X */
-	if (s.buttons & 0x8000) set_bit(rec, 30);      /* Y */
-	if (s.buttons & 0x0040) set_bit(rec, 31);      /* L3 */
-	if (s.buttons & 0x0100) set_bit(rec, 32);      /* LB */
-	if (s.buttons & 0x0200) set_bit(rec, 33);      /* RB */
-	if (s.buttons & 0x0020) set_bit(rec, 34);      /* Back */
-	if (s.buttons & 0x0001) set_bit(rec, 35);      /* d-pad up */
-	if (s.buttons & 0x000c) set_bit(rec, 36);      /* d-pad left/right */
-	if (s.buttons & 0x0002) set_bit(rec, 37);      /* d-pad down */
-	if (s.rt > 64) set_bit(rec, 38);
-	if (s.lt > 64) set_bit(rec, 39);
-	if (s.buttons & 0x0080) set_bit(rec, 40);      /* R3 */
+	{   /* the buttons, through the layout (Options > More... > Controller) */
+		u32 down = pad_inputs(&s);
+		for (int i = 0; i < PAD_INPUTS; i++)
+			if ((down >> i & 1) && g_ps.map[i]) set_bit(rec, g_ps.map[i]);
+	}
 	/* aim for every tick this frame, since only the first tick gets the record */
-	float lr = stick(s.rx) * g_aim_speed * ticks;
-	float ud = stick(s.ry) * g_aim_speed * 0.5f * ticks;
-	if (g_invert_y) ud = -ud;
+	float lr = stick(s.rx) * g_ps.aim * ticks;
+	float ud = stick(s.ry) * g_ps.aim * (g_ps.vertical * 0.01f) * ticks;
+	if (g_ps.invert) ud = -ud;
 	memcpy(&rec[9], &lr, 4);
 	memcpy(&rec[10], &ud, 4);
 }
@@ -1558,6 +1601,83 @@ static void respawn_tick(const u32 *p1_input)
 	}
 }
 
+/* Player 2's controller settings (Arklite.ini [players]: p2_pad, p2_aim_speed, p2_invert_y,
+ * p2_vertical_aim, p2_dead_zone, p2_fine_aim, p2_southpaw, p2_button_<a, b, ..., right> = an action
+ * name or none) */
+static const char *const g_padNames[PAD_INPUTS] = {
+	[PAD_A] = "a", [PAD_B] = "b", [PAD_X] = "x", [PAD_Y] = "y", [PAD_LB] = "lb", [PAD_RB] = "rb", [PAD_LT] = "lt",
+	[PAD_RT] = "rt", [PAD_L3] = "l3", [PAD_R3] = "r3", [PAD_BACK] = "back", [PAD_START] = "start", [PAD_UP] = "up",
+	[PAD_DOWN] = "down", [PAD_LEFT] = "left", [PAD_RIGHT] = "right",
+};
+static const struct { u8 bit; const char *name; } g_padActions[] = {
+	{ 27, "jump" }, { 28, "crouch" }, { 29, "punch" }, { 30, "kick" }, { 31, "block" }, { 32, "walk" },
+	{ 33, "action" }, { 34, "hypo" }, { 35, "reload" }, { 36, "swap" }, { 37, "drop" }, { 38, "fire1" },
+	{ 39, "fire2" }, { 40, "fire3" },
+};
+
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static void pad_tidy(PadSettings *p)
+{
+	p->pad &= 3;
+	p->aim = clampi(p->aim, 1, 20);
+	p->invert = p->invert != 0;
+	p->vertical = clampi(p->vertical, 10, 100);
+	p->dead_zone = clampi(p->dead_zone, 5, 50);
+	p->fine_aim = p->fine_aim != 0;
+	p->southpaw = p->southpaw != 0;
+}
+
+static void pad_load(void)
+{
+	char key[32], v[32];
+	players_pad_defaults(&g_ps);
+	g_ps.pad = GetPrivateProfileIntA("players", "p2_pad", 0, ini_path());
+	g_ps.aim = (int)GetPrivateProfileIntA("players", "p2_aim_speed", 8, ini_path());
+	g_ps.invert = GetPrivateProfileIntA("players", "p2_invert_y", 0, ini_path());
+	g_ps.vertical = (int)GetPrivateProfileIntA("players", "p2_vertical_aim", 50, ini_path());
+	g_ps.dead_zone = (int)GetPrivateProfileIntA("players", "p2_dead_zone", 20, ini_path());
+	g_ps.fine_aim = GetPrivateProfileIntA("players", "p2_fine_aim", 1, ini_path());
+	g_ps.southpaw = GetPrivateProfileIntA("players", "p2_southpaw", 0, ini_path());
+	for (int i = 0; i < PAD_INPUTS; i++) {
+		fmt(key, "p2_button_%s", g_padNames[i]);
+		GetPrivateProfileStringA("players", key, "", v, sizeof v, ini_path());
+		if (!v[0]) continue;   /* (missing: the default) */
+		g_ps.map[i] = 0;
+		for (u32 a = 0; a < sizeof g_padActions / sizeof g_padActions[0]; a++)
+			if (str_len(v) == str_len(g_padActions[a].name) && str_ieq_n(v, g_padActions[a].name, 32)) g_ps.map[i] = g_padActions[a].bit;
+	}
+	pad_tidy(&g_ps);
+}
+
+void players_pad_get(PadSettings *p) { *p = g_ps; }
+
+void players_pad_set(const PadSettings *p, int save)
+{
+	char v[32], key[32];
+	g_ps = *p;
+	pad_tidy(&g_ps);
+	if (!save) return;
+	fmt(v, "%d", g_ps.pad);
+	WritePrivateProfileStringA("players", "p2_pad", v, ini_path());
+	fmt(v, "%d", g_ps.aim);
+	WritePrivateProfileStringA("players", "p2_aim_speed", v, ini_path());
+	WritePrivateProfileStringA("players", "p2_invert_y", g_ps.invert ? "1" : "0", ini_path());
+	fmt(v, "%d", g_ps.vertical);
+	WritePrivateProfileStringA("players", "p2_vertical_aim", v, ini_path());
+	fmt(v, "%d", g_ps.dead_zone);
+	WritePrivateProfileStringA("players", "p2_dead_zone", v, ini_path());
+	WritePrivateProfileStringA("players", "p2_fine_aim", g_ps.fine_aim ? "1" : "0", ini_path());
+	WritePrivateProfileStringA("players", "p2_southpaw", g_ps.southpaw ? "1" : "0", ini_path());
+	for (int i = 0; i < PAD_INPUTS; i++) {
+		const char *name = "none";
+		for (u32 a = 0; a < sizeof g_padActions / sizeof g_padActions[0]; a++)
+			if (g_ps.map[i] == g_padActions[a].bit) name = g_padActions[a].name;
+		fmt(key, "p2_button_%s", g_padNames[i]);
+		WritePrivateProfileStringA("players", key, name, ini_path());
+	}
+}
+
 void players_install(void)
 {
 	static const u32 spawn_sites[] = { 0x48a2ee, 0x48a419, 0x48a518 };
@@ -1565,11 +1685,12 @@ void players_install(void)
 	const u8 *p = (const u8 *)ONcTick_SetInputCall;
 	HANDLE x;
 
+	pad_load();
+	x = LoadLibraryA("xinput1_3.dll");   /* (Options' Controller page reads it too, player 2 or not) */
+	if (!x) x = LoadLibraryA("xinput9_1_0.dll");
+	g_xinput = x ? (XInputGetState_t)GetProcAddress(x, "XInputGetState") : 0;
 	g_enabled = GetPrivateProfileIntA("players", "p2", 1, ini_path()) != 0;
 	if (!g_enabled) return;
-	g_pad = GetPrivateProfileIntA("players", "p2_pad", 0, ini_path()) & 3;
-	g_aim_speed = (float)(int)GetPrivateProfileIntA("players", "p2_aim_speed", 8, ini_path());
-	g_invert_y = GetPrivateProfileIntA("players", "p2_invert_y", 0, ini_path()) != 0;
 	{
 		char buf[16];
 		const char *s = buf;
@@ -1602,9 +1723,6 @@ void players_install(void)
 	for (u32 i = 0; i < 2; i++) patch_call(aim_sites[i], (u32)ONrCharacter_AutoAim, (u32)auto_aim);
 	patch_call(ONcTick_SetInputCall, (u32)ONrCharacter_SetInput, (u32)set_input);
 	killcam_install();
-	x = LoadLibraryA("xinput1_3.dll");
-	if (!x) x = LoadLibraryA("xinput9_1_0.dll");
-	g_xinput = x ? (XInputGetState_t)GetProcAddress(x, "XInputGetState") : 0;
 	log_msg("players: player 2 on gamepad %d%s (place a second character with the Player flag)",
-	        g_pad, g_xinput ? "" : ", but XInput didn't load");
+	        g_ps.pad, g_xinput ? "" : ", but XInput didn't load");
 }

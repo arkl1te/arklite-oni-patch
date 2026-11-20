@@ -41,11 +41,11 @@
  * and name." at the very top, centered, in the chat hint's plain gray. The F2 character menu
  * (char_menu.c) is drawn last, over all of it.
  *
- * The FPS counter (Options > More...) is here for the same text, but not in the HUD, which is
+ * The FPS counter (Options > More... > Display) is here for the same text, but not in the HUD, which is
  * skipped in cutscenes and with the UI hidden: it goes after the console display (0x430430,
  * called at 0x4fbe7c by every frame of the game display 0x4fb480), in the score's corner.
  *
- * HUD Centering (Options > More..., hud_scale.c) moves the corners in too: the top right block
+ * HUD Centering (Options > More... > Display, hud_scale.c) moves the corners in too: the top right block
  * (FPS, score, time left) and the kill feed (top left) as far as their widest line lets them, so
  * at 100% each ends MARGIN / 2 short of the middle. A block's width only grows while it shows, so
  * it doesn't twitch as lines come and go. */
@@ -311,8 +311,10 @@ static int draw_lobby(const NetHud *h, int width, int y)
 		text("Watching: /join to play", x, y, CENTER, WHITE);
 	else if (dev_mode())   /* F3 is a developer key there (common.c dev_mode) */
 		text("Developer mode: F3 is off", x, y, CENTER, RED);
-	else
-		text(h->ready ? "Press F3 to be unready" : "Press F3 to be ready", x, y, CENTER, h->ready ? GREEN : RED);
+	else {
+		fmt(line, h->ready ? "Press %s to be unready" : "Press %s to be ready", ak_text(AK_READY));
+		text(line, x, y, CENTER, h->ready ? GREEN : RED);
+	}
 	y += g_line_height + GAP4;
 	if (h->match_on)
 		fmt(line, "A match is on: you play when it ends");
@@ -617,7 +619,11 @@ static void ONI_FC timer_display(void *timer)
 	/* the warm-up's F2 hint at the very top, in the chat hint's style (F2 does nothing while the
 	 * chat or the pause menu has the keyboard) */
 	if (h.state == NETHUD_MATCH && h.warmup && !h.over && !chat_blocking() && !live_menu_open() && !char_menu_open() && !dev_mode())
-		mp_hud_text_plain("Press F2 to change character and name.", width / 2, WARMUP_HINT_Y, MP_CENTER, HINT_GRAY);
+	{
+		char hint[96];
+		fmt(hint, "Press %s to change character and name.", ak_text(AK_CHAR_MENU));
+		mp_hud_text_plain(hint, width / 2, WARMUP_HINT_Y, MP_CENTER, HINT_GRAY);
+	}
 	chat_draw(width, height);
 	if (h.desynced) {
 		char line[MAX_PATH + 48];

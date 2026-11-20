@@ -244,14 +244,15 @@ static int focused(void)
 /* ---- Keys ----------------------------------------------------------------------------------- */
 
 enum { K_F4, K_TAB, K_ESC, K_Q, K_E, K_R, K_F, K_LMB, K_RMB, K_CTRL, K_COUNT };
-static const int g_vk[K_COUNT] = { 0x73, 0x09, 0x1b, 'Q', 'E', 'R', 'F', 0x01, 0x02, 0x11 };
+static int g_vk[K_COUNT] = { 0x73, 0x09, 0x1b, 'Q', 'E', 'R', 'F', 0x01, 0x02, 0x11 };   /* F4: keys.c AK_PHOTO */
 static u32 g_keyDown, g_keyHit;
 
 /* Every frame, the panel's too, so a key that closed the panel isn't a new press after it */
 static void keys_poll(void)
 {
 	u32 now = 0;
-	if (focused())
+	g_vk[K_F4] = (int)ak_vk(AK_PHOTO);
+	if (focused() && !options_capturing())
 		for (int k = 0; k < K_COUNT; k++)
 			if (GetAsyncKeyState(g_vk[k]) & 0x8000) now |= 1u << k;
 	g_keyHit = now & ~g_keyDown;
@@ -756,9 +757,12 @@ void photo_draw(int width, int height)
 	}
 	mp_hud_text_plain("Mouse: look   Move keys: fly   Jump/Crouch: up/down   Walk or Ctrl: slow   Wheel: zoom",
 	                  width / 2, y + lh, MP_CENTER, 0xffe0e0e0u);
-	mp_hud_text_plain(g_orbit ? "Q/E: tilt   R: level   F: free fly   Clicks: next character   Tab: settings   F4: exit"
-	                          : "Q/E: tilt   R: level   F: orbit a character   Tab: settings   F4: exit",
-	                  width / 2, y + 2 * lh, MP_CENTER, 0xffe0e0e0u);
+	{
+		char line[160];
+		fmt(line, g_orbit ? "Q/E: tilt   R: level   F: free fly   Clicks: next character   Tab: settings   %s: exit"
+		                  : "Q/E: tilt   R: level   F: orbit a character   Tab: settings   %s: exit", ak_text(AK_PHOTO));
+		mp_hud_text_plain(line, width / 2, y + 2 * lh, MP_CENTER, 0xffe0e0e0u);
+	}
 }
 
 /* ---- Settings panel ------------------------------------------------------------------------- */

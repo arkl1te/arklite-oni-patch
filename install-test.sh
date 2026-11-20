@@ -10,7 +10,7 @@
 #
 # The release isn't touched:
 #   AE/arklite-test/Arklite.dll   this test build
-#   AE/arklite-test/build.txt     its commit and date (Options > More... shows them)
+#   AE/arklite-test/build.txt     its commit and date (Options > More... > Other shows them)
 #   AE/arklite-test/active        Oni runs the test build while this file is there
 #   AE/arklite-test/Arklite.ini, persist.dat, saves/
 #                                 its own options and saves: copies of the release's, made the first
@@ -18,7 +18,7 @@
 #   AE/realbink.dll               Arklite's loader, a version that can run the test build (it runs the
 #                                 release as before whenever arklite-test/active isn't there)
 #   AE/bink_orig.dll              AE's original realbink.dll (Bink), kept as install.sh keeps it
-# Options > More... switches between the test build and the release (from the next start).
+# Options > More... > Other switches between the test build and the release (from the next start).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd -P)"
 MARKER="Arklite.dll not found"   # a string only Arklite's loader contains
@@ -107,7 +107,7 @@ rm -f "$AE/realbink.dll"
 cp "$HERE/arklite_loader.dll" "$AE/realbink.dll"
 : > "$T/active"
 echo "Arklite test build $(head -n1 "$HERE/build.txt") installed into $T."
-echo "Start Oni as usual: the bottom of the screen shows the test build. Options > More... switches back"
+echo "Start Oni as usual: the bottom of the screen shows the test build. Options > More... > Other switches back"
 echo "to the release; uninstall-test.sh removes the test build and its saves."
 [ -z "$SAME" ] || echo "The zip was extracted straight into AE, so its Arklite.dll had replaced the release's there."
 [ -n "$RELEASE" ] || echo "Note: no Arklite release in $AE: switched off, Oni runs without Arklite. install.sh from a release zip puts one beside the test build."

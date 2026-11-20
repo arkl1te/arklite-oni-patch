@@ -234,6 +234,7 @@ static int g_fx_loaded, g_fx_preview;
 #define PLAIN_OPACITY         0.3f   /* (user, 2026-11-19; 0.5 before) */
 static int g_fx_chain;
 static int g_single_player;   /* Arklite.ini [singleplayer] use_new_cloak_shader=1: self_view off the network too */
+static int g_original_self;   /* [multiplayer] original_cloak_shader=1 (Options > More... > Gameplay): no self_view in network games */
 static float self_opacity(void) { return g_fx_chain ? FX(FX_OPACITY) : PLAIN_OPACITY; }
 
 int invis_fx_count(void) { return FX_COUNT; }
@@ -267,6 +268,7 @@ static void fx_load(void)
 	invis_fx_reset();
 	g_fx_chain = CLOAK_FX_MENU || GetPrivateProfileIntA("multiplayer", "cloak_preset", 0, ini_path()) != 0;
 	g_single_player = GetPrivateProfileIntA("singleplayer", "use_new_cloak_shader", 0, ini_path()) != 0;
+	g_original_self = GetPrivateProfileIntA("multiplayer", "original_cloak_shader", 0, ini_path()) != 0;
 	if (g_single_player) log_msg("invis: [singleplayer] use_new_cloak_shader=1: the player's own cloaked look off the network too (single player, local Custom Game)");
 	log_msg("invis: the cloaked player's own body: %s", g_fx_chain ? "the filter chain's preset (cloak_preset=1)" : "plain, at 30%");
 	if (!CLOAK_FX_MENU) return;   /* (no menu: the defaults, whatever an older Arklite.ini kept) */
@@ -355,7 +357,19 @@ static int self_view(u8 *c)
 {
 	u8 *gs = ONgGameState;
 	if (!gs || c != GS_PLAYER(gs)) return 0;
-	return net_active() ? net_watching() == -1 : g_single_player;
+	return net_active() ? net_watching() == -1 && !g_original_self : g_single_player;
+}
+
+/* Options > More... > Gameplay > "Use original invisibility shader": a cloaked player sees their own body as
+ * Oni draws it (the fade out, the shimmer) in network games. Everyone else's look is the same
+ * either way: other cloaked players stay hidden (user, 2026-11-19). */
+int invis_original_self(void) { fx_load(); return g_original_self; }
+
+void invis_set_original_self(int on, int save)
+{
+	fx_load();
+	g_original_self = on != 0;
+	if (save) WritePrivateProfileStringA("multiplayer", "original_cloak_shader", g_original_self ? "1" : "0", ini_path());
 }
 
 int invis_hidden(u8 *c)

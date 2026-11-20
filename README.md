@@ -16,11 +16,15 @@ Arklite's aim is to be the Oni update that never came.
 - **Barabas can regenerate** when you play him: crouch, let go of crouch, then press Action.
 - **Custom Game** on the main menu lists every custom level. Play it alone or host it. Joiners who don't have the map download it from the host, and a host whose AE mods changed level0 sends joiners only what differs, as a small patch (a 197 MB modded level0 comes as 7.5 MB), kept apart from their own files. The Host page lets you switch the map, shows how much a new player without mods will download and which mods you have installed, has **Mutators** in Unreal Tournament's style (double-click to move one between Available and Enabled): allow Mutant Muro, Shinatama and Hasegawa, or Mini Striker (they're left out of the character menu otherwise), Daodan for All (overhealed, everyone gets Konoko's Daodan power), No Weapons, a Screaming Cannon whose cell flies twice as fast, a Plasma Rifle that fires twice as fast, a Super Ball Gun whose ball flies twice as fast, Bombs For Days (everyone dies as the Mad Bomber does), Jamming Guns (your gun may jam: reload it, maybe drop it, to fix it), or One Character (each match picks one character for everyone), and sets a message of the day that every player who enters sees in the chat. **Double-click a blue map to host it.** The Join page shows the selected server's mods and how much you'd download to join it, and **Spectate** watches a game, a full one too, without anyone waiting for you.
 - **HUD scaling** from 50% to 300%, and stays (almost) sharp. The stock HUD gets tiny at high resolutions.
-- **HUD Centering** in Options > More...: from the corners (0%) to the two rings side by side in the middle (100%), handy on wide screens. The default, 4:3, puts the rings where a 4:3 screen would have them. The multiplayer corners (score, kill feed, chat, FPS) come in with them.
+- **More options** in Options → **More...**, with tabs for Display, Audio, Gameplay, Input, Controller and Other. Every change is saved at once; a new resolution waits for **Apply** on the Display tab. **Reset All** puts the defaults back. A toggle under Other opens this page straight from the menus, skipping the original one.
+- **Player 2's controller** in Options → More... → Controller: which controller, aim speed, vertical aim, dead zone, Invert Y, fine aim, left-handed sticks, and every button rebindable.
+- **Rebind every key** in Options > More... > Input, Arklite's own too (F2, F3, F4, F12, chat, votes). Click a key, press the new one.
+- **HUD Centering** in Options > More... > Display: from the corners (0%) to the two rings side by side in the middle (100%), handy on wide screens. The default, 4:3, puts the rings where a 4:3 screen would have them. The multiplayer corners (score, kill feed, chat, FPS) come in with them.
 - **Multiplayer text grows with the resolution**: as it was at 1050 pixels tall, bigger above, smaller below.
 - **Sound, Music and Voice volume bars**, with all character speech and taunts on Voice.
-- **An FPS counter**, off by default, in Options > More...
-- **Mouse sensitivity** in Options > More...: a slider from 0.10 to 4.00, and a box beside it for any exact value, higher or lower (1.000 is Oni's own speed).
+- **An FPS counter**, off by default, in Options > More... > Display.
+- **A bigger mouse arrow in the menus**: Cursor Scale in Options > More... > Display, 50% to 400%.
+- **Mouse sensitivity** in Options > More... > Input: a slider from 0.10 to 4.00, and a box beside it for any exact value, higher or lower (1.000 is Oni's own speed).
 - **Mouse wheel in the menus**: it scrolls lists, moves the slider under the cursor and turns the pages of the F1 screen.
 - **Transparent pause menu**, and the level music keeps playing behind it if you like, fading out when you leave.
 - **255 characters**, all active at once, so big fights no longer crash the game.
@@ -29,9 +33,9 @@ Arklite's aim is to be the Oni update that never came.
 - **Fixed tiny strikers** outside the dream lab.
 - **Force fields show one shell**, its front only, instead of every layer of it glowing through.
 - **Photo mode with F4** in single player, cutscenes included: the game freezes and the camera flies free or circles a character, with tilt (Q/E), zoom (mouse wheel) and a settings panel on Tab: field of view, flight speed, hiding the HUD or your character, a thirds grid, cinema bars and a button that steps the game one frame. F4 again puts everything back as it was. It doesn't work in multiplayer.
-- **Screenshots with F12**, anywhere: in a level, in the menus or while a level loads. They're saved as PNG in `AE/screenshots/`, and you hear the game-saved sound when one is done. Oni's own screenshot key does the same: bind one in `AE/key_config.txt` (`bind fkey11 to screenshot`).
+- **Screenshots with F12**, anywhere: in a level, in the menus or while a level loads. They're saved in `AE/screenshots/` as PNG, JPEG or BMP (Options > More... > Other), and you hear the game-saved sound when one is done. Oni's own screenshot key does the same: bind one in Options > More... > Input.
 - **A crash log** in `AE/logs/`, dated, with the last three games kept, for when something goes wrong.
-- **Problem reports**: when a network game goes out of sync, a player drops, Oni crashes or Oni's memory gets damaged, Arklite sends its log (and the game's state around a desync) to the Arklite helper so the bug can be found. Addresses, chat and your folders are taken out first; the players' names stay. Turn it off with `send=0` under `[reports]` in `AE/Arklite.ini`.
+- **Problem reports**: when a network game goes out of sync, a player drops, Oni crashes or Oni's memory gets damaged, Arklite sends its log (and the game's state around a desync) to the Master Server so the bug can be found. Addresses, chat and your folders are taken out first; the players' names stay. Turn it off with `send=0` under `[reports]` in `AE/Arklite.ini`.
 
 Everything is in Options → **More...** and in the **Custom Game** menu. Press F1 in a match for the scoreboard, and F2 to change character. Press F4 in single player for photo mode.
 
