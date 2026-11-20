@@ -615,6 +615,7 @@ int  menu_wheel_hud_take(void);       /* notches turned while the F2 menu is up 
 void screenshot_install(void);       /* screenshot.c: F12 saves the frame to screenshots\ */
 void screenshot_request(void);       /* save the next frame drawn, as F12 does */
 int  screenshot_pending(void);       /* the next frame drawn will be saved */
+int  screenshot_key(u32 key);        /* Oni key code key is an F-key bound to "screenshot" (shots in menus too) */
 int  menu_wheel_photo_take(void);    /* menu_wheel.c: whole notches turned while photo mode is on (up is positive) */
 
 /* ---- photo.c ----------------------------------------------------------------------------- */

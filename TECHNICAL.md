@@ -339,6 +339,10 @@ while Ctrl is held (Ctrl+Shift or Ctrl+Alt with a letter is a developer key). F1
 developer keys and keep working. `/` commands need the chat, so they wait until developer mode is off, and
 so does readying up for a match (the lobby says "Developer mode: F3 is off").
 
+Oni's record_screen developer key saves every frame as a PNG
+(`AE/screenshots/Oni_<date>_<time>_frame00001.png` on), and `gs_screen_shot_reduce` shrinks those
+and the screenshot key's pictures by 2^n.
+
 ## Starting single player after a network game
 
 New Game and Load Game (from the main menu, or from the pause menu during a network game) leave the

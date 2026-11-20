@@ -29,7 +29,7 @@ Arklite's aim is to be the Oni update that never came.
 - **Fixed tiny strikers** outside the dream lab.
 - **Force fields show one shell**, its front only, instead of every layer of it glowing through.
 - **Photo mode with F4** in single player, cutscenes included: the game freezes and the camera flies free or circles a character, with tilt (Q/E), zoom (mouse wheel) and a settings panel on Tab: field of view, flight speed, hiding the HUD or your character, a thirds grid, cinema bars and a button that steps the game one frame. F4 again puts everything back as it was. It doesn't work in multiplayer.
-- **Screenshots with F12**, anywhere: in a level, in the menus or while a level loads. They're saved as PNG in `AE/screenshots/`, and you hear the game-saved sound when one is done.
+- **Screenshots with F12**, anywhere: in a level, in the menus or while a level loads. They're saved as PNG in `AE/screenshots/`, and you hear the game-saved sound when one is done. Oni's own screenshot key does the same: bind one in `AE/key_config.txt` (`bind fkey11 to screenshot`).
 - **A crash log** in `AE/logs/`, dated, with the last three games kept, for when something goes wrong.
 - **Problem reports**: when a network game goes out of sync, a player drops, Oni crashes or Oni's memory gets damaged, Arklite sends its log (and the game's state around a desync) to the Arklite helper so the bug can be found. Addresses, chat and your folders are taken out first; the players' names stay. Turn it off with `send=0` under `[reports]` in `AE/Arklite.ini`.
 

@@ -1,16 +1,28 @@
 /* F12 saves a screenshot to AE\screenshots\Oni_<date>_<time>.png, then plays the game-saved sound
  * (impulse autosave), anywhere a frame is drawn: in a level, in the menus and on loading screens.
  *
- * Oni's own "screenshot" input (Oni_GameState.c iScreenShot, a .bmp in the game folder) is bound
- * to F13, a Mac key that PC keyboards lack, and only runs in a game tick, so it misses the menus
- * and loading. Instead, both of Oni's frame presents (gl_display_back_buffer 0x408340 and the
- * Matrox variant 0x408360) call SwapBuffers through the import at 0x529038; those two calls come
- * here, which reads the finished back buffer right before the swap.
+ * Both of Oni's frame presents (gl_display_back_buffer 0x408340 and the Matrox variant 0x408360)
+ * call SwapBuffers through the import at 0x529038; those two calls come here, which reads the
+ * finished back buffer right before the swap.
  *
  * The key is polled on a thread every 10 ms, so a tap counts even while a loading screen draws a
  * frame only now and then; the next frame drawn is the one saved. Encoding and writing run on
  * another thread so the game doesn't hitch: GDI+ writes a PNG, and a BMP is written if GDI+ can't.
- * The sound plays from the next frame after the file is closed. */
+ * The sound plays from the next frame after the file is closed.
+ *
+ * Oni's own screenshot (Oni_GameState.c iScreenShot: screen_shot#####.bmp in the game folder,
+ * shrunk by 2^gs_screen_shot_reduce) comes here too. It has two callers, both inlined:
+ *   - the "screenshot" input (key_config.txt binds fkey13, a Mac key; any key can be bound), read
+ *     in a game tick at 0x4f6234. The tick no longer saves anything: the F12 thread also polls the
+ *     keys bound to "screenshot" (LIgBindingArray), so they work in the menus and on loading screens
+ *     too and save a PNG like F12's, with the sound. A rollback's re-run ticks would also have
+ *     repeated the tick's shot. F-keys (Print Screen, Scroll Lock and Pause are F13-F15 to Oni) and
+ *     mouse buttons 3-4 count anywhere; other keys only where the game reads them (a level, no
+ *     console, chat or photo mode), so typing takes no shots.
+ *   - record_screen (a developer key: Oni draws every frame at a fixed step), at 0x4fb185 once a
+ *     frame: every frame is saved as Oni_<date>_<time>_frame#####.png, without the sound. The game
+ *     waits for the previous frame's file instead of skipping a frame.
+ * Both keep gs_screen_shot_reduce (0x5ece98): the picture is box-averaged down by 2^n (n <= 8). */
 #include "arklite.h"
 
 void *memset(void *d, int c, unsigned n);
@@ -21,6 +33,7 @@ typedef struct { int left, top, right, bottom; } RECT;
 
 __declspec(dllimport) HANDLE WINAPI CreateThread(void *, u32, u32 (WINAPI *)(void *), void *, u32, u32 *);
 __declspec(dllimport) void   WINAPI Sleep(u32);
+__declspec(dllimport) u32    WINAPI GetTickCount(void);
 __declspec(dllimport) void * WINAPI VirtualAlloc(void *, u32, u32, u32);
 __declspec(dllimport) int    WINAPI VirtualFree(void *, u32, u32);
 __declspec(dllimport) int    WINAPI CloseHandle(HANDLE);
@@ -46,6 +59,34 @@ __declspec(dllimport) int    WINAPI DeleteFileA(const char *);
 #define ONcSwapBuffersImport 0x529038
 static const u32 g_sites[] = { 0x40834c, 0x40838f };
 
+/* Oni's own screenshot. Both callers inline iScreenShot as the same 53 bytes, from loading the
+ * reduce amount to disposing of the file ref:
+ *   mov edi,[gs_screen_shot_reduce]; push 99999; push &number; mov edx,".bmp"; mov ecx,"screen_shot";
+ *   call BFrFileRef_MakeUnique; mov esi,eax; test esi,esi; je end; mov edx,edi; mov ecx,esi;
+ *   call iWriteScreenToFile; mov ecx,esi; call BFrFileRef_Dispose; end:
+ * The input's becomes `jmp end` (the key thread takes the key), record_screen's `call record_frame;
+ * jmp end`. What follows reloads eax, ecx and edx and doesn't read esi or edi (their values differ on
+ * the path that skips the block). */
+#define ONcShotBlockLen    0x35
+#define ONcShotInputSite   0x4f6234   /* ONiGameState_ProcessInput: buttonWentDown & screenshot */
+#define ONcShotRecordSite  0x4fb185   /* ONrGameState_Update: if (local.recordScreen) */
+#define ONgScreenShotReduce (*(volatile int *)0x5ece98)   /* gs_screen_shot_reduce */
+#define SHOT_REDUCE_MAX    8          /* 1/256: the box sum stays in 32 bits */
+
+/* The local input's bindings (BFW_LocalInput.c): 100 of { input, action }, input 0 when unused */
+typedef struct { u32 input; const void *action; } LItBinding;
+#define LIgBindingArray    ((volatile LItBinding *)0x55fa20)
+#define LIcMaxBindings     100
+#define LIgScreenShotAction ((const void *)0x52e028)   /* the "screenshot" action's description */
+#define LIgVKTranslation   ((const u8 *)0x5293b8)      /* a VK_ code's Oni key code, 0 for none */
+#define LIgMode            (*(volatile int *)0x55fd44)   /* LIrMode_Get 0x403f60 returns it */
+#define LIcMode_Game       1
+#define LIcKeyCode_F1      0x81
+#define LIcKeyCode_F15     0x8f       /* F13-F15 are also printscreen, scrolllock and pause */
+#define LIcMouseCode_Button4 4        /* mousebutton1-4 are inputs 1-4 */
+#define BOUND_KEYS_MAX     8
+static int g_game_keys;           /* the tick's own shot is off: the key thread reads the screenshot keys */
+
 typedef int (WINAPI *SwapBuffersFn)(void *);
 
 /* opengl32 */
@@ -64,6 +105,9 @@ static void (WINAPI *gl_GetIntegerv)(u32, int *);
 static u32  (WINAPI *gl_GetError)(void);
 
 static volatile int g_request;   /* F12 went down: save the next frame */
+static volatile int g_request_reduce;   /* ...shrunk by 2^this (the screenshot key's: gs_screen_shot_reduce) */
+static volatile int g_request_key;      /* ...for the screenshot key (the log says so) */
+static volatile int g_record;    /* record_screen: save the next frame drawn as the recording's next */
 static volatile int g_busy;      /* a shot is being written (one at a time) */
 static volatile int g_done;      /* written: play the sound */
 static char g_to[MAX_PATH];      /* screenshot_request_to: the next shot's name (without .png), "" for the usual */
@@ -71,7 +115,13 @@ static char g_to_written[MAX_PATH];   /* that shot, written (screenshot_written)
 static volatile int g_to_ready;
 static int g_gl_state;           /* 0 not looked up, 1 ok, 2 missing */
 
-typedef struct { u8 *pixels; int w, h, stride; char camera[96]; } Shot;   /* camera: bug_camera_text at capture */
+/* record_screen's recording: frames since it began (0: none going), the files' common start */
+static u32 g_rec_frames;
+static char g_rec_stem[MAX_PATH];
+static volatile u32 g_rec_saved, g_rec_failed;
+
+/* camera: bug_camera_text at capture; record: a recording's frame, saved as path (no extension) */
+typedef struct { u8 *pixels; int w, h, stride, reduce, key, record; char camera[96], path[MAX_PATH]; } Shot;
 static Shot g_shot;
 
 static int focused(void)
@@ -82,13 +132,64 @@ static int focused(void)
 	return pid == GetCurrentProcessId();
 }
 
+/* The keys bound to "screenshot", as VK_ codes; anywhere[i]: it counts in the menus and while
+ * typing too (an F-key, mouse button 3 or 4) */
+static int bound_keys(u8 *vk, u8 *anywhere)
+{
+	static const u8 mouse_vk[] = { 0, 0x01, 0x02, 0x04, 0x05 };   /* VK_LBUTTON, RBUTTON, MBUTTON, XBUTTON1 */
+	int n = 0;
+	for (int i = 0; i < LIcMaxBindings; i++) {
+		u32 input = LIgBindingArray[i].input;
+		if (!input || LIgBindingArray[i].action != LIgScreenShotAction) continue;
+		if (input <= LIcMouseCode_Button4) {
+			if (n < BOUND_KEYS_MAX) { vk[n] = mouse_vk[input]; anywhere[n++] = input >= 3; }
+			continue;
+		}
+		for (int v = 1; v < 256; v++)   /* every VK_ code Oni reads as that key */
+			if (LIgVKTranslation[v] == input && n < BOUND_KEYS_MAX) {
+				vk[n] = (u8)v;
+				anywhere[n++] = input >= LIcKeyCode_F1 && input <= LIcKeyCode_F15;
+			}
+	}
+	return n;
+}
+
+/* Oni key code key is an F-key bound to "screenshot", so it takes shots in the menus too
+ * (menu_wheel.c keeps it from a list's type-ahead, as F12) */
+int screenshot_key(u32 key)
+{
+	if (!g_game_keys || key < LIcKeyCode_F1 || key > LIcKeyCode_F15) return 0;
+	for (int i = 0; i < LIcMaxBindings; i++)
+		if (LIgBindingArray[i].input == key && LIgBindingArray[i].action == LIgScreenShotAction) return 1;
+	return 0;
+}
+
+static void request(int reduce, int key)
+{
+	g_request_reduce = reduce;
+	g_request_key = key;
+	g_request = 1;
+}
+
 static u32 WINAPI key_thread(void *unused)
 {
-	int was = 0;
-	for (;;) {
-		int down = (GetAsyncKeyState(VK_F12) & 0x8000) != 0 && focused();
-		if (down && !was) g_request = 1;
-		was = down;
+	u8 vk[BOUND_KEYS_MAX], anywhere[BOUND_KEYS_MAX], was[256];
+	int n = 0, was_f12 = 0;
+	memset(was, 0, sizeof was);
+	for (u32 polls = 0;; polls++) {
+		int fg = focused(), f12, game, shot = 0;
+		if (polls % 25 == 0 && g_game_keys) n = bound_keys(vk, anywhere);   /* `bind` in the console: within 250 ms */
+		f12 = fg && (GetAsyncKeyState(VK_F12) & 0x8000) != 0;
+		/* where Oni itself reads the keys (and chat.c doesn't take them) */
+		game = LIgMode == LIcMode_Game && !chat_blocking() && !photo_active();
+		for (int i = 0; i < n; i++) {
+			int down = fg && (GetAsyncKeyState(vk[i]) & 0x8000) != 0;
+			if (down && !was[vk[i]] && (anywhere[i] || game)) shot = 1;
+			was[vk[i]] = (u8)down;
+		}
+		if (f12 && !was_f12) request(0, 0);   /* (F12 bound to "screenshot" too: one shot, F12's) */
+		else if (shot) request(ONgScreenShotReduce, 1);
+		was_f12 = f12;
 		Sleep(10);
 	}
 	return 0;
@@ -180,11 +281,41 @@ static void shot_name(char *path, const char *ext)
 		fmt(path, "%s_%d%s", stem, n, ext);
 }
 
+/* gs_screen_shot_reduce, as iWriteScreenToFile's IMrImage_Scale (box): each 2^n x 2^n block
+ * averaged, a w % 2^n strip on the right and h % 2^n at the bottom left out. In place: a block's
+ * pixel is written where none still to be read lies. */
+static void shot_reduce(Shot *s)
+{
+	int n = s->reduce, f, nw, nh, ns;
+	u32 area;
+	while (n > 0 && ((s->w >> n) < 1 || (s->h >> n) < 1)) n--;
+	if (n <= 0) return;
+	f = 1 << n;
+	nw = s->w >> n;
+	nh = s->h >> n;
+	ns = (nw * 3 + 3) & ~3;
+	area = (u32)(f * f);
+	for (int y = 0; y < nh; y++) {
+		u8 *out = s->pixels + y * ns;
+		for (int x = 0; x < nw; x++) {
+			u32 sum[3] = { 0, 0, 0 };
+			for (int j = 0; j < f; j++) {
+				const u8 *p = s->pixels + (y * f + j) * s->stride + x * f * 3;
+				for (int i = 0; i < f; i++, p += 3) { sum[0] += p[0]; sum[1] += p[1]; sum[2] += p[2]; }
+			}
+			for (int c = 0; c < 3; c++) out[x * 3 + c] = (u8)((sum[c] + area / 2) / area);
+		}
+	}
+	s->w = nw;
+	s->h = nh;
+	s->stride = ns;
+}
+
 static u32 WINAPI write_thread(void *unused)
 {
 	Shot *s = &g_shot;
 	char path[MAX_PATH], full[MAX_PATH];
-	int ok;
+	int ok, w0 = s->w, h0 = s->h;
 
 	/* GL rows come bottom-up as R, G, B; both files want top-down B, G, R */
 	for (int y = 0; y < s->h / 2; y++) {
@@ -195,8 +326,24 @@ static u32 WINAPI write_thread(void *unused)
 		u8 *p = s->pixels + y * s->stride;
 		for (int x = 0; x < s->w; x++, p += 3) { u8 t = p[0]; p[0] = p[2]; p[2] = t; }
 	}
+	shot_reduce(s);
 
 	CreateDirectoryA(SHOT_DIR, 0);
+	if (s->record) {   /* a recording's frame: no sound, a line in the log only if it fails */
+		fmt(path, "%s.png", s->path);
+		ok = gdiplus_ready() && save_png(s, path);
+		if (!ok) {
+			DeleteFileA(path);
+			fmt(path, "%s.bmp", s->path);
+			ok = save_bmp(s, path);
+		}
+		if (ok) g_rec_saved++;
+		else if (g_rec_failed++ < 3) log_msg("screenshot: couldn't write %s", path);
+		VirtualFree(s->pixels, 0, 0x8000 /* MEM_RELEASE */);
+		s->pixels = 0;
+		g_busy = 0;
+		return 0;
+	}
 	char to[MAX_PATH];
 	str_cpy(to, sizeof to, g_to);
 	g_to[0] = 0;
@@ -212,8 +359,10 @@ static u32 WINAPI write_thread(void *unused)
 		ok = save_bmp(s, path);
 	}
 	if (!GetFullPathNameA(path, sizeof full, full, 0)) str_cpy(full, sizeof full, path);
-	if (ok) log_msg("screenshot: %dx%d saved to %s (%s)", s->w, s->h, full, s->camera);
-	else    log_msg("screenshot: couldn't write %s", full);
+	if (ok && s->w != w0) log_msg("screenshot: %dx%d (%dx%d, gs_screen_shot_reduce %d) saved to %s%s (%s)", s->w, s->h,
+	                              w0, h0, s->reduce, full, s->key ? " by the screenshot key" : "", s->camera);
+	else if (ok) log_msg("screenshot: %dx%d saved to %s%s (%s)", s->w, s->h, full, s->key ? " by the screenshot key" : "", s->camera);
+	else log_msg("screenshot: couldn't write %s", full);
 
 	VirtualFree(s->pixels, 0, 0x8000 /* MEM_RELEASE */);
 	s->pixels = 0;
@@ -246,7 +395,8 @@ static int gl_ready(void)
 	return g_gl_state == 1;
 }
 
-static void capture(void *dc)
+/* reduce: 2^n smaller; key: the screenshot key's; record: path is the recording's next frame */
+static void capture(void *dc, int reduce, int key, int record)
 {
 	static const u32 pack[] = { GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS };
 	int saved[4], read_buffer = GL_BACK, w, h, stride;
@@ -285,6 +435,9 @@ static void capture(void *dc)
 	g_shot.w = w;
 	g_shot.h = h;
 	g_shot.stride = stride;
+	g_shot.reduce = reduce < 0 ? 0 : reduce > SHOT_REDUCE_MAX ? SHOT_REDUCE_MAX : reduce;
+	g_shot.key = key;
+	g_shot.record = record;
 	g_busy = 1;
 	if (!CreateThread(0, 0, write_thread, 0, 0, 0)) {
 		log_msg("screenshot: couldn't start the writer");
@@ -293,6 +446,47 @@ static void capture(void *dc)
 		g_busy = 0;
 	}
 }
+
+/* A recording's frames and a shot asked for during one mustn't be skipped: wait for the file
+ * before (10 s at most, should GDI+ ever hang) */
+static int writer_idle(void)
+{
+	for (u32 start = GetTickCount(); g_busy; Sleep(1))
+		if (GetTickCount() - start > 10000) { log_msg("screenshot: the writer takes over 10 s, a frame skipped"); return 0; }
+	return 1;
+}
+
+/* record_screen turned on: the frames' names, Oni_<date>_<time>_frame00001.png on */
+static void record_begin(void)
+{
+	SYSTEMTIME t;
+	char base[MAX_PATH], probe[MAX_PATH], full[MAX_PATH];
+	GetLocalTime(&t);
+	fmt(base, SHOT_DIR "\\Oni_%04d-%02d-%02d_%02d-%02d-%02d", t.year, t.month, t.day, t.hour, t.minute, t.second);
+	str_cpy(g_rec_stem, sizeof g_rec_stem, base);
+	for (int n = 2; n < 100; n++) {   /* another recording begun in the same second */
+		fmt(probe, "%s_frame00001.png", g_rec_stem);
+		if (GetFileAttributesA(probe) == INVALID_FILE_ATTRIBUTES) {
+			fmt(probe, "%s_frame00001.bmp", g_rec_stem);
+			if (GetFileAttributesA(probe) == INVALID_FILE_ATTRIBUTES) break;
+		}
+		fmt(g_rec_stem, "%s_%d", base, n);
+	}
+	g_rec_saved = g_rec_failed = 0;
+	fmt(probe, "%s_frame#####.png", g_rec_stem);
+	if (!GetFullPathNameA(probe, sizeof full, full, 0)) str_cpy(full, sizeof full, probe);
+	log_msg("screenshot: record_screen on: every frame to %s (gs_screen_shot_reduce %d)", full, ONgScreenShotReduce);
+}
+
+static void record_end(void)
+{
+	writer_idle();   /* the last frame counted */
+	log_msg("screenshot: record_screen off: %u frames saved%s", g_rec_saved, g_rec_failed ? ", some couldn't be written" : "");
+	g_rec_frames = 0;
+}
+
+/* ONrGameState_Update, once a frame while local.recordScreen is on: the frame drawn next */
+static void record_frame(void) { g_record = 1; }
 
 /* Both presents come through swap_buffers (flare_depth.c counts frames there) */
 static int g_hooked;
@@ -312,10 +506,22 @@ static int WINAPI swap_buffers(void *dc)
 	}
 	/* photo mode's key hints and grid were drawn before F12 came: the next frame, which leaves
 	 * them out (photo.c sees screenshot_pending) */
+	int take = 0, record = g_record;
 	if (!(photo_overlay_take() && g_request) && g_request) {
 		g_request = 0;
-		if (!g_busy && gl_ready()) capture(dc);
+		take = 1;
 	}
+	if (take && gl_ready() && (!record || writer_idle()) && !g_busy)   /* (one at a time: F12 during a write does nothing) */
+		capture(dc, g_request_reduce, g_request_key, 0);
+	if (record) {
+		g_record = 0;
+		if (!g_rec_frames) record_begin();
+		g_rec_frames++;
+		if (gl_ready() && writer_idle()) {
+			fmt(g_shot.path, "%s_frame%05u", g_rec_stem, g_rec_frames);
+			capture(dc, ONgScreenShotReduce, 0, 1);
+		}
+	} else if (g_rec_frames) record_end();
 	{
 		int r = (*(SwapBuffersFn *)ONcSwapBuffersImport)(dc);
 		bench_present();
@@ -325,14 +531,14 @@ static int WINAPI swap_buffers(void *dc)
 
 /* photo.c's Screenshot button, and whether a frame is about to be saved (it leaves its hints and
  * grid out) */
-void screenshot_request(void) { g_request = 1; }
+void screenshot_request(void) { request(0, 0); }
 
 /* the next frame drawn, saved as stem.png (stem.bmp without GDI+) */
 void screenshot_request_to(const char *stem)
 {
 	str_cpy(g_to, sizeof g_to, stem);
 	g_to_ready = 0;
-	g_request = 1;
+	request(0, 0);
 }
 
 /* that shot is written: 1 once, with its path in out ("" if it couldn't be written) */
@@ -344,6 +550,29 @@ int screenshot_written(char *out, u32 size)
 	return 1;
 }
 int  screenshot_pending(void) { return g_request; }
+
+/* The inlined iScreenShot at site (ONcShotBlockLen bytes), its three calls' targets included */
+static int shot_block_matches(u32 site)
+{
+	u8 b[ONcShotBlockLen] = {
+		0x8b, 0x3d, 0x98, 0xce, 0x5e, 0x00,   /* mov edi,[gs_screen_shot_reduce] */
+		0x68, 0x9f, 0x86, 0x01, 0x00,         /* push 99999 */
+		0x68, 0xa0, 0xce, 0x5e, 0x00,         /* push &number */
+		0xba, 0x8c, 0x3d, 0x55, 0x00,         /* mov edx,".bmp" */
+		0xb9, 0x80, 0x3d, 0x55, 0x00,         /* mov ecx,"screen_shot" */
+		0xe8, 0, 0, 0, 0,                     /* +0x1a call BFrFileRef_MakeUnique */
+		0x8b, 0xf0, 0x85, 0xf6, 0x74, 0x10, 0x8b, 0xd7, 0x8b, 0xce,
+		0xe8, 0, 0, 0, 0,                     /* +0x29 call iWriteScreenToFile */
+		0x8b, 0xce,
+		0xe8, 0, 0, 0, 0,                     /* +0x30 call BFrFileRef_Dispose */
+	};
+	static const struct { u32 at, target; } calls[] = { { 0x1a, 0x401870 }, { 0x29, 0x4f6930 }, { 0x30, 0x401ef0 } };
+	for (u32 i = 0; i < sizeof calls / sizeof calls[0]; i++) {
+		u32 rel = calls[i].target - (site + calls[i].at + 5);
+		memcpy(b + calls[i].at + 1, &rel, 4);
+	}
+	return code_matches(site, b, sizeof b);
+}
 
 void screenshot_install(void)
 {
@@ -360,6 +589,26 @@ void screenshot_install(void)
 		patch_write(g_sites[i], call, sizeof call);
 	}
 	g_hooked = 1;
-	if (!CreateThread(0, 0, key_thread, 0, 0, 0)) { log_msg("screenshot: couldn't start the F12 watcher"); return; }
-	log_msg("screenshot: patched (F12)");
+
+	/* Oni's own screenshot: the input's block skipped (the key thread takes the key), record_screen's
+	 * a call to record_frame */
+	int input_ok = shot_block_matches(ONcShotInputSite), record_ok = shot_block_matches(ONcShotRecordSite);
+	if (input_ok) {
+		static const u8 skip[2] = { 0xeb, ONcShotBlockLen - 2 };
+		patch_write(ONcShotInputSite, skip, sizeof skip);
+		g_game_keys = 1;
+	} else log_msg("screenshot: Oni's screenshot input at 0x%x isn't the expected code, left as it is", ONcShotInputSite);
+	if (record_ok) {
+		u8 call[7] = { 0xe8, 0, 0, 0, 0, 0xeb, ONcShotBlockLen - 7 };
+		u32 rel = (u32)record_frame - (ONcShotRecordSite + 5);
+		memcpy(call + 1, &rel, 4);
+		patch_write(ONcShotRecordSite, call, sizeof call);
+	} else log_msg("screenshot: Oni's record_screen at 0x%x isn't the expected code, left as it is", ONcShotRecordSite);
+
+	if (!CreateThread(0, 0, key_thread, 0, 0, 0)) {
+		log_msg("screenshot: couldn't start the F12 watcher");
+		g_game_keys = 0;   /* (nothing reads the screenshot key now) */
+		return;
+	}
+	log_msg("screenshot: patched (F12%s%s)", input_ok ? ", the screenshot key" : "", record_ok ? ", record_screen" : "");
 }

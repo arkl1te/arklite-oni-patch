@@ -34,7 +34,7 @@
  * time. Its repeats now start once the button has been down SB_REPEAT_DELAY_MS (the press itself
  * goes through 0x471cb5).
  *
- * F12 (Arklite's screenshot key, screenshot.c) is kept from list boxes: a key a list doesn't
+ * F12 (Arklite's screenshot key, screenshot.c), and an F-key bound to "screenshot", is kept from list boxes: a key a list doesn't
  * know goes to its type-ahead search (WMiListBox_HandleKeyEvent 0x46d0c0, called at 0x46cb76),
  * which moved the selection, so a screenshot of a menu changed the menu.
  *
@@ -219,7 +219,7 @@ static void ONI_FC scrollbar_timer_press(WMtWindow *sb, u32 msg, u32 p1, u32 p2)
 
 static void ONI_FC list_key(WMtWindow *list, u32 msg, u32 key, u32 p2)
 {
-	if (key == LIcKeyCode_F12) return;
+	if (key == LIcKeyCode_F12 || screenshot_key(key)) return;
 	WMiListBox_Key(list, msg, key, p2);
 }
 
