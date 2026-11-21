@@ -4,8 +4,11 @@
  * on big screens.
  *
  * Drawing. WMrDisplay (0x476140) draws the whole window tree, the text caret and the cursor, between
- * Motoko's 2D begin and end; it has ten callers (the modal loop 0x468aca, the game's frames, the
- * loading screens), and net.c's joining popup calls it too: all go through menu_scale_display. Oni's GL driver loads one projection, glOrtho over the screen in pixels
+ * Motoko's 2D begin and end; it has 23 calls (the modal loop 0x468aca, the game's frames, and 19 in
+ * the level loader, which redraws its progress box as it goes: ONrLevel_LevelLoadDialog_Update,
+ * inlined), and net.c's joining popup calls it too: all go through menu_scale_display. (With the
+ * loader's missed, the menus fell back to 100% while each level loaded.) A level's splash screen
+ * (its chapter picture) is drawn outside them and gets the scale too (splash_picture). Oni's GL driver loads one projection, glOrtho over the screen in pixels
  * (0x40cd40), when the context is set up (0x405283, 0x405401) and never again: 3D is transformed
  * on the CPU and drawn in screen pixels too. So around WMrDisplay the projection gets a scale
  * about the middle of the 640 x 480 area Oni centers the menus in ((width - 640) / 2 + 320, the
@@ -40,10 +43,14 @@ __declspec(dllimport) void * WINAPI GetProcAddress(HANDLE, const char *);
 #define LIrInputEvent_Get    ((u32 (ONI_FC *)(u8 *))0x403eb0)   /* ECX the event: type, x, y (shorts at +4) */
 #define LIrMouse_Get         ((u32 (ONI_FC *)(u8 *))0x403f50)   /* ECX: the same, the mouse now */
 #define M3gEngine            (*(u8 **)0x560a30)                 /* +0x20 triangle, +0x24 sprite */
+#define M3rDraw_BigBitmap    ((void (ONI_FC *)(void *, void *, u32, u32, u32, u32))0x41f6e0)
+#define ONcSplash_PictureCall 0x4f5314
 typedef u32 (ONI_FC *PrimFn)(const float *, const void *);
 
-static const u32 g_drawCalls[] = { 0x468aca, 0x4d2e04, 0x4d2ee6, 0x4d47f8, 0x505a45, 0x505a6e, 0x505b02, 0x505b95,
-                                   0x505c28, 0x505c5e };
+static const u32 g_drawCalls[] = { 0x468aca, 0x4d2e04, 0x4d2ee6, 0x4d47f8,   /* the modal loop, the game's frames */
+                                   0x505a45, 0x505a6e, 0x505b02, 0x505b95, 0x505c28, 0x505c5e, 0x505cf0, 0x505d94,
+                                   0x505fb9, 0x506066, 0x5060f2, 0x506192, 0x506233, 0x506608, 0x506631, 0x506676,
+                                   0x506714, 0x5067a3, 0x506869 };   /* the level loader's progress box (inlined) */
 #define WMcEventCall     0x477119
 static const u32 g_mouseCalls[] = { 0x476124, 0x471d2b, 0x472b6a };
 #define M3cTriangleJump  0x41a5cb
@@ -110,32 +117,55 @@ static void scale_update(void)
 	g_cy = (float)((WIN_H(d) - 480) / 2 + 240);
 }
 
-void ONI_FC menu_scale_display(void)
+/* The menus' scale on the projection, about their middle; 0 if they're drawn as they are. A
+ * picture of w x h (0: the menus' 640 x 480) gets at most the 25% step it fits the screen at. */
+static int scale_begin(int *mode, int w, int h)
 {
-	int mode = 0, pushed = 0;
+	WMtWindow *d = WMgDesktop;
 
 	scale_update();
-	if (g_scale > 1.0f) {
-		gl.GetIntegerv(GL_MATRIX_MODE, &mode);
-		gl.MatrixMode(GL_PROJECTION);
-		gl.PushMatrix();
-		gl.Translatef(g_cx, g_cy, 0.0f);
-		gl.Scalef(g_scale, g_scale, 1.0f);
-		gl.Translatef(-g_cx, -g_cy, 0.0f);
-		gl.MatrixMode((u32)mode);
-		pushed = 1;
-		hud_smooth_frame();   /* (the copies: dropped with a lost context or another level) */
-		menu_text_begin(g_scale, g_cx, g_cy);
-		g_drawing = 1;
-	}
+	if (w > 0 && h > 0 && d)
+		while (g_scale > 1.0f && (w * g_scale > WIN_W(d) || h * g_scale > WIN_H(d))) g_scale -= 0.25f;
+	if (g_scale <= 1.0f) return 0;
+	gl.GetIntegerv(GL_MATRIX_MODE, mode);
+	gl.MatrixMode(GL_PROJECTION);
+	gl.PushMatrix();
+	gl.Translatef(g_cx, g_cy, 0.0f);
+	gl.Scalef(g_scale, g_scale, 1.0f);
+	gl.Translatef(-g_cx, -g_cy, 0.0f);
+	gl.MatrixMode((u32)*mode);
+	hud_smooth_frame();   /* (the copies: dropped with a lost context or another level) */
+	menu_text_begin(g_scale, g_cx, g_cy);
+	g_drawing = 1;
+	return 1;
+}
+
+static void scale_end(int mode)
+{
+	g_drawing = 0;
+	menu_text_end();
+	gl.MatrixMode(GL_PROJECTION);
+	gl.PopMatrix();
+	gl.MatrixMode((u32)mode);
+}
+
+void ONI_FC menu_scale_display(void)
+{
+	int mode = 0, scaled = scale_begin(&mode, 0, 0);
 	WMrDisplay();
-	if (pushed) {
-		g_drawing = 0;
-		menu_text_end();
-		gl.MatrixMode(GL_PROJECTION);
-		gl.PopMatrix();
-		gl.MatrixMode((u32)mode);
-	}
+	if (scaled) scale_end(mode);
+}
+
+/* A level's splash screen (ONrGameState_SplashScreen: the chapter's picture as the level starts,
+ * and the win and lose pictures) is drawn by its own loop (0x4f5220), centered at its own size, not
+ * by WMrDisplay: its picture (M3rDraw_BigBitmap 0x41f6e0, called at 0x4f5314) gets the menus' scale
+ * too. Only the picture: the fade over the whole screen after it is drawn as it is. */
+static void ONI_FC splash_picture(void *picture, void *point, u32 width, u32 height, u32 shade, u32 alpha)
+{
+	int mode = 0, scaled = scale_begin(&mode, (int)(width & 0xffff), (int)(height & 0xffff));
+	M3rDraw_BigBitmap(picture, point, width, height, shade, alpha);
+	if (scaled) scale_end(mode);
+	scale_update();   /* (the menus' own scale again, for the mouse) */
 }
 
 /* A point on the screen, in the menus' own pixels */
@@ -205,6 +235,8 @@ void menu_scale_install(void)
 		mice += patch_call(g_mouseCalls[i], (u32)LIrMouse_Get, (u32)mouse_get);
 	for (u32 i = 0; i < sizeof g_drawCalls / sizeof g_drawCalls[0]; i++)
 		draws += patch_call(g_drawCalls[i], (u32)WMrDisplay, (u32)menu_scale_display);
+	if (!patch_call(ONcSplash_PictureCall, (u32)M3rDraw_BigBitmap, (u32)splash_picture))
+		log_msg("menu scale: the splash screen's picture call changed, splash pictures keep their size");
 	if (!patch_engine_jump(M3cTriangleJump, 0x20, triangle) || !patch_engine_jump(M3cSpriteJump, 0x24, sprite))
 		log_msg("menu scale: Motoko's primitives changed, scaled menus stay blurred (GL_LINEAR)");
 	log_msg("menu scale: patched (%d of %u menu draws, %d of %u mouse reads, the event; setting %d%%)", draws,
