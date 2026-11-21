@@ -41,6 +41,7 @@ static int g_showFps;
 static int g_cursor = 100;              /* the menu cursor's size, percent (Options > More... > Display) */
 static int g_skipStock;                 /* Options opens Arklite's straight away (Options > More... > Other) */
 static int g_menuScale = 100;           /* Menu UI Scale, percent: 100 up, in steps of 25 (Options > More... > Display) */
+static int g_menuRedraw = 1;            /* scaled menu pictures redrawn (Options > More... > Other) */
 
 /* Mouse sensitivity in thousandths: the field takes 0.001..99.99 (5 characters fit its box), the
  * slider 0.10..4.00 in steps of 0.05 (78 steps on a 110 px slider: 93 px of travel). From 10 up
@@ -109,6 +110,7 @@ static void settings_load(void)
 	g_skipStock = GetPrivateProfileIntA("options", "skip_stock_options", 0, ini_path()) != 0;
 	g_menuScale = clamp((int)GetPrivateProfileIntA("options", "menu_scale", 100, ini_path()), 100, MO_MENU_SCALE_MAX);
 	g_menuScale = (g_menuScale + MO_MENU_SCALE_STEP / 2) / MO_MENU_SCALE_STEP * MO_MENU_SCALE_STEP;
+	g_menuRedraw = GetPrivateProfileIntA("options", "menu_redraw", 1, ini_path()) != 0;
 	{
 		char text[24];
 		int t;
@@ -116,8 +118,8 @@ static void settings_load(void)
 		sens_set(ui_parse_thousandths(text, &t) && t > 0 ? t : cSensDefault);
 	}
 	log_msg("options: hud_scale %d, hud_center %s, pause_background %d, pause_music %s, show_fps %d, mouse_sensitivity %d/1000, "
-	        "cursor_scale %d, menu_scale %d", g_hudScale, center_text(), g_pauseBackground, g_musicNames[g_pauseMusic], g_showFps,
-	        g_sens, g_cursor, g_menuScale);
+	        "cursor_scale %d, menu_scale %d, menu_redraw %d", g_hudScale, center_text(), g_pauseBackground, g_musicNames[g_pauseMusic], g_showFps,
+	        g_sens, g_cursor, g_menuScale, g_menuRedraw);
 }
 
 static void settings_save_int(const char *key, int v)
@@ -147,6 +149,7 @@ void mo_get(int *v)
 	v[MO_CURSOR] = g_cursor;
 	v[MO_SKIP_STOCK] = g_skipStock;
 	v[MO_MENU_SCALE] = g_menuScale;
+	v[MO_MENU_REDRAW] = g_menuRedraw;
 }
 
 void mo_defaults(int *v)
@@ -160,6 +163,7 @@ void mo_defaults(int *v)
 	v[MO_CURSOR] = 100;
 	v[MO_SKIP_STOCK] = 0;
 	v[MO_MENU_SCALE] = 100;
+	v[MO_MENU_REDRAW] = 1;
 }
 
 void mo_set(const int *v, int save)
@@ -173,8 +177,10 @@ void mo_set(const int *v, int save)
 	g_cursor = clamp(v[MO_CURSOR], MO_CURSOR_MIN, MO_CURSOR_MAX);
 	g_skipStock = v[MO_SKIP_STOCK] != 0;
 	g_menuScale = clamp(v[MO_MENU_SCALE], 100, MO_MENU_SCALE_MAX);
+	g_menuRedraw = v[MO_MENU_REDRAW] != 0;
 	if (!save) return;
 	settings_save_int("menu_scale", g_menuScale);
+	settings_save_int("menu_redraw", g_menuRedraw);
 	settings_save_int("cursor_scale", g_cursor);
 	settings_save_int("skip_stock_options", g_skipStock);
 	settings_save_int("hud_scale", g_hudScale);
@@ -221,6 +227,7 @@ static void ONI_FC cursor_part(void *ps, u32 parts, float *at, int w, int h, u32
 
 int mo_skip_stock(void) { return g_skipStock; }
 int menu_scale_percent(void) { return g_menuScale; }
+int menu_redraw(void) { return g_menuRedraw; }
 
 void cursor_draw(void *partspec, int x, int y)
 {

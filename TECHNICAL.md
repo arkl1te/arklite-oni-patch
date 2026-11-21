@@ -74,6 +74,7 @@ Oni's own key bindings to `key_config.txt` (only the lines that changed). The re
 | | `show_fps` | 0 | 1: FPS counter in the top right corner, refreshed every 6 frames |
 | | `skip_stock_options` | 0 | 1: Options in the main and pause menus opens Arklite's page at once (Oni's opens hidden and closes with it) |
 | | `menu_scale` | 100 | Menu UI Scale: the menus' size, 100–400% in steps of 25 (Options > More... > Display). Used up to the biggest step at which 640 x 480 fits the screen; a new value takes effect when the mouse button is let go |
+| | `menu_redraw` | 1 | 1: scaled menu pictures are redrawn at twice their size before scaling, so diagonal lines step a pixel at a time instead of in 2 x 2 blocks; 0: each texel is just doubled (Options > More... > Other) |
 | | `cursor_scale` | 100 | The menus' mouse arrow, 50–400% in steps of 25 (Options > More... > Display), around its tip |
 | | `mouse_sensitivity` | 1.000 | Multiplies the mouse's aiming and turning, 0.001–99.99 (the slider covers 0.10–4.00). Daodan's own `[windows] mousesensitivity` in `daodan.ini` multiplies on top when Daodan reads the mouse (raw input) |
 | `[volume]` | `sound`, `music`, `voice` | Overall Volume | 0–100 each; a missing key starts at your old Overall Volume |

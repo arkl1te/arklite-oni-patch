@@ -19,8 +19,9 @@
  *             speed, vertical aim, dead zone, Invert Y, fine aim, left-handed sticks, and its
  *             buttons in a table like the keys' (a click on a cell, then a button).
  *   Other     Screenshots: JPEG, PNG or BMP and the JPEG quality (screenshot.c); "Skip original
- *             options page" (more_options.c); the test build switch when a test build is
- *             installed (test_build.c).
+ *             options page" (more_options.c); "Redraw scaled menu pictures" (Menu UI Scale's
+ *             pictures redrawn at twice their size, not doubled: hud_smooth.c); the test build
+ *             switch when a test build is installed (test_build.c).
  *
  * Every change is saved and in use at once (Arklite.ini, Oni's persist.dat, key_config.txt), as
  * the old More page did, except the resolution: Apply, at the bottom of the Display page, switches
@@ -104,11 +105,11 @@ enum {
 	ID_APPLY = 1, ID_BACK = 2, ID_CLOSE = 3,
 	ID_QUALITY = 100, ID_RES = 101, ID_SOUND = 102, ID_SUBTITLES = 107, ID_DIFFICULTY = 108, ID_INVERT = 109,
 	ID_GAMMA = 110, ID_MUSIC = 111, ID_VOICE = 112,
-	ID_TAB = 200, ID_RESET = ID_TAB + 5,
+	ID_TAB = 200, ID_RESET = ID_TAB + 10,   /* (past the tabs: ID_TAB + 5 was the Other tab's too) */
 	ID_HUD = 220, ID_CENTER, ID_PAUSE_BG, ID_FPS, ID_PAUSE_KEEP, ID_PAUSE_THEME, ID_PAUSE_SILENCE, ID_SENS,
 	ID_SENS_FIELD, ID_KEYS, ID_PAD, ID_PAD_INVERT, ID_AIM, ID_LAGOMETER, ID_CLOAK, ID_FMT_JPEG,
 	ID_FMT_PNG, ID_FMT_BMP, ID_SHOT_QUALITY, ID_TEST_BUILD, ID_CURSOR, ID_VERTICAL, ID_DEAD, ID_FINE, ID_SOUTHPAW,
-	ID_PAD_LIST, ID_SKIP_STOCK, ID_MENU_SCALE,
+	ID_PAD_LIST, ID_SKIP_STOCK, ID_MENU_SCALE, ID_MENU_REDRAW,
 };
 enum { PAGE_DISPLAY, PAGE_AUDIO, PAGE_GAMEPLAY, PAGE_INPUT, PAGE_CONTROLLER, PAGE_OTHER, PAGES };
 static const char *const g_pageNames[PAGES] = { "Display", "Audio", "Gameplay", "Input", "Controller", "Other" };
@@ -347,6 +348,7 @@ static void show_all(void)
 	}
 	set_check(ID_FPS, g_cur.mo[MO_SHOW_FPS]);
 	set_check(ID_SKIP_STOCK, g_cur.mo[MO_SKIP_STOCK]);
+	set_check(ID_MENU_REDRAW, g_cur.mo[MO_MENU_REDRAW]);
 
 	set_slider(ID_SENS, sens_step(g_cur.mo[MO_SENS]));
 	show_sens_field();
@@ -939,12 +941,19 @@ static void build_other(void)
 	checkbox("BMP", ID_FMT_BMP, CONTROL_X + 150, ROW_Y(1) - 3, 70);
 	label("Quality (JPEG):", LABEL_X, ROW_Y(2) - 3, LABEL_W);
 	slider(ID_SHOT_QUALITY, ROW_Y(2) - 3, 1, 10, V_SHOT_QUALITY);
-	header("Options menu", ROW_Y(4) - 3);
-	checkbox("Skip original options page", ID_SKIP_STOCK, LABEL_X, ROW_Y(5) - 3, CHECK_W);
-	if (test_build_installed(desc, sizeof desc)) {
-		header("Test build", ROW_Y(7) - 3);
-		fmt(text, "Test build %s (from the next start)", desc[0] ? desc : "(no build.txt)");
-		checkbox(text, ID_TEST_BUILD, LABEL_X, ROW_Y(8) - 3, CHECK_W);
+	{   /* a row's gap between sections; with the test build's section too, a smaller one */
+		int test = test_build_installed(desc, sizeof desc), y = ROW_Y(4) - 3, gap = test ? 8 : 25;
+		header("Options menu", y);
+		checkbox("Skip original options page", ID_SKIP_STOCK, LABEL_X, y + 25, CHECK_W);
+		y += 50 + gap;
+		header("Menu UI Scale", y);
+		checkbox("Redraw scaled menu pictures", ID_MENU_REDRAW, LABEL_X, y + 25, CHECK_W);
+		y += 50 + gap;
+		if (test) {
+			header("Test build", y);
+			fmt(text, "Test build %s (from the next start)", desc[0] ? desc : "(no build.txt)");
+			checkbox(text, ID_TEST_BUILD, LABEL_X, y + 25, CHECK_W);
+		}
 	}
 }
 
@@ -1202,6 +1211,7 @@ static void note_click(u32 id)
 	case ID_INVERT: g_cur.invert = check_of(id); break;
 	case ID_FPS: g_cur.mo[MO_SHOW_FPS] = check_of(id); break;
 	case ID_SKIP_STOCK: g_cur.mo[MO_SKIP_STOCK] = check_of(id); break;
+	case ID_MENU_REDRAW: g_cur.mo[MO_MENU_REDRAW] = check_of(id); break;
 	case ID_PAD_INVERT: g_cur.pad.invert = check_of(id); break;
 	case ID_FINE: g_cur.pad.fine_aim = check_of(id); break;
 	case ID_SOUTHPAW: g_cur.pad.southpaw = check_of(id); break;

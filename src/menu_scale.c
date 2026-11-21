@@ -21,7 +21,9 @@
  * `mov eax,[0x560a30]; jmp [eax+0x20]` and `+0x24`, the engine's own) come here and bind the
  * texture's copy resampled with the Area filter (hud_smooth.c), as OBS's Area scaling: each pixel
  * the texels it covers, weighted by how much of it. 200% is every texel doubled; between, only
- * the seams are blended. Text doesn't take a copy: menu_text.c draws each glyph from Tahoma made at
+ * the seams are blended. With Other > "Redraw scaled menu pictures" (on unless turned off) the
+ * copy is the picture redrawn at twice its size first (hud_smooth.c, Redraw): diagonals step a
+ * pixel a row instead of in 2 x 2 blocks. Text doesn't take a copy: menu_text.c draws each glyph from Tahoma made at
  * the size on screen. Copies are dropped when Oni uploads their texture again (the font's glyph
  * cache, rewritten as text is drawn, comes back under the same GL name; see hud_smooth.c).
  *
@@ -201,7 +203,7 @@ static u32 prim(u32 slot, const float *points, const void *uvs)
 
 	if (!g_drawing) return fn(points, uvs);
 	if (slot == 0x24 && menu_text_draw(fn, points, (const float *)uvs, g_scale, g_cx, g_cy)) return 0;   /* text: Tahoma at the size */
-	texture = smooth_swap(g_scale, 1, &saved);
+	texture = smooth_swap(g_scale, menu_redraw() ? SMOOTH_REDRAW : SMOOTH_AREA, &saved);
 	r = fn(points, uvs);
 	hud_smooth_restore(texture, saved);
 	return r;

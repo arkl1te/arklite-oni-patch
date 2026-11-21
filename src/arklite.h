@@ -157,7 +157,7 @@ void  more_options_install(void);
  * Centering (percent, MO_CENTER_43 for 4:3), Pause Background (percent), Show FPS (0/1), the pause
  * music (PAUSE_MUSIC_*), mouse sensitivity (thousandths) */
 enum { MO_HUD_SCALE, MO_HUD_CENTER, MO_PAUSE_BG, MO_SHOW_FPS, MO_PAUSE_MUSIC, MO_SENS, MO_CURSOR, MO_SKIP_STOCK, MO_MENU_SCALE,
-       MO_COUNT };
+       MO_MENU_REDRAW, MO_COUNT };
 #define MO_HUD_SCALE_MIN  50
 #define MO_HUD_SCALE_MAX  300
 #define MO_HUD_SCALE_STEP 5
@@ -173,6 +173,7 @@ enum { MO_HUD_SCALE, MO_HUD_CENTER, MO_PAUSE_BG, MO_SHOW_FPS, MO_PAUSE_MUSIC, MO
 void  cursor_draw(void *partspec, int x, int y);   /* the menus' arrow at the cursor, scaled (char_menu.c, fx_menu.c) */
 int   mo_skip_stock(void);                 /* Options opens Arklite's page straight away ([options] skip_stock_options) */
 int   menu_scale_percent(void);            /* Menu UI Scale, percent ([options] menu_scale; menu_scale.c) */
+int   menu_redraw(void);                   /* scaled menu pictures redrawn, not just doubled ([options] menu_redraw) */
 #define MO_MENU_SCALE_STEP 25              /* from 100% up to what fits the screen (menu_scale_fit) */
 #define MO_MENU_SCALE_MAX  400
 void  menu_scale_install(void);            /* menu_scale.c */
@@ -267,7 +268,8 @@ int  hud_center_43_step(int step);
 
 void hud_smooth_frame(void);                   /* before the HUD draws at a scale other than 1 */
 u8  *hud_smooth_swap(float scale, u32 *saved); /* the draw's texture, now our resampled copy, or 0 */
-u8  *smooth_swap(float scale, int area, u32 *saved);   /* the same, area: the Area filter (menu_scale.c) */
+enum { SMOOTH_LANCZOS, SMOOTH_AREA, SMOOTH_REDRAW };   /* the copies' filters (hud_smooth.c) */
+u8  *smooth_swap(float scale, int filter, u32 *saved);   /* the same with a filter: SMOOTH_* (menu_scale.c) */
 void hud_smooth_restore(u8 *texture, u32 saved);
 void smooth_bind(u32 name);                    /* on texture unit 0, as Oni's driver binds; it binds again after */
 void smooth_store_default(void);               /* GL's pixel store at its defaults (Oni leaves its own set)... */

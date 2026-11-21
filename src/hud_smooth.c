@@ -23,7 +23,18 @@
  * by how much of the pixel it covers. Upscaled, a pixel covers one texel or two, so the picture
  * stays sharp (200% is each texel doubled exactly) and only the seams between texels are blended
  * at the scales between. A texture can have a copy for each scale and filter at once (the HUD's
- * and the menus' are kept apart). */
+ * and the menus' are kept apart).
+ *
+ * "Redraw" (the menus' with Other > "Redraw scaled menu pictures"): the picture is first drawn
+ * again at twice its size the way pixel art is redrawn by hand, then Area-filtered to the scale.
+ * Doubled, a diagonal line of texels is a staircase of 2 x 2 blocks that touch only at their
+ * corners; redrawn, each step's corner quarter takes the colour across the step, so the line steps
+ * a pixel a row, as if drawn at that size. Which side of a step wins: the colour whose region (its
+ * texels of the same colour, 8-connected) is smaller, so a thin line grows into the fill and the
+ * background around it, and a small shape's fill into its outline. A quarter changes only where
+ * its two neighbours on its sides share that colour and one of the two other diagonal texels has
+ * the texel's own (a step, not the inside of a right angle). Fitted to a hand-redrawn 200% Options
+ * tab (2026-11-21): 6 pixels of 84,000 differ. Twice over (4x) above 250%. */
 #include "arklite.h"
 
 __declspec(dllimport) void * WINAPI VirtualAlloc(void *, u32, u32, u32);
@@ -83,7 +94,7 @@ typedef struct {
 	u32  name, flags;   /* the texture's GL name and flags when the copy was made */
 	u16  width, height;
 	float scale;
-	int  area;          /* the Area filter (the menus'), not Lanczos (the HUD's) */
+	int  area;          /* SMOOTH_*: Lanczos (the HUD's), Area or Redraw (the menus') */
 	u32  copy;          /* our GL name, 0 if the copy failed */
 } Copy;
 
@@ -298,6 +309,85 @@ static int resample(const u8 *src, int sw, int sh, u8 *dst, int dw, int dh, int 
 	return 1;
 }
 
+/* ---- Redraw ---------------------------------------------------------------------------------- */
+
+/* A texel as compared: every fully transparent texel is the same */
+static u32 texel_key(u32 p) { return p >> 24 ? p : 0; }
+
+/* Each texel's region size: how many texels of its colour it is 8-connected to (no wrap). size and
+ * stack are w * h each. */
+static void region_sizes(const u32 *px, int w, int h, u32 *size, u32 *stack)
+{
+	u32 n = (u32)w * h;
+
+	for (u32 i = 0; i < n; i++) size[i] = 0;
+	for (u32 start = 0; start < n; start++) {
+		u32 key, top = 0, count = 0;
+		if (size[start]) continue;
+		key = texel_key(px[start]);
+		size[start] = 0xffffffffu;   /* (in this region, being counted) */
+		stack[top++] = start;
+		while (top) {   /* every texel found goes on the stack once; counted as it comes off */
+			u32 i = stack[--top];
+			int x = (int)(i % (u32)w), y = (int)(i / (u32)w);
+			count++;
+			size[i] = 0xfffffffeu;   /* (counted) */
+			for (int dy = -1; dy <= 1; dy++)
+				for (int dx = -1; dx <= 1; dx++) {
+					int xx = x + dx, yy = y + dy;
+					u32 j;
+					if ((!dx && !dy) || xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+					j = (u32)yy * w + xx;
+					if (size[j] || texel_key(px[j]) != key) continue;
+					size[j] = 0xffffffffu;
+					stack[top++] = j;
+				}
+		}
+		/* the region's texels are the ones marked counted: a second walk gives them the count */
+		stack[top++] = start;
+		size[start] = count;
+		while (top) {
+			u32 i = stack[--top];
+			int x = (int)(i % (u32)w), y = (int)(i / (u32)w);
+			for (int dy = -1; dy <= 1; dy++)
+				for (int dx = -1; dx <= 1; dx++) {
+					int xx = x + dx, yy = y + dy;
+					u32 j;
+					if ((!dx && !dy) || xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+					j = (u32)yy * w + xx;
+					if (size[j] != 0xfffffffeu) continue;
+					size[j] = count;
+					stack[top++] = j;
+				}
+		}
+	}
+}
+
+/* px (w x h) drawn again at twice the size into out (2w x 2h); work: 2 * w * h u32s */
+static void redraw_2x(const u32 *px, int w, int h, int clampU, int clampV, u32 *out, u32 *work)
+{
+	u32 *size = work, *stack = work + (u32)w * h;
+
+	region_sizes(px, w, h, size, stack);
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			u32 e = px[(u32)y * w + x], ek = texel_key(e), es = size[(u32)y * w + x];
+			for (int q = 0; q < 4; q++) {
+				int dx = q & 1 ? 1 : -1, dy = q & 2 ? 1 : -1;
+				int vx = x, vy = wrap_index(y + dy, h, clampV), hx = wrap_index(x + dx, w, clampU), hy = y;
+				u32 v = px[(u32)vy * w + vx], o = e;
+				/* the other two diagonal texels: across the side neighbours' far corners */
+				u32 c = px[(u32)wrap_index(y + dy, h, clampV) * w + wrap_index(x - dx, w, clampU)];
+				u32 g = px[(u32)wrap_index(y - dy, h, clampV) * w + wrap_index(x + dx, w, clampU)];
+				if (texel_key(v) != ek && texel_key(v) == texel_key(px[(u32)hy * w + hx]) &&
+				    (texel_key(c) == ek || texel_key(g) == ek) && size[(u32)vy * w + vx] < es)
+					o = v;
+				out[(u32)(2 * y + (q >> 1)) * (2 * w) + 2 * x + (q & 1)] = o;
+			}
+		}
+	}
+}
+
 /* ---- Copies --------------------------------------------------------------------------------- */
 
 static void drop(Copy *c, int deleteCopy)
@@ -313,11 +403,33 @@ static void drop_all(int deleteCopies)
 	g_copyCount = 0;
 }
 
-/* Our resampled copy of texture for scale s (Lanczos, or Area), or 0 */
+/* Redraw: *src (*w x *h) drawn again at twice the size, twice over above 250% (to 4x, while
+ * that fits cMaxSide), in a new block that replaces *src; *keep is the block to free after */
+static int redrawn(u8 **src, int *w, int *h, float s, int clampU, int clampV, u8 **keep)
+{
+	int passes = s > 2.5f && *w * 4 <= cMaxSide && *h * 4 <= cMaxSide ? 2 : 1;
+
+	*keep = 0;
+	if (*w * 2 > cMaxSide || *h * 2 > cMaxSide) return 0;
+	for (int p = 0; p < passes; p++) {
+		u32 n = (u32)*w * *h;
+		u8 *out = VirtualAlloc(0, n * 4 * 4 + n * 8, 0x3000, 4);   /* the 2x picture, then its work */
+		if (!out) return 0;
+		redraw_2x((const u32 *)*src, *w, *h, clampU, clampV, (u32 *)out, (u32 *)(out + n * 16));
+		if (*keep) VirtualFree(*keep, 0, 0x8000);
+		*keep = out;
+		*src = out;
+		*w *= 2;
+		*h *= 2;
+	}
+	return 1;
+}
+
+/* Our resampled copy of texture for scale s (SMOOTH_*), or 0 */
 static u32 make_copy(u8 *texture, float s, int area)
 {
-	int gw = 0, gh = 0, dw, dh, clampU, clampV;
-	u8 *src, *dst;
+	int gw = 0, gh = 0, sw, sh, dw, dh, clampU, clampV;
+	u8 *buf, *src, *dst, *redraw = 0;
 	u32 copy = 0;
 
 	dw = (int)(TXMP_WIDTH(texture) * s + 0.5f);
@@ -329,14 +441,18 @@ static u32 make_copy(u8 *texture, float s, int area)
 	gl.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &gh);
 	if (gw < 1 || gh < 1 || gw > cMaxSide || gh > cMaxSide) return 0;
 
-	src = VirtualAlloc(0, (u32)gw * gh * 4 + (u32)dw * dh * 4, 0x3000, 4);
-	if (!src) return 0;
-	dst = src + (u32)gw * gh * 4;
+	buf = VirtualAlloc(0, (u32)gw * gh * 4 + (u32)dw * dh * 4, 0x3000, 4);
+	if (!buf) return 0;
+	src = buf;
+	dst = buf + (u32)gw * gh * 4;
+	sw = gw;
+	sh = gh;
 	pixel_store_default();
 	gl.GetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, src);
 	clampU = (TXMP_FLAGS(texture) & 0x4) != 0;
 	clampV = (TXMP_FLAGS(texture) & 0x8) != 0;
-	if (gl.GetError() == GL_NO_ERROR && resample(src, gw, gh, dst, dw, dh, clampU, clampV, area)) {
+	if (gl.GetError() == GL_NO_ERROR && (area != SMOOTH_REDRAW || redrawn(&src, &sw, &sh, s, clampU, clampV, &redraw)) &&
+	    resample(src, sw, sh, dst, dw, dh, clampU, clampV, area != SMOOTH_LANCZOS)) {
 		gl.GenTextures(1, &copy);
 		bind_unit0(copy);
 		gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -350,7 +466,8 @@ static u32 make_copy(u8 *texture, float s, int area)
 		}
 	}
 	pixel_store_restore();
-	VirtualFree(src, 0, 0x8000);
+	if (redraw) VirtualFree(redraw, 0, 0x8000);
+	VirtualFree(buf, 0, 0x8000);
 	if (!copy) log_msg("hud smooth: no copy of a %dx%d texture at %d%%", gw, gh, (int)(s * 100.0f + 0.5f));
 	return copy;
 }
@@ -455,9 +572,9 @@ void hud_smooth_frame(void)
 	g_level = level;
 }
 
-u8 *hud_smooth_swap(float s, u32 *saved) { return smooth_swap(s, 0, saved); }
+u8 *hud_smooth_swap(float s, u32 *saved) { return smooth_swap(s, SMOOTH_LANCZOS, saved); }
 
-/* The menus' (menu_scale.c): the Area filter */
+/* The menus' (menu_scale.c): Area or Redraw */
 u8 *smooth_swap(float s, int area, u32 *saved)
 {
 	u8 *texture = M3gDrawState ? M3gDrawState[4] : 0;
