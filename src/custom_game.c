@@ -213,14 +213,6 @@ static void ONI_FC start_continue_hook(void)
 	ONrGame_SetContinue(g_pendingSavePoint, g_pendingContinue);
 }
 
-/* The stock Load Game list: the custom level's number is no level of the game's */
-static u8 ONI_FC load_list_exists_hook(u32 level)
-{
-	level &= 0xffff;
-	if (g_slot >= 0 && level == (u32)g_slot) return 0;
-	return TMrLevel_Exists(level);
-}
-
 static const u8 g_original[] = { 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14, 18, 19 };
 
 static int is_original(u32 level)
@@ -228,6 +220,16 @@ static int is_original(u32 level)
 	for (unsigned i = 0; i < sizeof g_original; i++)
 		if (g_original[i] == level) return 1;
 	return 0;
+}
+
+/* The stock Load Game list: the original levels only. The custom level's number is no level of
+ * the game's, and a level installed the classic way (an AE map: numbered files in GameDataFolder)
+ * is listed in Custom Game with its save points instead. */
+static u8 ONI_FC load_list_exists_hook(u32 level)
+{
+	level &= 0xffff;
+	if (!is_original(level)) return 0;
+	return TMrLevel_Exists(level);
 }
 
 /* Mirrors the engine's parser (0x420590): "level<N>_<suffix>.dat". The suffix hash is 0
@@ -741,8 +743,8 @@ static int level_spawns(u32 level)
 
 #define SEL_HOST        0x10000   /* with the list's item data: the level is to be hosted */
 #define SEL_JOIN        0x20000   /* the host's level, joined */
-/* A custom level's rows: ITEM_CUSTOM + index (< 0x1000), and in bits 12-15 where it starts:
- * 0 its beginning, otherwise save point (n - 1) */
+/* A custom level's rows: ITEM_CUSTOM + index (< 0x1000), a numbered level's its number (< 127),
+ * and in bits 12-15 where it starts: 0 its beginning, otherwise save point (n - 1) */
 #define SEL_INDEX(d)    ((d) & 0xfff)
 #define SEL_SP(d)       (((d) >> 12) & 0xf)
 #define SEL_AT_SP(sp)   (((u32)(sp) + 1) << 12)
@@ -770,6 +772,30 @@ static void add_row(const char *name, u32 data, int spawns)
 	str_cpy(g_rowName[g_nrows], sizeof g_rowName[0], name);
 	g_nrows++;
 }
+
+/* A level's save points under its row, as the stock Load Game lists a level's (0x4be9d0): the
+ * continue's name, from 1 (0 is the level's beginning, its own row) or from `first`. Not
+ * hostable, so never blue. */
+static void add_save_rows(u32 data, int first, const u8 *(*entry)(u32 key, int sp), u32 key)
+{
+	char label[96];
+
+	for (int sp = first; sp < 10; sp++) {
+		const u8 *c = entry(key, sp);
+		char name[64];
+		const char *n = name;
+		if (!c || !(c[0x40] & CONTINUE_VALID)) continue;
+		for (int i = 0; i < 63; i++) name[i] = (char)c[i];
+		name[63] = 0;
+		while (*n == ' ') n++;
+		if (*n) fmt(label, "    %s", n);
+		else fmt(label, "    Save Point %d", sp);
+		add_row(label, data + SEL_AT_SP(sp), -1);
+	}
+}
+
+static const u8 *list_save_entry(u32 unused, int sp) { (void)unused; return g_listSaves.sp[sp]; }
+static const u8 *persist_save_entry(u32 level, int sp) { return level < 40 ? persist_entry(level, (u32)sp) : 0; }
 
 static int selected_row(void)
 {
@@ -862,15 +888,7 @@ static void fill_level_list(WMtWindow *dialog)
 		 * Load Game lists a level's. Not hostable, so never blue. */
 		if (g_custom[i].source == 1) add_row("    Combat Training", ITEM_CUSTOM + i + SEL_AT_SP(0), -1);
 		if (load_saves(g_custom[i].folder, &g_listSaves))
-			for (int sp = g_custom[i].source == 1 ? 2 : 1; sp < 10; sp++) {
-				const char *name = (const char *)g_listSaves.sp[sp];
-				if (!(g_listSaves.sp[sp][0x40] & CONTINUE_VALID)) continue;
-				g_listSaves.sp[sp][63] = 0;
-				while (*name == ' ') name++;
-				if (*name) fmt(label, "    %s", name);
-				else fmt(label, "    Save Point %d", sp);
-				add_row(label, ITEM_CUSTOM + i + SEL_AT_SP(sp), -1);
-			}
+			add_save_rows(ITEM_CUSTOM + i, g_custom[i].source == 1 ? 2 : 1, list_save_entry, 0);
 	}
 
 	/* Non-original levels installed the classic way (numbered files in GameDataFolder). */
@@ -883,11 +901,13 @@ static void fill_level_list(WMtWindow *dialog)
 		listed[level] = 1;
 		fmt(label, "%s (level %d)", (char *)(onld + 4), level);
 		add_row(label, level, level_spawns(level));
+		add_save_rows(level, 1, persist_save_entry, level);   /* its saves: persist.dat, the engine's */
 	}
 	for (u32 level = 1; level < 127; level++) {
 		if (listed[level] || !TMgLevelValid[level] || is_original(level) || (int)level == g_slot) continue;
 		fmt(label, "Level %d", level);
 		add_row(label, level, level_spawns(level));
+		add_save_rows(level, 1, persist_save_entry, level);
 	}
 
 	if (g_nrows == 0) add_row("(no custom levels found)", 0, -1);
@@ -1057,7 +1077,7 @@ static void start_selection(WMtWindow *main_menu, u32 selection)
 	u32 level, sp = 0, data = selection & 0xffff;
 
 	g_pendingSet = 0;
-	if (data >= ITEM_CUSTOM) {
+	if (SEL_INDEX(data) >= ITEM_CUSTOM) {
 		u32 index = SEL_INDEX(data) - ITEM_CUSTOM, at = SEL_SP(data);
 		int want;
 		if (index >= (u32)g_ncustom) return;
@@ -1075,7 +1095,14 @@ static void start_selection(WMtWindow *main_menu, u32 selection)
 		g_startSavePoint = -1;
 		sp = prepare_save_point(cl, (u32)want);
 	} else {
-		level = data;
+		/* A numbered level: the engine finds the save point in persist.dat itself (its number in
+		 * ONrGame_StartLevel's high byte, as the stock Load Game passes it) */
+		level = SEL_INDEX(data);
+		if (SEL_SP(data) && !(selection & (SEL_HOST | SEL_JOIN))) sp = SEL_SP(data) - 1;
+		if (sp && !persist_valid(level, sp)) {
+			log_msg("save point %d: level %d has no saved game there; starting from the beginning", (int)sp, (int)level);
+			sp = 0;
+		}
 	}
 	log_msg("starting level %d at save point %d", level, (int)sp);
 
@@ -1085,7 +1112,7 @@ static void start_selection(WMtWindow *main_menu, u32 selection)
 	WMrDialog_ModalEnd(main_menu, 0);
 	ONiMainMenu_Leave1();
 	ONiMainMenu_Leave2();
-	ONrGame_StartLevel(level);
+	ONrGame_StartLevel(SEL_INDEX(data) >= ITEM_CUSTOM ? level : level | (sp << 8));
 	g_pendingSet = 0;
 }
 

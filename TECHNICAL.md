@@ -271,6 +271,10 @@ cuts to them again when they respawn. The other players' cameras are unaffected.
 them under the level, and Load Game doesn't show them. A copy of level 1 starts in the Warehouse
 (save point 1); its Combat Training is listed under it. Saves made in a network game aren't kept.
 
+A level installed the classic way (numbered files in GameDataFolder, such as an AE map) keeps its
+save points in `persist.dat`, as the game does; Custom Game lists them under it too, and Load Game
+shows the original levels only.
+
 Known gap: what happens when a custom level ends (its "next level") isn't handled yet.
 
 For testing, `ARKLITE_AUTOSTART=<folder>` opens Custom Game and plays that folder as if
