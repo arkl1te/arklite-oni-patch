@@ -37,10 +37,11 @@
  * texel's own (a step, not the inside of a right angle); it takes the side neighbour's colour (a
  * line striped row by row keeps its rows). Colours are compared exactly first (a dither pattern
  * keeps its own shapes), then one 4-bit step apart (a line drawn in two alternating colours, as
- * the pressed tab's green bar, is one line), the second never on a see-through texel (the frame's
- * circuit traces stay). Twice over (4x) above 250%. Where the user's own redraw of the Options tab
- * and frame at 200% (2026-11-21) differs from this, an edit list (g_handRedrawn) gives those
- * pictures its pixels: the pictures match it exactly. */
+ * the pressed tab's green bar, is one line); in that second pass a see-through texel (a panel's
+ * glass) gives way only to an opaque colour that stands out from it (a light outline, not the
+ * frame's dark circuit traces), and never grows itself. Twice over (4x) above 250%. Where the
+ * user's own redraws at 200% (2026-11-21: the Options tabs, the frame, popup, slider, scroll bar
+ * and text field) differ from this, an edit list (g_handRedrawn) gives those pictures its pixels. */
 #include "arklite.h"
 
 __declspec(dllimport) void * WINAPI VirtualAlloc(void *, u32, u32, u32);
@@ -384,6 +385,16 @@ static void region_sizes(const u32 *px, int w, int h, u32 tolerance, u32 *size, 
 #define REDRAW_NEAR 17
 static int translucent(u32 p) { return (p >> 24) && (p >> 24) != 0xff; }
 
+/* An opaque colour that stands out from a see-through texel (as seen over black, Rec. 601 luma):
+ * a light outline grows into a panel's glass; a dark circuit trace drawn on it doesn't */
+#define REDRAW_STANDS_OUT 48.0f
+static float luma(u32 p)
+{
+	return (77.0f * (float)(p & 0xff) + 150.0f * (float)(p >> 8 & 0xff) + 29.0f * (float)(p >> 16 & 0xff)) / 256.0f *
+	       ((float)(p >> 24) / 255.0f);
+}
+static int stands_out(u32 opaque, u32 glass) { return (opaque >> 24) == 0xff && luma(opaque) - luma(glass) >= REDRAW_STANDS_OUT; }
+
 /* The user's hand redraw of two of Oni's pictures at 200% (2026-11-21), where it differs from the rule:
  * the Options tab button (both states, 128 x 64) and the dialog frame (128 x 128). Each entry: a pixel
  * of the 2x picture (x, y) and the texel it takes its colour from, as the offset from its own texel
@@ -391,23 +402,26 @@ static int translucent(u32 p) { return (p >> 24) && (p >> 24) != 0xff; }
  * Found by the picture's FNV-1a hash, so another version of it (a mod) gets the rule alone. */
 typedef struct { u8 x, y, d; } HandEdit;
 static const HandEdit g_tabEdits[] = {
-	{247,14,10}, {246,44,8}, {248,44,1}, {245,45,9}, {247,45,8}, {173,67,6}, {174,68,4}, {131,69,6}, {133,69,6}, {145,69,6},
+	{247,14,10}, {246,44,2}, {248,44,1}, {245,45,9}, {247,45,2}, {173,67,6}, {174,68,4}, {131,69,6}, {133,69,6}, {145,69,6},
 	{147,69,6}, {159,69,6}, {161,69,6}, {171,69,6}, {136,70,4}, {138,70,4}, {150,70,4}, {152,70,4}, {164,70,4}, {166,70,4},
-	{172,70,4}, {129,71,6}, {131,71,6}, {143,71,6}, {145,71,6}, {157,71,6}, {159,71,6}, {169,71,6}, {184,71,10}, {134,72,4},
-	{144,72,6}, {148,72,4}, {150,72,5}, {162,72,4}, {164,72,4}, {183,72,6}, {129,73,6}, {133,73,4}, {143,73,6}, {147,73,4},
-	{157,73,6}, {161,73,4}, {167,73,6}, {128,74,6}, {132,74,4}, {142,74,6}, {146,74,4}, {148,74,5}, {156,74,6}, {160,74,4},
+	{172,70,4}, {129,71,6}, {131,71,6}, {143,71,6}, {145,71,6}, {157,71,6}, {159,71,6}, {169,71,6}, {184,71,5}, {134,72,4},
+	{144,72,5}, {148,72,4}, {150,72,5}, {162,72,4}, {164,72,4}, {183,72,6}, {129,73,6}, {133,73,5}, {143,73,6}, {147,73,5},
+	{157,73,6}, {161,73,5}, {167,73,6}, {128,74,5}, {132,74,4}, {142,74,5}, {146,74,4}, {148,74,5}, {156,74,5}, {160,74,4},
 	{162,74,4}, {127,75,6}, {139,75,6}, {141,75,6}, {155,75,6}, {165,75,6}, {183,75,6}, {130,76,4}, {132,76,4}, {144,76,4},
 	{146,76,4}, {158,76,4}, {160,76,4}, {166,76,4}, {184,76,1}, {121,77,9}, {163,77,6}, {125,78,6}, {130,78,4}, {139,78,6},
 	{144,78,4}, {153,78,6}, {158,78,4}, {164,78,4}, {161,79,6}, {120,80,1}, {162,80,4}, {16,81,4}, {117,81,6}, {15,82,6},
-	{118,82,4}, {18,83,4}, {115,83,6}, {17,84,6}, {116,84,4}, {118,84,4}, {113,85,6}, {114,86,4}, {116,86,1}, {6,88,8},
-	{97,95,9}, {98,96,4}, {4,113,4}, {8,113,9}, {5,114,10}, {6,115,4}, {13,115,9}, {7,116,10}, {12,116,10}, {8,117,4},
-	{12,117,10}, {9,118,10}, {13,118,6}, {15,118,6}, {10,119,4}, {14,119,10}, {11,120,10}, {15,120,6}, {17,120,6}, {28,120,4},
-	{12,121,4}, {16,121,10}, {13,122,10}, {17,122,6}, {14,123,4},
+	{118,82,4}, {18,83,4}, {115,83,6}, {17,84,6}, {116,84,4}, {118,84,4}, {113,85,6}, {114,86,4}, {116,86,1}, {6,88,1},
+	{97,95,1}, {98,96,4}, {4,113,4}, {8,113,2}, {5,114,5}, {6,115,4}, {13,115,9}, {7,116,5}, {12,116,5}, {8,117,4},
+	{12,117,5}, {9,118,5}, {13,118,6}, {15,118,6}, {10,119,4}, {14,119,5}, {11,120,5}, {15,120,6}, {17,120,6}, {28,120,4},
+	{12,121,4}, {16,121,5}, {13,122,5}, {17,122,6}, {14,123,4},
 };
 static const HandEdit g_frameEdits[] = {
-	{57,16,9}, {58,17,4}, {14,18,4}, {59,18,9}, {54,19,5}, {60,19,4}, {12,20,4}, {55,20,6}, {61,20,9}, {56,21,0},
-	{62,21,4}, {10,22,4}, {51,22,6}, {57,22,6}, {63,22,9}, {58,23,0}, {8,24,4}, {53,24,6}, {59,24,6}, {60,25,0},
-	{55,26,6}, {70,26,4}, {57,28,6}, {68,28,4}, {59,30,6}, {66,30,4},
+	{180,4,4}, {197,4,6}, {57,16,5}, {58,17,4}, {180,17,4}, {197,17,6}, {59,18,5}, {54,19,5}, {60,19,4}, {55,20,6},
+	{61,20,5}, {56,21,5}, {62,21,4}, {57,22,6}, {63,22,5}, {58,23,5}, {59,24,6}, {60,25,5}, {204,74,4}, {213,74,6},
+	{204,77,0}, {213,77,6}, {216,94,4}, {204,95,4}, {213,95,6}, {203,96,6}, {214,96,4}, {206,97,4}, {211,97,6}, {208,99,4},
+	{209,99,4}, {222,114,2}, {245,114,6}, {230,124,2}, {232,124,1}, {235,124,6}, {229,125,9}, {231,125,2}, {230,126,4}, {237,126,6},
+	{222,137,4}, {245,137,2}, {221,181,9}, {222,182,4}, {245,182,6}, {26,193,4}, {230,193,4}, {237,193,1}, {236,194,5}, {232,195,4},
+	{235,195,8}, {222,205,4}, {245,205,2},
 };
 static const struct { u32 hash; u16 w, h; const HandEdit *edits; u32 count; } g_handRedrawn[] = {
 	{ 0xf1207f9bu, 128, 64, g_tabEdits, sizeof g_tabEdits / sizeof g_tabEdits[0] },
@@ -454,7 +468,7 @@ static void redraw_2x(const u32 *px, int w, int h, int clampU, int clampV, u32 *
 				/* exact colours first (a pattern's own shapes), then one step apart (a striped edge) */
 				for (int pass = 0; pass < 2; pass++) {
 					u32 tol = pass ? REDRAW_NEAR : 0, *size = pass ? near : exact;
-					if (pass && (translucent(e) || translucent(v) || translucent(s))) continue;   /* a see-through panel stays */
+					if (pass && (translucent(v) || translucent(s) || (translucent(e) && !stands_out(v, e)))) continue;
 					if (!same(v, e, tol) && same(v, s, tol) && (same(c, e, tol) || same(g, e, tol)) &&
 					    size[(u32)vy * w + x] < size[(u32)y * w + x]) {
 						o = s;   /* the side neighbour's: a striped line keeps its rows */
