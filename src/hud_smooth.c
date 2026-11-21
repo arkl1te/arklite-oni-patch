@@ -31,10 +31,16 @@
  * corners; redrawn, each step's corner quarter takes the colour across the step, so the line steps
  * a pixel a row, as if drawn at that size. Which side of a step wins: the colour whose region (its
  * texels of the same colour, 8-connected) is smaller, so a thin line grows into the fill and the
- * background around it, and a small shape's fill into its outline. A quarter changes only where
- * its two neighbours on its sides share that colour and one of the two other diagonal texels has
- * the texel's own (a step, not the inside of a right angle). Fitted to a hand-redrawn 200% Options
- * tab (2026-11-21): 6 pixels of 84,000 differ. Twice over (4x) above 250%. */
+ * background around it, and a small shape's fill into its outline; transparent texels are the
+ * background, never a shape, so a hole never grows. A quarter changes only where its two
+ * neighbours on its sides share that colour and one of the two other diagonal texels has the
+ * texel's own (a step, not the inside of a right angle); it takes the side neighbour's colour (a
+ * line striped row by row keeps its rows). Colours are compared exactly first (a dither pattern
+ * keeps its own shapes), then one 4-bit step apart (a line drawn in two alternating colours, as
+ * the pressed tab's green bar, is one line), the second never on a see-through texel (the frame's
+ * circuit traces stay). Twice over (4x) above 250%. Where the user's own redraw of the Options tab
+ * and frame at 200% (2026-11-21) differs from this, an edit list (g_handRedrawn) gives those
+ * pictures its pixels: the pictures match it exactly. */
 #include "arklite.h"
 
 __declspec(dllimport) void * WINAPI VirtualAlloc(void *, u32, u32, u32);
@@ -311,20 +317,31 @@ static int resample(const u8 *src, int sw, int sh, u8 *dst, int dw, int dh, int 
 
 /* ---- Redraw ---------------------------------------------------------------------------------- */
 
-/* A texel as compared: every fully transparent texel is the same */
-static u32 texel_key(u32 p) { return p >> 24 ? p : 0; }
+/* Two texels as the same colour: within tolerance on every channel (alpha too); every fully
+ * transparent texel is the same as any other and as no opaque one */
+static int same(u32 p, u32 q, u32 tolerance)
+{
+	if (!(p >> 24) || !(q >> 24)) return !(p >> 24) && !(q >> 24);
+	for (int s = 0; s < 32; s += 8) {
+		int d = (int)(p >> s & 0xff) - (int)(q >> s & 0xff);
+		if ((u32)(d < 0 ? -d : d) > tolerance) return 0;
+	}
+	return 1;
+}
 
-/* Each texel's region size: how many texels of its colour it is 8-connected to (no wrap). size and
- * stack are w * h each. */
-static void region_sizes(const u32 *px, int w, int h, u32 *size, u32 *stack)
+/* Each texel's region size: how many texels it is 8-connected to through neighbours of the same
+ * colour (same(), no wrap); transparent texels count as endless (the background is no shape).
+ * size and stack are w * h each. */
+#define REGION_ENDLESS 0xfffffff0u
+static void region_sizes(const u32 *px, int w, int h, u32 tolerance, u32 *size, u32 *stack)
 {
 	u32 n = (u32)w * h;
 
 	for (u32 i = 0; i < n; i++) size[i] = 0;
 	for (u32 start = 0; start < n; start++) {
-		u32 key, top = 0, count = 0;
+		u32 top = 0, count = 0;
 		if (size[start]) continue;
-		key = texel_key(px[start]);
+		if (!(px[start] >> 24)) { size[start] = REGION_ENDLESS; continue; }
 		size[start] = 0xffffffffu;   /* (in this region, being counted) */
 		stack[top++] = start;
 		while (top) {   /* every texel found goes on the stack once; counted as it comes off */
@@ -338,7 +355,7 @@ static void region_sizes(const u32 *px, int w, int h, u32 *size, u32 *stack)
 					u32 j;
 					if ((!dx && !dy) || xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
 					j = (u32)yy * w + xx;
-					if (size[j] || texel_key(px[j]) != key) continue;
+					if (size[j] || !same(px[i], px[j], tolerance)) continue;
 					size[j] = 0xffffffffu;
 					stack[top++] = j;
 				}
@@ -363,25 +380,87 @@ static void region_sizes(const u32 *px, int w, int h, u32 *size, u32 *stack)
 	}
 }
 
-/* px (w x h) drawn again at twice the size into out (2w x 2h); work: 2 * w * h u32s */
+/* Oni's menu pictures are 4 bits a channel (steps of 17): a pattern or a striped line steps one */
+#define REDRAW_NEAR 17
+static int translucent(u32 p) { return (p >> 24) && (p >> 24) != 0xff; }
+
+/* The user's hand redraw of two of Oni's pictures at 200% (2026-11-21), where it differs from the rule:
+ * the Options tab button (both states, 128 x 64) and the dialog frame (128 x 128). Each entry: a pixel
+ * of the 2x picture (x, y) and the texel it takes its colour from, as the offset from its own texel
+ * (d: dx + 1 | (dy + 1) << 2). Positions and offsets only: the colours come from the game's picture.
+ * Found by the picture's FNV-1a hash, so another version of it (a mod) gets the rule alone. */
+typedef struct { u8 x, y, d; } HandEdit;
+static const HandEdit g_tabEdits[] = {
+	{247,14,10}, {246,44,8}, {248,44,1}, {245,45,9}, {247,45,8}, {173,67,6}, {174,68,4}, {131,69,6}, {133,69,6}, {145,69,6},
+	{147,69,6}, {159,69,6}, {161,69,6}, {171,69,6}, {136,70,4}, {138,70,4}, {150,70,4}, {152,70,4}, {164,70,4}, {166,70,4},
+	{172,70,4}, {129,71,6}, {131,71,6}, {143,71,6}, {145,71,6}, {157,71,6}, {159,71,6}, {169,71,6}, {184,71,10}, {134,72,4},
+	{144,72,6}, {148,72,4}, {150,72,5}, {162,72,4}, {164,72,4}, {183,72,6}, {129,73,6}, {133,73,4}, {143,73,6}, {147,73,4},
+	{157,73,6}, {161,73,4}, {167,73,6}, {128,74,6}, {132,74,4}, {142,74,6}, {146,74,4}, {148,74,5}, {156,74,6}, {160,74,4},
+	{162,74,4}, {127,75,6}, {139,75,6}, {141,75,6}, {155,75,6}, {165,75,6}, {183,75,6}, {130,76,4}, {132,76,4}, {144,76,4},
+	{146,76,4}, {158,76,4}, {160,76,4}, {166,76,4}, {184,76,1}, {121,77,9}, {163,77,6}, {125,78,6}, {130,78,4}, {139,78,6},
+	{144,78,4}, {153,78,6}, {158,78,4}, {164,78,4}, {161,79,6}, {120,80,1}, {162,80,4}, {16,81,4}, {117,81,6}, {15,82,6},
+	{118,82,4}, {18,83,4}, {115,83,6}, {17,84,6}, {116,84,4}, {118,84,4}, {113,85,6}, {114,86,4}, {116,86,1}, {6,88,8},
+	{97,95,9}, {98,96,4}, {4,113,4}, {8,113,9}, {5,114,10}, {6,115,4}, {13,115,9}, {7,116,10}, {12,116,10}, {8,117,4},
+	{12,117,10}, {9,118,10}, {13,118,6}, {15,118,6}, {10,119,4}, {14,119,10}, {11,120,10}, {15,120,6}, {17,120,6}, {28,120,4},
+	{12,121,4}, {16,121,10}, {13,122,10}, {17,122,6}, {14,123,4},
+};
+static const HandEdit g_frameEdits[] = {
+	{57,16,9}, {58,17,4}, {14,18,4}, {59,18,9}, {54,19,5}, {60,19,4}, {12,20,4}, {55,20,6}, {61,20,9}, {56,21,0},
+	{62,21,4}, {10,22,4}, {51,22,6}, {57,22,6}, {63,22,9}, {58,23,0}, {8,24,4}, {53,24,6}, {59,24,6}, {60,25,0},
+	{55,26,6}, {70,26,4}, {57,28,6}, {68,28,4}, {59,30,6}, {66,30,4},
+};
+static const struct { u32 hash; u16 w, h; const HandEdit *edits; u32 count; } g_handRedrawn[] = {
+	{ 0xf1207f9bu, 128, 64, g_tabEdits, sizeof g_tabEdits / sizeof g_tabEdits[0] },
+	{ 0x2e4508bbu, 128, 128, g_frameEdits, sizeof g_frameEdits / sizeof g_frameEdits[0] },
+};
+
+/* out (2w x 2h, redrawn from px) with the hand redraw's pixels, if px is one of those pictures */
+static void hand_redrawn(const u32 *px, int w, int h, int clampU, int clampV, u32 *out)
+{
+	u32 hash = 0x811c9dc5u;
+	const u8 *b = (const u8 *)px;
+
+	for (u32 i = 0; i < sizeof g_handRedrawn / sizeof g_handRedrawn[0]; i++) {
+		if (g_handRedrawn[i].w != w || g_handRedrawn[i].h != h) continue;
+		if (hash == 0x811c9dc5u)
+			for (u32 j = 0; j < (u32)w * h * 4; j++) hash = (hash ^ b[j]) * 0x01000193u;
+		if (hash != g_handRedrawn[i].hash) continue;
+		for (u32 j = 0; j < g_handRedrawn[i].count; j++) {
+			const HandEdit *e = &g_handRedrawn[i].edits[j];
+			int dx = (e->d & 3) - 1, dy = (e->d >> 2) - 1;
+			out[(u32)e->y * (2 * w) + e->x] = px[(u32)wrap_index(e->y / 2 + dy, h, clampV) * w + wrap_index(e->x / 2 + dx, w, clampU)];
+		}
+		return;
+	}
+}
+
+/* px (w x h) drawn again at twice the size into out (2w x 2h); work: 3 * w * h u32s */
 static void redraw_2x(const u32 *px, int w, int h, int clampU, int clampV, u32 *out, u32 *work)
 {
-	u32 *size = work, *stack = work + (u32)w * h;
+	u32 n = (u32)w * h, *exact = work, *near = work + n, *stack = work + 2 * n;
 
-	region_sizes(px, w, h, size, stack);
+	region_sizes(px, w, h, 0, exact, stack);
+	region_sizes(px, w, h, REDRAW_NEAR, near, stack);
 	for (int y = 0; y < h; y++) {
 		for (int x = 0; x < w; x++) {
-			u32 e = px[(u32)y * w + x], ek = texel_key(e), es = size[(u32)y * w + x];
+			u32 e = px[(u32)y * w + x];
 			for (int q = 0; q < 4; q++) {
 				int dx = q & 1 ? 1 : -1, dy = q & 2 ? 1 : -1;
-				int vx = x, vy = wrap_index(y + dy, h, clampV), hx = wrap_index(x + dx, w, clampU), hy = y;
-				u32 v = px[(u32)vy * w + vx], o = e;
+				int vy = wrap_index(y + dy, h, clampV), hx = wrap_index(x + dx, w, clampU);
+				u32 v = px[(u32)vy * w + x], s = px[(u32)y * w + hx], o = e;
 				/* the other two diagonal texels: across the side neighbours' far corners */
-				u32 c = px[(u32)wrap_index(y + dy, h, clampV) * w + wrap_index(x - dx, w, clampU)];
-				u32 g = px[(u32)wrap_index(y - dy, h, clampV) * w + wrap_index(x + dx, w, clampU)];
-				if (texel_key(v) != ek && texel_key(v) == texel_key(px[(u32)hy * w + hx]) &&
-				    (texel_key(c) == ek || texel_key(g) == ek) && size[(u32)vy * w + vx] < es)
-					o = v;
+				u32 c = px[(u32)vy * w + wrap_index(x - dx, w, clampU)];
+				u32 g = px[(u32)wrap_index(y - dy, h, clampV) * w + hx];
+				/* exact colours first (a pattern's own shapes), then one step apart (a striped edge) */
+				for (int pass = 0; pass < 2; pass++) {
+					u32 tol = pass ? REDRAW_NEAR : 0, *size = pass ? near : exact;
+					if (pass && (translucent(e) || translucent(v) || translucent(s))) continue;   /* a see-through panel stays */
+					if (!same(v, e, tol) && same(v, s, tol) && (same(c, e, tol) || same(g, e, tol)) &&
+					    size[(u32)vy * w + x] < size[(u32)y * w + x]) {
+						o = s;   /* the side neighbour's: a striped line keeps its rows */
+						break;
+					}
+				}
 				out[(u32)(2 * y + (q >> 1)) * (2 * w) + 2 * x + (q & 1)] = o;
 			}
 		}
@@ -413,9 +492,10 @@ static int redrawn(u8 **src, int *w, int *h, float s, int clampU, int clampV, u8
 	if (*w * 2 > cMaxSide || *h * 2 > cMaxSide) return 0;
 	for (int p = 0; p < passes; p++) {
 		u32 n = (u32)*w * *h;
-		u8 *out = VirtualAlloc(0, n * 4 * 4 + n * 8, 0x3000, 4);   /* the 2x picture, then its work */
+		u8 *out = VirtualAlloc(0, n * 4 * 4 + n * 12, 0x3000, 4);   /* the 2x picture, then its work */
 		if (!out) return 0;
 		redraw_2x((const u32 *)*src, *w, *h, clampU, clampV, (u32 *)out, (u32 *)(out + n * 16));
+		if (!p) hand_redrawn((const u32 *)*src, *w, *h, clampU, clampV, (u32 *)out);
 		if (*keep) VirtualFree(*keep, 0, 0x8000);
 		*keep = out;
 		*src = out;
