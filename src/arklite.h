@@ -297,6 +297,7 @@ void texture_clamp_install(void);
 
 void char_limit_install(void);
 u32  char_limit_gs_offset(u32 offset);   /* a stock game state offset, where it is now */
+void char_limit_level_begin(void);       /* the shadow sweep's log counts start over */
 
 /* ---- lockstep.c -------------------------------------------------------------------------- */
 

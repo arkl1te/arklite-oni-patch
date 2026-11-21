@@ -71,7 +71,9 @@ def char_diffs(a, b):
             continue
         x, y = struct.unpack_from("<I", a, o)[0], struct.unpack_from("<I", b, o)[0]
         m = MASKS.get(o, 0xFFFFFFFF)
-        if x & m == y & m or (pointer(x) and pointer(y)):
+        # the flags words are never pointers: 0x10009000 against 0x10008000 (BeingThrown) looked
+        # like two heap addresses and was left out (2026-11-20 reports)
+        if x & m == y & m or (o not in MASKS and pointer(x) and pointer(y)):
             continue
         out.append((o, x, y))
     return out

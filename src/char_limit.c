@@ -25,6 +25,9 @@
 #include "arklite.h"
 #include "char_limit_sites.h"
 
+void *memset(void *, int, unsigned);
+void *memcpy(void *, const void *, unsigned);
+
 #define STR_(x) #x
 #define STR(x)  STR_(x)
 
@@ -162,7 +165,117 @@ static void sites_patch(u32 base, const struct cl_site *s, unsigned n)
 	}
 }
 
+/* ---- Shadows that no character holds ------------------------------------------------------ *
+ * The body draw (ONiCharacter_Display_Body 0x4e1d70) takes a shadow slot for an active character
+ * whose +0x27fc is 0xffff (0x4e2368: allocator 0x4fdc50, then it writes the slot's owner words and
+ * points +0x27e8 at the slot's data), and only deactivation (0x4dc6fa, in a tick) gives it back
+ * (0x4fdca0). The allocator answers 0xffff when the pool is full and the draw writes there all the
+ * same: gs + pool + 0xffff * 0x804. A v0.6.0 joiner crashed so (FAULT at 0x4e23a2, write
+ * 0x135933f6, 2026-11-20), 1500 ticks after joining a 5-player match in progress: with
+ * char_limit.c's 255 shadows, eax was exactly the pool's relocated base + 0xffff * 0x804, so all 255
+ * were taken while 6 characters were alive. Its slots had leaked (the same player crashed again 30 s
+ * after joining the next match): the slot is taken in drawing, between ticks, and a game rewind can
+ * put the character's +0x27fc back to 0xffff while the pool keeps the slot. Now a full pool is
+ * swept first: every slot no in-use active character points at is given back, and the allocation
+ * is tried again. If that still finds none, that character gets no shadow this frame (+0x27e8 0,
+ * which the draw tests at 0x4e241b) instead of the write out of bounds. Drawing only: shadows
+ * never reach the game state's hash. */
+#define ONrShadow_New          0x4fdc50   /* the allocator: AX the slot, 0xffff when full */
+#define ONcDraw_ShadowNew      0x4e2373   /* call 0x4fdc50 in the body draw (ESI the active character) */
+#define ONcDraw_ShadowTaken    0x4e2378   /* mov [esi+0x27fc], ax: the draw goes on with the slot */
+#define ONcDraw_ShadowSkip     0x4e23b6   /* after the slot's setup */
+#define GS_ACTIVE              0x0b6268   /* stock offsets (relocated when installed) */
+#define GS_SHADOWS             0x15706a
+#define ACTIVE_SIZE            0x2838
+#define SHADOW_SIZE            0x804
+#define ACT_SHADOW             0x27fc     /* u16: its shadow slot, 0xffff none */
+#define ACT_SHADOW_DATA        0x27e8     /* the slot's data (+4) for the draw */
+#define GS_TICK(gs)            (*(u32 *)((gs) + 0x144))
+
+static u32 g_sweeps, g_swept, g_shadow_misses;
+
+/* Frees the slots no active character holds; returns how many */
+static u32 shadow_sweep(u8 *gs, u32 *active_out)
+{
+	u32 n_active = g_installed ? CL_LIMIT : 64, n_shadows = g_installed ? CL_LIMIT : 32;
+	u8 *act = gs + char_limit_gs_offset(GS_ACTIVE), *pool = gs + char_limit_gs_offset(GS_SHADOWS);
+	u8 held[256];
+	u32 freed = 0, active = 0;
+
+	memset(held, 0, sizeof held);
+	for (u32 i = 0; i < n_active; i++) {
+		const u8 *a = act + i * ACTIVE_SIZE;
+		u16 s = *(const u16 *)(a + ACT_SHADOW);
+		if (!*(const u16 *)a) continue;   /* a free active slot (activation tests +0 the same way) */
+		active++;
+		if (s < n_shadows) held[s] = 1;
+	}
+	for (u32 s = 0; s < n_shadows; s++) {
+		u16 *slot = (u16 *)(pool + s * SHADOW_SIZE);
+		if (!slot[0] || held[s]) continue;
+		slot[0] = slot[1] = 0;   /* as 0x4fdca0 frees one */
+		freed++;
+	}
+	if (active_out) *active_out = active;
+	return freed;
+}
+
+static u32 shadow_new(void)
+{
+	u32 slot = ((u32 (*)(void))ONrShadow_New)() & 0xffff, active;
+	u8 *gs = *(u8 **)0x5ece7c;
+	if (slot != 0xffff || !gs) return slot;
+	u32 freed = shadow_sweep(gs, &active);
+	g_swept += freed;
+	if (g_sweeps++ < 8)
+		log_msg("shadows: the pool of %d was full with %d characters active: %d slots no one held were given back (tick %d, %d so far)",
+		        g_installed ? CL_LIMIT : 32, active, freed, GS_TICK(gs), g_swept);
+	slot = ((u32 (*)(void))ONrShadow_New)() & 0xffff;
+	if (slot == 0xffff && g_shadow_misses++ < 4)
+		log_msg("shadows: none free for a character (%d active): it's drawn without one", active);
+	return slot;
+}
+
+/* jmp from 0x4e2373 (the 5-byte call): ESI the active character, EAX ECX EDX free */
+__attribute__((naked, used)) static void shadow_new_hook(void)
+{
+	__asm__ volatile(
+		"call %P0\n\t"
+		"cmpw $0xffff, %%ax\n\t"
+		"je 1f\n\t"
+		"pushl $" STR(ONcDraw_ShadowTaken) "\n\t"
+		"ret\n"
+		"1:\n\t"
+		"movl $0, " STR(ACT_SHADOW_DATA) "(%%esi)\n\t"
+		"pushl $" STR(ONcDraw_ShadowSkip) "\n\t"
+		"ret\n" :: "i"(shadow_new));
+}
+
+static void shadow_guard_install(void)
+{
+	static const u8 call_old[] = { 0xe8, 0xd8, 0xb8, 0x01, 0x00 };   /* call 0x4fdc50 */
+	u8 b[5] = { 0xe9 };
+	u32 rel = (u32)shadow_new_hook - (ONcDraw_ShadowNew + 5);
+	if (!code_matches(ONcDraw_ShadowNew, call_old, sizeof call_old)) {
+		log_msg("shadows: 0x%x changed, a full shadow pool isn't swept", ONcDraw_ShadowNew);
+		return;
+	}
+	memcpy(b + 1, &rel, 4);
+	patch_write(ONcDraw_ShadowNew, b, 5);
+}
+
+/* A new level: the game state's clear empties the pool */
+void char_limit_level_begin(void) { g_sweeps = g_shadow_misses = g_swept = 0; }
+
+static void limits_install(void);
+
 void char_limit_install(void)
+{
+	limits_install();
+	shadow_guard_install();
+}
+
+static void limits_install(void)
 {
 	static const u8 activate_next_old[]  = { 0x66, 0x83, 0xfa, 0x40, 0x72, 0xdd };
 	static const u8 activate_found_old[] = { 0x66, 0x83, 0xfa, 0x40, 0x73, 0xed };

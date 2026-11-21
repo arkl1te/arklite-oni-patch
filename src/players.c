@@ -798,6 +798,7 @@ void players_level_begin(void)
 	char_menu_level_begin();   /* the map scripts' F2 settings start over, before main() */
 	mp_rules_level_begin();    /* and ark_characters_alwaystaunt */
 	dialog_level_begin();
+	char_limit_level_begin();
 }
 
 static u8 ONI_FC collect_spawn(u8 *obj, u32 unused)

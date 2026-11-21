@@ -165,7 +165,7 @@ def main():
                 if k in skip or k in RENDER:
                     continue
                 m = MASKS.get(k, 0xFFFFFFFF)
-                if (x[k] & m) != (y[k] & m) and not (pointer(x[k]) and pointer(y[k])):
+                if (x[k] & m) != (y[k] & m) and not (k not in MASKS and pointer(x[k]) and pointer(y[k])):   # flags aren't pointers
                     diffs.append(k)
             if diffs:
                 out.append(f"  #{idx} {name(x)}: {len(diffs)} values differ")
