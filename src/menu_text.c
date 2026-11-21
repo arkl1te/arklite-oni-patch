@@ -20,10 +20,10 @@
  * its character (which of the font's glyph arrays it's in: 0 is Windows-1252, 0x80 and up text.c's
  * codes). How far the UVs were cut from the cell's gives the whole box and which sides were clipped.
  *
- * Placing. The layout stays Oni's: each glyph sits where Oni's box lands on screen, its baseline on
- * the box's (box top + ascender), its advance centered on the box's width (GDI's advance at a size
- * is not exactly the scale times the small one's), both on whole pixels, so the atlas's texels meet
- * the screen's pixels one to one. Ink beyond the box (a side bearing) is kept, but not past a side
+ * Placing. The line stays where Oni lays it and as long: its baseline on the boxes' (box top +
+ * ascender), its glyphs spaced again at the size (Spacing, below: the design's places and even ink
+ * gaps, not the small font's advances times the scale), all on whole pixels, so the atlas's texels
+ * meet the screen's pixels one to one. A glyph outside a laid-out line centers its advance on its box. Ink beyond the box (a side bearing) is kept, but not past a side
  * Oni clipped. The sprite then goes to Oni's own primitive, with our atlas's GL name in the cache
  * texture's place (+0x9c) as hud_smooth.c swaps it; a cache texture waiting for its upload (+0xa0,
  * a glyph Oni just drew into it) first gets an empty sprite, so the driver uploads it then and not
@@ -34,6 +34,7 @@ __declspec(dllimport) void * WINAPI VirtualAlloc(void *, u32, u32, u32);
 __declspec(dllimport) int    WINAPI VirtualFree(void *, u32, u32);
 __declspec(dllimport) void * WINAPI GetProcAddress(HANDLE, const char *);
 void *memset(void *, int, unsigned);
+void *memcpy(void *, const void *, unsigned);
 
 /* ---- GDI ----------------------------------------------------------------------------------- */
 
@@ -156,17 +157,29 @@ typedef struct {
 	short left, top;     /* the ink's top left from the pen on the baseline */
 	u16  adv;            /* GDI's advance */
 	u8   state;
+	float dadv;          /* the design's advance at this size (unhinted) */
+	float off;           /* the design's ink center minus this bitmap's (how far hinting moved it) */
+	u32  edge;           /* its h rows' ink edges in the face's pool (NO_EDGES: none kept) */
 } Glyph;
+
+/* A row's ink, from the pen, in 1/64 px: l the left edge, r the right (EDGE_NONE: an empty row) */
+typedef struct { short l, r; } Edge;
+#define EDGE_NONE 0x7fff
+#define NO_EDGES  0xffffffffu
 
 typedef struct { u32 key; Glyph g; } Wide;
 
 #define FACES    16
 #define WIDE_MAX 512
+#define DESIGN_EM 2048       /* Tahoma's units per em: its metrics at this size are the design's */
 
 typedef struct {
 	int    em, style;        /* em 0: a free slot */
 	int    failed;           /* not made: asked again, answered at once */
 	HANDLE font;
+	HANDLE design;           /* the same at DESIGN_EM px, for the unhinted metrics */
+	Edge  *edges;
+	u32    edgeCount, edgeCap;
 	int    ascent, descent;
 	u32    tex;
 	int    side, shelf_x, shelf_y, shelf_h, full;
@@ -188,12 +201,11 @@ static int    g_active;          /* the menus are drawing at a scale */
 static float  g_s, g_cx, g_cy;
 
 /* The line being drawn, laid out again: each glyph's pen from the line's start in Oni's pixels and
- * at the size on screen (Tahoma's advances, times g_lineK so the line ends where Oni's does) */
+ * at the size on screen (whole pixels: Spacing below; the line ends where Oni's does) */
 #define LINE_MAX 512
 typedef struct { u8 *glyph; int oni; float pen; } LineGlyph;
 static LineGlyph g_line[LINE_MAX];
 static int       g_lineCount, g_lineNext;
-static float     g_lineK;
 
 static int round_i(float v) { return v < 0 ? -(int)(-v + 0.5f) : (int)(v + 0.5f); }
 
@@ -212,6 +224,8 @@ static void face_free(Face *f, int deleteTexture)
 {
 	if (f->tex && deleteTexture) gl.DeleteTextures(1, &f->tex);
 	if (f->font) DeleteObject(f->font);
+	if (f->design) DeleteObject(f->design);
+	if (f->edges) VirtualFree(f->edges, 0, 0x8000);
 	memset(f, 0, sizeof *f);
 }
 
@@ -253,6 +267,8 @@ static Face *face_get(int em, int style)
 	}
 	GetTextMetricsW(g_dc, &tm);
 	SelectObject(g_dc, old);
+	f->design = CreateFontW(-DESIGN_EM, 0, 0, 0, style == 1 ? FW_BOLD : FW_NORMAL, style == 2, 0, 0, DEFAULT_CHARSET,
+	                        OUT_TT_ONLY_PRECIS, 0, ANTIALIASED_QUALITY, FF_SWISS_VARIABLE, name);
 	f->ascent = tm.tmAscent;
 	f->descent = tm.tmDescent;
 	for (f->side = 256; f->side < 4096 && f->side * f->side < 300 * em * em; f->side <<= 1) {}
@@ -281,6 +297,29 @@ static Face *face_get(int em, int style)
 	return f;
 }
 
+/* GetGlyphOutlineW's gray levels (0..64) as coverage; a texel under INK_MIN is no ink */
+#define INK_MIN 2
+static float coverage(u32 v) { return v >= 64 ? 1.0f : (float)v / 64.0f; }
+
+/* Room for n more rows of edges in the face's pool (grown as glyphs come), or 0 */
+static Edge *edge_room(Face *f, u32 n)
+{
+	if (f->edgeCount + n > f->edgeCap) {
+		u32 cap = f->edgeCap ? f->edgeCap * 2 : 4096;
+		Edge *e;
+		while (cap < f->edgeCount + n) cap *= 2;
+		if (!(e = VirtualAlloc(0, cap * sizeof(Edge), 0x3000, 4))) return 0;
+		if (f->edges) {
+			memcpy(e, f->edges, f->edgeCount * sizeof(Edge));
+			VirtualFree(f->edges, 0, 0x8000);
+		}
+		f->edges = e;
+		f->edgeCap = cap;
+	}
+	f->edgeCount += n;
+	return f->edges + f->edgeCount - n;
+}
+
 /* Draws c into the face's atlas. GetGlyphOutlineW's 65-level gray bitmap of the outline, not
  * TextOut: Wine's Tahoma carries bitmap strikes for 8 to 16 px (EBDT), which TextOut draws instead,
  * thin and aliased; the gray bitmap is always drawn from the outline (and real Tahoma has none). */
@@ -291,9 +330,11 @@ static void glyph_make(Face *f, Glyph *g, u32 c, int checkFace)
 	GLYPHMETRICS gm;
 	HANDLE old;
 	u32 need, pitch;
-	int w, h;
+	int w, h, design = 0;
+	float dl = 0.0f, dr = 0.0f;
 
 	g->state = G_FAIL;
+	g->edge = NO_EDGES;
 	if (!c || c > 0xffff) return;
 	old = SelectObject(g_dc, f->font);
 	if (checkFace && (GetGlyphIndicesW(g_dc, &wc, 1, &index, GGI_MARK_NONEXISTING_GLYPHS) == 0xffffffffu || index == 0xffff))
@@ -302,6 +343,21 @@ static void glyph_make(Face *f, Glyph *g, u32 c, int checkFace)
 	need = GetGlyphOutlineW(g_dc, wc, GGO_GRAY8_BITMAP, &gm, 0, 0, &identity);
 	if (need == GDI_ERROR || gm.gmCellIncX < 0) goto done;
 	g->adv = (u16)gm.gmCellIncX;
+	g->dadv = (float)g->adv;
+	g->off = 0.0f;
+	if (f->design) {   /* the design's advance and ink, scaled down from DESIGN_EM px */
+		GLYPHMETRICS dm;
+		float k = (float)f->em / DESIGN_EM;
+		memset(&dm, 0, sizeof dm);
+		SelectObject(g_dc, f->design);
+		if (GetGlyphOutlineW(g_dc, wc, 0 /* GGO_METRICS */, &dm, 0, 0, &identity) != GDI_ERROR && dm.gmCellIncX > 0) {
+			g->dadv = dm.gmCellIncX * k;
+			dl = dm.gmptGlyphOrigin.x * k;
+			dr = (dm.gmptGlyphOrigin.x + (int)dm.gmBlackBoxX) * k;
+			design = 1;
+		}
+		SelectObject(g_dc, f->font);
+	}
 	if (!need) {   /* no ink (a space) */
 		g->w = g->h = 0;
 		g->state = G_MADE;
@@ -341,6 +397,32 @@ static void glyph_make(Face *f, Glyph *g, u32 c, int checkFace)
 	g->h = (u16)h;
 	g->left = (short)gm.gmptGlyphOrigin.x;
 	g->top = (short)-gm.gmptGlyphOrigin.y;   /* (its y is up from the baseline) */
+
+	/* The ink's edges, to a fraction of a pixel by the edge pixel's coverage: each row's (for the gaps
+	 * between glyphs) and the whole bitmap's (to set it where the design's ink is) */
+	{
+		float colL = 1e9f, colR = -1e9f;
+		Edge *e = edge_room(f, (u32)h);
+		if (e) g->edge = f->edgeCount - (u32)h;
+		for (int y = 0; y < h; y++) {
+			int x0 = -1, x1 = -1;
+			for (int x = 0; x < w; x++)
+				if (gray[(u32)y * pitch + x] >= INK_MIN) { if (x0 < 0) x0 = x; x1 = x; }
+			if (x0 < 0) { if (e) e[y].l = e[y].r = EDGE_NONE; continue; }
+			float l = g->left + x0 + 1.0f - coverage(gray[(u32)y * pitch + x0]);
+			float r = g->left + x1 + coverage(gray[(u32)y * pitch + x1]);
+			if (e) { e[y].l = (short)round_i(l * 64.0f); e[y].r = (short)round_i(r * 64.0f); }
+		}
+		for (int x = 0; x < w; x++) {   /* the bitmap's: its outer columns, by their darkest texel */
+			u32 m = 0;
+			for (int y = 0; y < h; y++)
+				if (gray[(u32)y * pitch + x] > m) m = gray[(u32)y * pitch + x];
+			if (m < INK_MIN) continue;
+			if (colL > 1e8f) colL = g->left + x + 1.0f - coverage(m);
+			colR = g->left + x + coverage(m);
+		}
+		if (design && colR > colL) g->off = (dl + dr) * 0.5f - (colL + colR) * 0.5f;
+	}
 	for (int i = 0; i < 32 && gl.GetError() != GL_NO_ERROR; i++) {}
 	smooth_bind(f->tex);
 	smooth_store_default();
@@ -519,12 +601,131 @@ void menu_text_begin(float s, float cx, float cy)
 	g_active = 1;
 }
 
+/* ---- Spacing ------------------------------------------------------------------------------
+ *
+ * A line Oni lays out is as long as its own advances, times the scale (Oni's small glyphs were
+ * hinted wide: Tahoma's at the size come out a few percent shorter). Spread by stretching Tahoma's
+ * advances and rounding each pen, its gaps came out a pixel off here and there (the user's 200%
+ * Options, 2026-11-21): hinting at the size already moves each glyph up to half a pixel from where
+ * the design has it (the stems snap: n's ink sits 0.44 px right of the design's, r's right side
+ * 0.9 px in) and rounds its advance, and the stretch's rounding adds its own.
+ *
+ * So the gaps are chosen, a whole pixel each (the glyphs stay sharp, a texel to a pixel), for two
+ * things at once: the design's place for every glyph (its unhinted advances, read at DESIGN_EM px,
+ * the line's extra length shared out evenly between the glyphs, each bitmap set with its ink's
+ * center on the design's) and an even look (the narrowest ink gap of each pair, cap height to
+ * baseline, near the same width on every pair); with the line's length kept to Oni's. The weights
+ * were fitted to the user's hand-spaced picture of that page (rearranged-in-aseprite.png), checked
+ * in game: 126 of its 168 letter pairs come out the same, 43 of the 55 it moved (the stretch: 0). */
+#define SPACING_GAP     1.8f    /* the even look's ink gap at 26 px (scaled with the size) */
+#define SPACING_EVEN    0.75f   /* its weight against the design's place */
+#define SPACING_LENGTH  1.0f    /* the weight of keeping Oni's length */
+#define DP_PAIRS        160
+#define DP_SPAN         2048
+static u8    g_dpChoice[DP_PAIRS][DP_SPAN];
+static float g_dpA[DP_SPAN], g_dpB[DP_SPAN];
+static Glyph *g_lineG[LINE_MAX];
+
+/* The narrowest ink gap between a and b with b's pen dist px after a's: over the rows from y0 to
+ * y1 (up from the baseline: negative), else over any rows both have ink in, else their boxes' */
+static float ink_gap(Face *f, Glyph *a, Glyph *b, int dist, int y0, int y1)
+{
+	int zone = 0x7fffffff, any = 0x7fffffff, ra = -0x7fffffff, lb = 0x7fffffff;
+	Edge *ea = f->edges + a->edge, *eb = f->edges + b->edge;
+
+	for (int r = 0; r < a->h; r++)
+		if (ea[r].r != EDGE_NONE && ea[r].r > ra) ra = ea[r].r;
+	for (int r = 0; r < b->h; r++)
+		if (eb[r].l != EDGE_NONE && eb[r].l < lb) lb = eb[r].l;
+	for (int y = a->top > b->top ? a->top : b->top; y < a->top + a->h && y < b->top + b->h; y++) {
+		Edge *p = ea + (y - a->top), *q = eb + (y - b->top);
+		int d;
+		if (p->r == EDGE_NONE || q->l == EDGE_NONE) continue;
+		d = q->l - p->r;
+		if (d < any) any = d;
+		if (y >= y0 && y <= y1 && d < zone) zone = d;
+	}
+	return (float)dist + (float)(zone != 0x7fffffff ? zone : any != 0x7fffffff ? any : lb - ra) / 64.0f;
+}
+
+/* Each glyph's pen from the line's start, whole pixels, for a line width px long on screen */
+static void line_space(Face *f, int n, float width)
+{
+	int em = f->em, lo = -round_i(2.0f * em / 26.0f), hi = round_i(3.0f * em / 26.0f), range, pens = 0;
+	int y0 = -round_i(20.0f * em / 26.0f);
+	float design = 0.0f, track, target, cost[16];
+
+	if (lo > -2) lo = -2;
+	if (hi < 3) hi = 3;
+	if (hi - lo + 1 > 16) hi = lo + 15;
+	range = hi - lo;
+	for (int i = 0; i < n; i++) { design += g_lineG[i]->dadv; pens += g_lineG[i]->adv; }
+	track = n > 1 ? (width - design) / (float)(n - 1) : 0.0f;
+	target = width - (float)pens;
+
+	/* the design's places: x_i = its design pen + i * track + its bitmap's offset */
+	float x = 0.0f, prev = 0.0f;
+	int dp = n - 1 <= DP_PAIRS && (n - 1) * range + 1 <= DP_SPAN && f->edges;
+
+	for (int i = 0; i < n; i++) {
+		float here = x + (float)i * track + g_lineG[i]->off;
+		g_line[i].pen = i ? here - prev : 0.0f;   /* for now: the design's distance from the last */
+		prev = here;
+		x += g_lineG[i]->dadv;
+	}
+	if (!dp) {   /* too long to weigh: the design's places, rounded */
+		float at = 0.0f;
+		for (int i = 0; i < n; i++) { at += g_line[i].pen; g_line[i].pen = (float)round_i(at); }
+		return;
+	}
+
+	/* the gaps: the least cost over the line, by the running sum of the extras (index s - i*lo) */
+	g_dpA[0] = 0.0f;
+	for (int i = 0; i < n - 1; i++) {
+		Glyph *a = g_lineG[i], *b = g_lineG[i + 1];
+		float want = g_line[i + 1].pen - (float)a->adv, gap = 0.0f, even = SPACING_GAP * (float)em / 26.0f;
+		int ink = a->w && b->w && a->edge != NO_EDGES && b->edge != NO_EDGES;
+		if (ink) gap = ink_gap(f, a, b, a->adv, y0, 0);
+		for (int e = lo; e <= hi; e++) {
+			float c = ((float)e - want) * ((float)e - want);
+			if (ink) c += SPACING_EVEN * (gap + (float)e - even) * (gap + (float)e - even);
+			cost[e - lo] = c;
+		}
+		for (int s = 0; s <= (i + 1) * range; s++) g_dpB[s] = 3.0e38f;
+		for (int s = 0; s <= i * range; s++) {
+			if (g_dpA[s] >= 3.0e38f) continue;
+			for (int k = 0; k <= range; k++) {
+				float c = g_dpA[s] + cost[k];
+				if (c < g_dpB[s + k]) { g_dpB[s + k] = c; g_dpChoice[i][s + k] = (u8)k; }
+			}
+		}
+		for (int s = 0; s <= (i + 1) * range; s++) g_dpA[s] = g_dpB[s];
+	}
+	int best = 0;
+	float bestCost = 3.0e38f;
+	for (int s = 0; s <= (n - 1) * range; s++) {
+		float sum = (float)(s + (n - 1) * lo), c;
+		if (g_dpA[s] >= 3.0e38f) continue;
+		c = g_dpA[s] + SPACING_LENGTH * (sum - target) * (sum - target);
+		if (c < bestCost) { bestCost = c; best = s; }
+	}
+	for (int i = n - 2; i >= 0; i--) {   /* back from the end: each pair's extra */
+		int k = g_dpChoice[i][best];
+		g_line[i + 1].pen = (float)(lo + k);
+		best -= k;
+	}
+	g_line[0].pen = 0.0f;
+	for (int i = 1, at = 0; i < n; i++) {
+		at += g_lineG[i - 1]->adv + (int)g_line[i].pen;
+		g_line[i].pen = (float)at;
+	}
+}
+
 /* The line's layout at the size on screen (the drawer's walk: 0x42dbd4..0x42dee7) */
 static void line_layout(u8 *font, const u8 *str, u32 n)
 {
 	Face *f;
 	int style = (int)FONT_STYLE(font), em, oni = 0;
-	float pen = 0.0f;
 
 	g_lineCount = g_lineNext = 0;
 	if (style < 0 || style > 2) return;
@@ -546,14 +747,12 @@ static void line_layout(u8 *font, const u8 *str, u32 n)
 		}
 		g_line[g_lineCount].glyph = glyph;
 		g_line[g_lineCount].oni = oni;
-		g_line[g_lineCount].pen = pen;
+		g_lineG[g_lineCount] = g;
 		g_lineCount++;
 		oni += *(u16 *)(glyph + 2);
-		pen += (float)g->adv;
 	}
-	if (pen <= 0.0f || oni <= 0) { g_lineCount = 0; return; }
-	g_lineK = (float)oni * g_s / pen;
-	for (int i = 0; i < g_lineCount; i++) g_line[i].pen *= g_lineK;
+	if (oni <= 0 || !g_lineCount) { g_lineCount = 0; return; }
+	line_space(f, g_lineCount, (float)oni * g_s);
 }
 
 static void ONI_FC line(void *context, const char *s, u32 n, u32 shade, u32 alpha, void *bounds, void *dc)
