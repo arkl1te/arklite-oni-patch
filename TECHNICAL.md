@@ -75,6 +75,7 @@ Oni's own key bindings to `key_config.txt` (only the lines that changed). The re
 | | `skip_stock_options` | 0 | 1: Options in the main and pause menus opens Arklite's page at once (Oni's opens hidden and closes with it) |
 | | `menu_scale` | 100 | Menu UI Scale: the menus' size, 100–400% in steps of 25 (Options > More... > Display). Used up to the biggest step at which 640 x 480 fits the screen; a new value takes effect when the mouse button is let go |
 | | `menu_redraw` | 1 | 1: scaled menu pictures are redrawn at twice their size before scaling, so diagonal lines step a pixel at a time instead of in 2 x 2 blocks; 0: each texel is just doubled (Options > More... > Other) |
+| | `menu_smooth_pictures` | 1 | 1: scaled background pictures (the menus' and the level splash's tiled TXMB pictures) are put together whole and scaled with FidelityFX Super Resolution 1's EASU, so painted art stays smooth and tiles meet without seams; 0: they get the menus' redraw too (Options > More... > Other) |
 | | `cursor_scale` | 100 | The menus' mouse arrow, 50–400% in steps of 25 (Options > More... > Display), around its tip |
 | | `mouse_sensitivity` | 1.000 | Multiplies the mouse's aiming and turning, 0.001–99.99 (the slider covers 0.10–4.00). Daodan's own `[windows] mousesensitivity` in `daodan.ini` multiplies on top when Daodan reads the mouse (raw input) |
 | `[volume]` | `sound`, `music`, `voice` | Overall Volume | 0–100 each; a missing key starts at your old Overall Volume |
@@ -177,8 +178,9 @@ opens in the lower left, under the messages, both on a light dark background; ty
 **Enter** to send (you hear a locked door) and close it, or **Shift+Enter** to send and keep
 typing. **Esc** closes it without sending what you typed, and so does **Enter** with nothing
 typed; a gray "ESC: close | ENTER: send" under the field says so. While you type, the keyboard only goes to the chat, but the mouse still turns, aims and
-attacks. **Up**/**Down** (or the mouse wheel, **Page Up**/**Page
-Down** a page at a time) scroll the messages; **Left**/**Right** move the cursor, and selecting
+attacks. **Up**/**Down** bring back the lines you sent before (commands too; **Down** past the
+newest gives back what you were typing). **Ctrl+Shift+Up**/**Down** (or the mouse wheel, **Page
+Up**/**Page Down** a page at a time) scroll the messages; **Left**/**Right** move the cursor, and selecting
 and deleting text works as in the menus' text fields. When another player writes, you hear the
 game-saved sound, and their message shows over their head (above their name, in a bubble, at
 most two lines) for a few seconds. The chat also says, in green and without a sound, when someone
@@ -700,7 +702,9 @@ with the match instead. Someone joining during a match plays alone until it ends
 
 A match ends at the host's **Time limit** or **Score limit** (the Host dialog; 0 means none of
 that limit). A negative score limit is reached going down, so the players race to kill
-themselves. When it ends, the game stands still and shows who won, with the ranking if there were
+themselves. If the time runs out with two or more players sharing the lead, **"SUDDEN DEATH!"**
+comes up as big as "FIGHT!" and the match goes on (the time left reads "Sudden death") until one
+player is ahead: the next kill or suicide that splits the leaders ends it. When it ends, the game stands still and shows who won, with the ranking if there were
 more than two players; press **fire** (the left mouse button) to go back. Fire does nothing for the first 8 seconds, so
 players still hitting punch see the result first (the line counts them down). When everyone did, or after 30 seconds, the level reloads on every PC
 into the warm-up, where F3 starts the next match.
@@ -710,7 +714,13 @@ first tab is the **Scoreboard**: the time left (before the match, the time limit
 on top, then every player's name, score and ping to the host. The host is marked. A player who
 left keeps their score there, in blue and marked "(left)", with no ping or Mute box; the score in
 the top right corner lists only the players still in the game. Tick **Mute** next to a player to hide their chat messages (until you untick it
-or close Oni). The **Objective** tab says in one sentence how to win the match.
+or close Oni). The **Objective** tab says in one sentence how to win the match. The Diary tab is the
+**Move List** there: every move of the character you play right now (another character after F2 has its own
+list), each row its input on the left and its name on the right, the situation it needs as a short tag
+("P (running)", "K (air)"). A move the game doesn't name but a Diary page does (a mod's, like Konoko's New
+Combat Moves) gets the page's name. Inputs are in the chat's notation: **P** (red) punch, **K** (blue) kick,
+**Crouch** (yellow), **Jump** (green), **Action** (violet) and the directions ↑ ↓ ← → in white; the box under it
+says so. Previous / Next (or the wheel) turn its pages.
 The host needs UDP port 27777 open. Over the internet the router must forward it to the host:
 when you host, Arklite asks the router to do that itself (UPnP, most home routers allow it), and
 a line in your chat says how it went. If it
@@ -745,6 +755,18 @@ Players on your own network join you as always, by your LAN address. If punching
 routers and mobile networks don't allow it), ask your provider for a public IPv4 address, use a UDP
 tunnel such as playit.gg, or let a player without that problem host. If the router doesn't answer
 UPnP, forward UDP 27777 to your PC by hand (`upnp=0` under `[net]` stops Arklite asking).
+
+**Strict NATs (test builds only, for now).** Some providers' shared addresses give a game a new
+internet port for every PC it talks to, so knocking toward the port the helper saw never gets
+through. With a test build, the helper tells both games which side is strict, and the other side
+tries the ports around that one for 8 seconds (the Join list says "guessing its port"). If both
+sides are strict, or guessing fails, the player's game asks the helper for a relay: a port on the
+helper that passes that player's packets to the host and back, and nobody else's (the Join list
+says "through the relay"). Only that player goes through it; everyone else still talks to the host
+directly. A relayed player costs the helper about 30 KB/s each way, so relays are limited per
+player, per game and in bytes a day. The host still knows a relayed player by their own IP, so a
+kick removes that player alone, not everyone else behind the relay. So far this has been tried only on a
+simulated network of strict and open NATs, not yet with players behind such providers.
 
 Your PC only takes packets from players in your game: the host gives every address a key that
 only a PC really at that address can read, and ignores packets without it (the log counts them as
@@ -859,7 +881,8 @@ AE's Bink and put Arklite's loader in as `install.bat` does. It lives in `AE/ark
 - **On screen**: "Arklite test <commit> · <date>" at the bottom of every frame, screenshots and
   recordings included, and in the window title.
 - **Online**: it uses the dev helper, `51.20.130.46:27781`, so testers' games only appear to each
-  other. Its problem reports are filed by commit there.
+  other. Its problem reports are filed by commit there, and it's the only helper with relays for
+  strict NATs (see "Strict NATs" under Network test).
 
 `ARKLITE_TEST=1 ./build.sh` builds one into `build/test/` without packaging it.
 
@@ -882,3 +905,7 @@ belong to their owners and aren't covered by it.
 `Arklite.dll` includes Zstandard 1.5.7 (`src/zstd/`, for level0 patches), Copyright (c) Meta
 Platforms, Inc. and affiliates, under its BSD license: see `LICENSE-zstd.txt` in the zip
 (`src/zstd/LICENSE.txt` here).
+
+Its background picture scaling (`src/hud_smooth.c`) is a port of the EASU pass of AMD FidelityFX
+Super Resolution 1, Copyright (c) 2021 Advanced Micro Devices, Inc., under the MIT license: see
+`LICENSE-fsr1.txt` in the zip (`src/LICENSE-fsr1.txt` here).

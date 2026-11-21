@@ -34,7 +34,8 @@
  * top right corner with the players' names (mp_names.c), this PC's player in yellow, the match's
  * time left under it when it has a time limit (red in the last 30 s), the result once a limit
  * was reached ("Press fire to go back to the lobby", after net.c's END_GUARD_MS: until then the fire
- * button does nothing and the line counts down in gray), "FIGHT!" for 2 s as a match begins, a vote
+ * button does nothing and the line counts down in gray), "FIGHT!" for 2 s as a match begins and
+ * "SUDDEN DEATH!" (as big, as long) when its time runs out with the lead tied, a vote
  * on a dark panel with its first line bigger (draw_vote), the name of
  * the player this PC's player faces over their head, and "Out of sync" when a state check failed. The chat
  * (chat.c) in the lower left, in the lobby too. In the warm-up, "Press F2 to change character
@@ -63,6 +64,7 @@
 #define M3rScreen_Height    ((u16 (ONI_FC *)(void))0x41e130)
 #define ONrLevel_GetCurrent ((u16 (ONI_FC *)(void))0x5054c0)
 #define ONgGameState        (*(u8 **)0x5ece7c)
+#define GS_TICK(gs)         (*(u32 *)((gs) + 0x144))
 
 #define M3rDraw_Sprite      ((u32 (ONI_FC *)(const float *, const void *))0x41a5e0)
 #define ONcText_SpriteCall  0x42deae
@@ -155,7 +157,7 @@ static void text(const char *s, int x, int y, int align, u32 color)
 #define FIGHT_FADE_MS    500
 #define VOTE_SCALE       1.35f
 
-static int draw_fight(int ms, int width, int y)
+static int draw_fight(const char *what, int ms, int width, int y)
 {
 	void *ctx = ONgTextContext;
 	u32 alpha = ms >= FIGHT_FADE_MS ? 255u : (u32)(ms * 255 / FIGHT_FADE_MS);
@@ -163,9 +165,20 @@ static int draw_fight(int ms, int width, int y)
 
 	TSrContext_SetSize(ctx, (u32)g_fight_points);
 	h = font_height(ctx);
-	text("FIGHT!", width / 2, y, CENTER, alpha << 24 | (WHITE & 0xffffff));
+	text(what, width / 2, y, CENTER, alpha << 24 | (WHITE & 0xffffff));
 	TSrContext_SetSize(ctx, (u32)g_points);
 	return y + h + LINE_GAP;
+}
+
+/* "SUDDEN DEATH!" as the time runs out with the lead tied (players.c "Score"), as big and as long as
+ * "FIGHT!": from the tick it began, so a rollback that undoes it takes it off the screen too */
+#define SUDDEN_TICKS 120   /* 2 s, FIGHT_MS */
+static int sudden_ms(void)
+{
+	u32 at = players_sudden_tick(), since;
+	if (!at || !ONgGameState) return 0;
+	since = GS_TICK(ONgGameState) - (at - 1);
+	return since < SUDDEN_TICKS ? (int)((SUDDEN_TICKS - since) * 1000 / 60) : 0;
 }
 
 /* This screen's text size, and "FIGHT!"'s */
@@ -350,6 +363,10 @@ static int draw_problem(const NetHud *h, int width, int y)
 		     x, y, CENTER, RED);
 		return y + g_line_height + LINE_GAP;
 	}
+	if (h->problem == NETBAD_SLOT) {   /* the map's level slot (net.c "Level slots"): the note says it all */
+		text(h->slot_note, x, y, CENTER, str_ieq_n(h->slot_note, "Can't", 5) || str_ieq_n(h->slot_note, "A player can't", 14) ? RED : WHITE);
+		return y + g_line_height + LINE_GAP;
+	}
 	if (h->problem == NETBAD_KICKED) {   /* the server's admin removed this PC (net.c "Dedicated server") */
 		char line[96];
 		fmt(line, "Can't join: %s", joiner && net_kick_note()[0] ? net_kick_note() : "the server removed this player");
@@ -359,7 +376,7 @@ static int draw_problem(const NetHud *h, int width, int y)
 	text(joiner ? "Can't join: not the same on both PCs:" : "A player can't join: not the same on both PCs:",
 	     x, y, CENTER, RED);
 	for (u32 bit = 1; bit <= NETBAD_LAST; bit <<= 1) {
-		if (bit == NETBAD_FULL || bit == NETBAD_KICKED || bit == NETBAD_SPECTATE) continue;
+		if (bit == NETBAD_FULL || bit == NETBAD_KICKED || bit == NETBAD_SPECTATE || bit == NETBAD_SLOT) continue;
 		if (!(h->problem & bit)) continue;
 		y += g_line_height + GAP2;
 		text(net_problem_text(bit), x, y, CENTER, RED);
@@ -404,9 +421,10 @@ static void draw_score(const NetHud *h, int local, int width)
 			else { int w = mp_hud_text_width(line, -1); if (w > g_right_width) g_right_width = w; }
 			y += g_line_height + GAP2;
 		}
-		if (left >= 0) {   /* the match's time limit */
+		if (left >= 0) {   /* the match's time limit (sudden death once it ran out with the lead tied) */
 			int t = (left + 59) / 60;
-			fmt(line, "%d:%02d", t / 60, t % 60);
+			if (players_sudden_tick() && !h->over) str_cpy(line, sizeof line, "Sudden death");
+			else fmt(line, "%d:%02d", t / 60, t % 60);
 			if (pass) text(line, x, y, RIGHT, t <= 30 ? RED : WHITE);
 			else { int w = mp_hud_text_width(line, -1); if (w > g_right_width) g_right_width = w; }
 			y += g_line_height + GAP2;
@@ -421,7 +439,7 @@ static void draw_score(const NetHud *h, int local, int width)
 }
 
 /* The match is over: the result until everyone pressed fire (net.c) */
-static void draw_over(const NetHud *h, int width, int height)
+static int draw_over(const NetHud *h, int width, int height)
 {
 	char line[96];
 	int x = width / 2, y = height / 5, w = players_winner(h->present), order[PLAYERS_MAX], n;
@@ -449,6 +467,7 @@ static void draw_over(const NetHud *h, int width, int height)
 	else if (h->over_guard_ms > 0) fmt(line, "Fire goes back to the lobby in %d s", (h->over_guard_ms + 999) / 1000);
 	else fmt(line, "Press fire to go back to the lobby (%d s)", (h->over_left_ms + 999) / 1000);
 	text(line, x, y, CENTER, h->over_ready ? GREEN : h->over_guard_ms > 0 ? HINT_GRAY : YELLOW);
+	return y + g_line_height + LINE_GAP;
 }
 
 /* A vote (net.c "Votes"): what it's about, the count and the time left, how to answer; then
@@ -591,8 +610,9 @@ static void ONI_FC timer_display(void *timer)
 		text(h.warmup ? "Starting the warm-up..." : "Starting the match...", width / 2, y, CENTER, WHITE);
 		y += g_line_height + LINE_GAP;
 	} else draw_score(&h, h.state == NETHUD_MATCH ? h.local_player : -1, width);
+	if (h.state == NETHUD_MATCH && !h.over && sudden_ms() > 0) y = draw_fight("SUDDEN DEATH!", sudden_ms(), width, y);
 	if (h.state == NETHUD_MATCH && h.fight_ms > 0 && !h.over) {
-		y = draw_fight(h.fight_ms, width, y);
+		y = draw_fight("FIGHT!", h.fight_ms, width, y);
 		if (players_one_family() >= 0) {   /* One Character: who everyone plays */
 			char line[80];
 			fmt(line, "Everyone plays %s", char_menu_family_label(players_one_family()));
@@ -613,7 +633,7 @@ static void ONI_FC timer_display(void *timer)
 		text(line, width / 2, y, CENTER, WHITE);
 		y += g_line_height + LINE_GAP;
 	}
-	if (!(h.state == NETHUD_MATCH && h.over)) y = draw_vote(width, y);
+	if (!(h.state == NETHUD_MATCH && h.over)) y = draw_vote(width, y);   /* (at the match's end: under its result) */
 	if (h.state == NETHUD_MATCH && !h.over) draw_jam(width, height);
 	if (h.state == NETHUD_LOBBY || h.state == NETHUD_STARTING || h.warmup) y = draw_problem(&h, width, y);
 	/* the warm-up's F2 hint at the very top, in the chat hint's style (F2 does nothing while the
@@ -630,7 +650,9 @@ static void ONI_FC timer_display(void *timer)
 		fmt(line, "Out of sync with another PC (see %s)", log_path());
 		text(line, width / 2, mp_hud_px(24), CENTER, RED);
 	}
-	if (h.state == NETHUD_MATCH && h.over) draw_over(&h, width, height);
+	/* a vote at the match's end (the next map, 2026-11-21) goes under the result, which takes the
+	 * vote's place at the top: before, no vote showed until the warm-up */
+	if (h.state == NETHUD_MATCH && h.over) draw_vote(width, draw_over(&h, width, height) + GAP4);
 	else if (h.state == NETHUD_MATCH) draw_connection(&h, width, y);   /* under the warm-up's lines */
 	char_menu_draw(width, height);
 

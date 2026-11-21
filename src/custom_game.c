@@ -345,21 +345,23 @@ static void release_slot(u32 s)
 
 static int choose_slot(void)
 {
-	int want = g_forceSlot;
+	int want = g_forceSlot, taken = 0;
 
 	g_forceSlot = -1;
 	if (want >= 20 && want <= 31 && want != g_slot) {
-		if (slot_in_use(want)) {
-			log_msg("mount: the host's slot %d is in use here, using %d", want, g_slot);
-		} else {
+		if (!slot_in_use(want)) {
 			if (g_slot >= 0) release_slot(g_slot);
 			g_slot = want;
+		} else {
+			taken = 1;   /* (logged below, with the slot taken instead) */
 		}
 	}
 	/* Below 32 (the wiki reports glitches above 31) and below 40 (persist.dat save slots). */
 	if (g_slot < 0)
 		for (int s = 31; s >= 20; s--)
 			if (!slot_in_use(s)) { g_slot = s; break; }
+	/* the host and this PC agree on another slot once it's in (net.c "Level slots") */
+	if (taken) log_msg("mount: the host's slot %d is in use here, using %d", want, g_slot);
 	return g_slot;
 }
 
@@ -616,6 +618,40 @@ int custom_game_remount(u32 level)
 	return custom_game_mount_folder(level, g_mountedFolder);
 }
 
+/* Level slots (net.c "Level slots"): bit s (20..31) set when a custom map can be mounted in level s
+ * here: nothing is there, or this PC's own custom map is (it moves) */
+u32 custom_game_free_slots(void)
+{
+	u32 mask = 0;
+	for (u32 s = 20; s <= 31; s++)
+		if (!slot_in_use(s) || ((int)s == g_slot && g_mountedFolder[0])) mask |= 1u << s;
+	return mask;
+}
+
+/* The mounted custom map in level slot `level` instead (before the engine loads it there): 1 done
+ * or already there, 0 not possible (no custom map mounted, or that slot is taken here) */
+int custom_game_move_slot(u32 level)
+{
+	char folder[64];
+	int i, from = g_slot;
+
+	if (g_slot < 0 || !g_mountedFolder[0]) return 0;
+	if ((int)level == g_slot) return 1;
+	if (level < 20 || level > 31 || slot_in_use(level)) return 0;
+	str_cpy(folder, sizeof folder, g_mountedFolder);
+	scan_custom_levels();
+	if ((i = find_folder(folder)) < 0) return 0;
+	release_slot((u32)g_slot);
+	g_slot = (int)level;
+	if (!mount_custom_level(&g_custom[i])) {
+		g_mountedIni[0] = g_mountedFolder[0] = 0;
+		log_msg("mount: moving CustomLevels\\%s from slot %d to %d failed", folder, from, (int)level);
+		return 0;
+	}
+	log_msg("mount: CustomLevels\\%s moved from slot %d to %d", folder, from, (int)level);
+	return 1;
+}
+
 /* ---- Player spawns ------------------------------------------------------------------------ */
 
 /* Player-flagged CHAR objects in a level file, without loading it. The objects of each type are
@@ -737,6 +773,41 @@ static int level_spawns(u32 level)
 			n += count_spawns_file(ref);
 	}
 	return n;
+}
+
+/* A .dat holds an instance of the tag: its template table (after the instance and name
+ * descriptors) lists every tag with a count */
+static int file_has_tag(const char *dat, u32 tag)
+{
+	HANDLE f = CreateFileA(dat, 0x80000000 /* GENERIC_READ */, 3, 0, 3 /* OPEN_EXISTING */, 0x80, 0);
+	u32 head[16], t[4 * 128], ntemp, at;
+	int found = 0;
+
+	if (f == INVALID_HANDLE_VALUE) return 0;
+	if (read_at(f, 0, head, sizeof head) && head[5] <= 0x100000 && head[6] <= 0x100000) {
+		ntemp = head[7];
+		at = 0x40 + head[5] * 20 + head[6] * 8;
+		if (ntemp > 128) found = 1;   /* (more kinds than any level has: not a leftover, whatever it is) */
+		else if (read_at(f, at, t, ntemp * 16))
+			for (u32 k = 0; k < ntemp && !found; k++) found = t[k * 4 + 2] == tag && t[k * 4 + 3];
+	}
+	CloseHandle(f);
+	return found;
+}
+
+/* A numbered level can be started: one of its files has the level (ONLV). An AE add-on for a
+ * level that isn't installed leaves a file with only its own pieces (Omega Tournament's extra
+ * music: one texture in level 31), and starting that crashed Oni (2026-11-21). */
+static int level_playable(u32 level)
+{
+	for (u32 i = 0; i < TMgLevelFileCount; i++) {
+		const char *ref = TMgLevelFiles[i].ref;
+		u32 len = ref ? str_len(ref) : 0;
+		if ((TMgLevelFiles[i].file_index >> 25) == level && len > 4 && str_ieq_n(ref + len - 4, ".dat", 4) &&
+		    file_has_tag(ref, 0x4f4e4c56 /* ONLV */))
+			return 1;
+	}
+	return 0;
 }
 
 /* ---- New: the level list (the Load Game dialog 0x97, its list as it is) ---------------------- */
@@ -899,12 +970,21 @@ static void fill_level_list(WMtWindow *dialog)
 		u32 level = *(u16 *)onld;
 		if (level >= 127 || listed[level] || !TMgLevelValid[level] || is_original(level) || (int)level == g_slot) continue;
 		listed[level] = 1;
+		if (!level_playable(level)) {
+			log_msg("level list: level %d (%s) has no level in its files (an add-on without its level?): not listed", level,
+			        (char *)(onld + 4));
+			continue;
+		}
 		fmt(label, "%s (level %d)", (char *)(onld + 4), level);
 		add_row(label, level, level_spawns(level));
 		add_save_rows(level, 1, persist_save_entry, level);   /* its saves: persist.dat, the engine's */
 	}
 	for (u32 level = 1; level < 127; level++) {
 		if (listed[level] || !TMgLevelValid[level] || is_original(level) || (int)level == g_slot) continue;
+		if (!level_playable(level)) {
+			log_msg("level list: level %d has no level in its files (an add-on without its level?): not listed", level);
+			continue;
+		}
 		fmt(label, "Level %d", level);
 		add_row(label, level, level_spawns(level));
 		add_save_rows(level, 1, persist_save_entry, level);

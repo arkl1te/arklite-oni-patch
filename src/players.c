@@ -226,6 +226,7 @@ static u8 g_killcam[PL] TICK_STATE;              /* the level's cm_detach marked
 static u32 g_present TICK_STATE;
 static int g_present_known TICK_STATE;
 static u32 g_over_tick TICK_STATE;               /* tick + 1 in which a limit was reached, 0: not yet */
+static u32 g_sudden TICK_STATE;                  /* tick + 1 in which the time ran out with the lead tied: sudden death */
 static u32 g_spect TICK_STATE;                   /* players watching (/spectate), a bit per slot */
 /* Attack buttons in the input state (record bits 29 punch, 30 kick; 38-40 fire1-3) */
 #define ATTACK_LO       0x60000000u
@@ -1303,7 +1304,13 @@ static void spectate_tick(int who, u32 word)
  * A network match has limits (net.c, from the host's Host dialog): a score (reached going up, or
  * going down when it's negative) and a time in ticks from the match's start. The tick that reaches
  * one marks the match over (g_over_tick, tick state, so a rollback that changes the score changes
- * it too) and the score stops counting; net.c ends the match once that tick ran with real inputs. */
+ * it too) and the score stops counting; net.c ends the match once that tick ran with real inputs.
+ *
+ * Sudden death (user, 2026-11-21, after a 7 : 7 match ended a draw): when the time runs out and two
+ * or more of the players still in the game share the lead, the match goes on (g_sudden, tick
+ * state too) until a tick ends with one player ahead: the next kill or suicide that splits the
+ * leaders. A score limit reached still ends the match at once, as does the field thinning to one
+ * player. mp_hud.c announces it ("SUDDEN DEATH!") and shows it where the time left was. */
 
 static u8 *player_char(int who)
 {
@@ -1456,9 +1463,12 @@ void players_set_limits(int on, u32 ticks, int score)
 	g_limit_score = score;
 	g_limit_start = ONgGameState ? GS_TICK(ONgGameState) : 0;
 	g_over_tick = 0;
+	g_sudden = 0;
 }
 
 u32 players_over_tick(void) { return g_limits_on ? g_over_tick : 0; }
+
+u32 players_sudden_tick(void) { return g_limits_on ? g_sudden : 0; }
 
 /* One Character: the match's character, from its spawn seed (the same on every PC: set before the
  * level loads from the host's match seed, net.c); -1 in the warm-up, the lobby, or without the
@@ -1536,12 +1546,29 @@ void players_reset_scores(void)
 	obit_reset();
 }
 
-static int limit_reached(void)
+static int score_limit_reached(void)
 {
-	u32 played = GS_TICK(ONgGameState) - g_limit_start;
 	for (int who = 0; who < PL && g_limit_score; who++)
 		if (g_limit_score > 0 ? g_score[who] >= g_limit_score : g_score[who] <= g_limit_score) return 1;
-	return g_limit_ticks && played >= g_limit_ticks;
+	return 0;
+}
+
+static int time_limit_reached(void)
+{
+	return g_limit_ticks && GS_TICK(ONgGameState) - g_limit_start >= g_limit_ticks;
+}
+
+/* The players still in the game, as every PC's tick sees them: a character the host's record says
+ * they have (g_present), not watching */
+static u32 in_the_running(void)
+{
+	u32 m = 0;
+	for (int s = 0; s < PL; s++) {
+		if (g_spect >> s & 1) continue;
+		if (g_present_known ? !(g_present >> s & 1) : s ? !slot_valid(s) : !player_char(0)) continue;
+		m |= 1u << s;
+	}
+	return m;
 }
 
 static void score_tick(void)
@@ -1572,10 +1599,20 @@ static void score_tick(void)
 		}
 		g_was_dead[who] = dead;
 	}
-	if (g_limits_on && limit_reached()) {
+	if (g_limits_on && (score_limit_reached() || time_limit_reached())) {
+		u32 run = in_the_running(), n = 0;
+		for (u32 m = run; m; m &= m - 1) n++;
+		if (!score_limit_reached() && n >= 2 && players_winner(run) < 0) {   /* the lead tied as the time ran out */
+			if (!g_sudden) {
+				g_sudden = GS_TICK(ONgGameState) + 1;
+				log_msg("players: time's up with the lead tied: sudden death from tick %d (%d : %d : %d : %d)", GS_TICK(ONgGameState),
+				        g_score[0], g_score[1], g_score[2], g_score[3]);
+			}
+			return;
+		}
 		g_over_tick = GS_TICK(ONgGameState) + 1;
-		log_msg("players: the match is over at tick %d (%d : %d : %d : %d)", GS_TICK(ONgGameState), g_score[0], g_score[1],
-		        g_score[2], g_score[3]);
+		log_msg("players: the match is over at tick %d (%d : %d : %d : %d)%s", GS_TICK(ONgGameState), g_score[0], g_score[1],
+		        g_score[2], g_score[3], g_sudden ? " after sudden death" : "");
 	}
 }
 

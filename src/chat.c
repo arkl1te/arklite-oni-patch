@@ -6,8 +6,9 @@
  * while the chat is closed, each message there for [chat] fade seconds (Arklite.ini, 10 by
  * default, 0: they stay), the last second fading out. Enter opens it: a text field under the
  * history, and both get a 20% black background (CHAT_SHADE); the history then shows everything
- * kept (CHAT_KEEP messages), Up/Down scroll it a line, Page Up/Down a page, the mouse wheel 3
- * lines. Enter sends what's typed and closes the chat, Shift+Enter sends and keeps it open, Enter
+ * kept (CHAT_KEEP messages), Ctrl+Shift+Up/Down scroll it a line, Page Up/Down a page, the mouse
+ * wheel 3 lines; Up/Down bring back the lines sent before (CHAT_HISTORY of them, sent_show).
+ * Enter sends what's typed and closes the chat, Shift+Enter sends and keeps it open, Enter
  * with nothing typed closes it; Esc closes it and throws away what's typed. The box sits a row
  * higher than that, leaving room under the field for a gray "Press ENTER to chat" while the chat
  * is closed and the match isn't running (lobby, starting or catching up, warm-up, match over, the
@@ -165,6 +166,12 @@ static u8 *g_black, *g_white, *g_blue;
 static u32 g_blink_from;
 static u32 g_bold;                  /* the HUD's (bold) style, while chat_draw draws plain */
 static int g_skip_char;             /* the WM_CHAR of the T that opened the chat (developer mode) */
+/* The lines typed and sent, commands too (Up/Down bring them back, "Editing" below) */
+#define CHAT_HISTORY    32
+static char g_sent[CHAT_HISTORY][CHAT_MAX];
+static int g_nsent;                 /* g_sent[0] the oldest */
+static int g_sent_at = -1;          /* the sent line in the field, or -1: the line being typed */
+static char g_draft[CHAT_MAX];      /* the line being typed when Up first went back */
 
 static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -488,6 +495,299 @@ static void move_name(char *d, int size, u8 *oncc, u8 *a)
 	else str_cpy(d, size, n ? n : s ? s : "");
 }
 
+static void set_name(char *d, int size, u8 *trac);
+static int is_alpha(char c);
+void *memset(void *, int, unsigned);
+
+/* ---- Names from the Diary ----
+ * A move a mod adds (or puts on an input) has an animation the name table doesn't know. Oni's own
+ * data names moves in one place: Konoko's Diary pages (DPge, each an IGPG page: its first text the
+ * move's name, its hint text how to do it in words: "Press KICK, PUNCH and then KICK to ..."). A mod
+ * can bring its own (Konoko's New Combat Moves brings 13). So every Diary page loaded is read, its
+ * words turned into the keys they name (diary_parse), the same as a row's input (moves_table.h), and
+ * a row the name table can't name gets the name of the one page with its keys, for Konoko's sets
+ * only (the Diary is hers). Pages whose move depends on the opponent's weapon ("a PISTOL-armed
+ * enemy"), on "any" direction or on a dash no row has are left out; so are pages two rows fit. */
+#define DPGE_TAG          0x44506765u   /* 'DPge' */
+#define DPGE_LEVEL(p)     (*(short *)(p))
+#define DPGE_PAGE(p)      (*(u8 **)((p) + 0x38))   /* after the level, page, learned flag and 48 unused bytes */
+#define IGPG_TEXT(g)      (*(u8 **)((g) + 0x14))   /* IGSA: the name */
+#define IGPG_HINT(g)      (*(u8 **)((g) + 0x18))   /* IGSA: how to do it */
+#define IGSA_COUNT(a)     (*(u32 *)((a) + 0x14))
+#define IGSA_STRING(a, i) (*(u8 **)((a) + 0x18 + 4 * (i)))
+#define IGST_TEXT(t)      ((const char *)(t) + 0x10)   /* char[384] */
+
+enum { KY_P = 1, KY_K = 2, KY_F = 4, KY_B = 8, KY_L = 16, KY_R = 32, KY_C = 64, KY_J = 128, KY_G = 256, KY_D = 512, KY_A = 1024 };
+enum { SIT_NONE, SIT_BEHIND, SIT_FRONT, SIT_RUNINTO, SIT_OTHER };
+#define CANON_GROUPS 8
+#define CANON_SLOTS  3
+/* An input as keys: groups one after the other, each slots pressed together, each slot the keys
+ * that may be pressed there ("LEFT (or RIGHT)") */
+typedef struct { u8 sit, n, slots[CANON_GROUPS]; u16 mask[CANON_GROUPS][CANON_SLOTS]; } Canon;
+typedef struct { Canon *c; int together, alt, bad; } CanonBuild;
+
+static void canon_key(CanonBuild *b, u16 k)
+{
+	Canon *c = b->c;
+	if (b->alt && c->n && c->slots[c->n - 1]) {   /* "... or KICK": the same slot */
+		c->mask[c->n - 1][c->slots[c->n - 1] - 1] |= k;
+		b->alt = b->together = 0;
+		return;
+	}
+	if (!b->together || !c->n) {
+		if (c->n >= CANON_GROUPS) { b->bad = 1; return; }
+		c->slots[c->n++] = 0;
+	}
+	if (c->slots[c->n - 1] >= CANON_SLOTS) { b->bad = 1; return; }
+	c->mask[c->n - 1][c->slots[c->n - 1]++] = k;
+	b->together = b->alt = 0;
+}
+
+static void canon_repeat(CanonBuild *b, int times)
+{
+	Canon *c = b->c;
+	for (int t = 1; t < times && c->n; t++) {
+		if (c->n >= CANON_GROUPS) { b->bad = 1; return; }
+		c->slots[c->n] = c->slots[c->n - 1];
+		memcpy(c->mask[c->n], c->mask[c->n - 1], sizeof c->mask[0]);
+		c->n++;
+	}
+}
+
+static int lower(char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+/* s's word (letters, '-' and digits) at s: its length; *caps: all capitals */
+static int word_len(const char *s, int *caps)
+{
+	int n = 0, up = 1;
+	while (is_alpha(s[n]) || s[n] == '-' || (s[n] >= '0' && s[n] <= '9')) {
+		if (s[n] >= 'a' && s[n] <= 'z') up = 0;
+		n++;
+	}
+	if (caps) *caps = up && n > 1;
+	return n;
+}
+
+static int word_is(const char *s, int n, const char *w)
+{
+	return str_len(w) == n && str_ieq_n(s, w, (u32)n);
+}
+
+/* The keys in text (a row's input, or a Diary page's words: prose). Prose: only up to the words after
+ * the keys ("... to stagger an opponent"), in the sentences that hold keys (after the first one only
+ * capitalized key words count: "Kick other enemies while..." isn't an input). 1: usable */
+static int canon_parse(const char *s, int prose, Canon *c)
+{
+	static const struct { const char *w; u16 k; } keys[] = {
+		{ "punch", KY_P }, { "kick", KY_K }, { "forward", KY_F }, { "forwards", KY_F }, { "back", KY_B },
+		{ "backward", KY_B }, { "backwards", KY_B }, { "left", KY_L }, { "right", KY_R }, { "crouch", KY_C },
+		{ "jump", KY_J }, { "action", KY_A },
+	};
+	CanonBuild b = { c, 0, 0, 0 };
+	int sentence = 0, started = 0, stopped = 0, simultaneous = 0, dash = 0, double_tap = 0, any_keys = 0;
+	int behind = 0, running = 0, opponent = 0, front = 0;
+	memset(c, 0, sizeof *c);
+	for (const char *p = s; *p && *p != '.' && *p != '!'; p++)   /* the first sentence's "simultaneously" */
+		if (str_ieq_n(p, "simultaneous", 12) || str_ieq_n(p, "at the same time", 16)) simultaneous = 1;
+
+	while (*s) {
+		int caps, n = word_len(s, &caps);
+		if (!n) {
+			if (*s == '+') b.together = 1;
+			else if (*s == ',') b.together = 0;
+			else if (prose && (*s == '.' || *s == '!' || *s == '?')) {   /* a sentence's end */
+				if (started) {
+					sentence++;
+					started = stopped = 0;
+				} else if (sentence) {
+					break;   /* (a sentence after the keys with none in it: the description) */
+				} else {
+					return 0;   /* no keys in the first sentence: not a move's page (a journal's) */
+				}
+				simultaneous = 0;
+				for (const char *p = s + 1; *p && *p != '.' && *p != '!'; p++)   /* "FORWARD and PUNCH simultaneously" */
+					if (str_ieq_n(p, "simultaneous", 12) || str_ieq_n(p, "at the same time", 16)) simultaneous = 1;
+			}
+			s++;
+			continue;
+		}
+		/* the situation, from every word of the sentences with keys (and the first's) */
+		if (word_is(s, n, "behind")) behind = 1;
+		else if (word_is(s, n, "running") || word_is(s, n, "run")) running = 1;
+		else if (word_is(s, n, "opponent") || word_is(s, n, "opponents") || word_is(s, n, "enemy") || word_is(s, n, "enemies") ||
+		         word_is(s, n, "near") || word_is(s, n, "towards")) opponent = 1;
+		else if (word_is(s, n, "next") || word_is(s, n, "front") || word_is(s, n, "facing") || word_is(s, n, "close")) front = 1;
+		else if (word_is(s, n, "dash") || word_is(s, n, "dashing")) dash = 1;
+		else if (prose && (word_is(s, n, "any") || word_is(s, n, "pistol-armed") || word_is(s, n, "rifle-armed") ||
+		                   word_is(s, n, "armed") || word_is(s, n, "pistol") || word_is(s, n, "rifle") || word_is(s, n, "weapon") ||
+		                   word_is(s, n, "gun")))
+			return 0;
+		if (stopped) { s += n; continue; }
+		/* the keys */
+		if ((str_ieq_n(s, "let go of crouch", 16) || str_ieq_n(s, "let off crouch", 14)) && (!prose || !sentence || caps)) {
+			canon_key(&b, KY_G);
+			s += str_ieq_n(s, "let go of crouch", 16) ? 16 : 14;
+			started = any_keys = 1;
+			continue;
+		}
+		if (str_ieq_n(s, "double-tap forward", 18) && (!prose || !sentence || caps)) {
+			canon_key(&b, KY_D);
+			s += 18;
+			started = any_keys = 1;
+			double_tap = 1;   /* (the dash is a key here, not a situation) */
+			continue;
+		}
+		{
+			int k = -1;
+			for (u32 i = 0; i < sizeof keys / sizeof *keys && k < 0; i++) if (word_is(s, n, keys[i].w)) k = keys[i].k;
+			if (k >= 0 && (!prose || !sentence || caps)) {
+				canon_key(&b, (u16)k);
+				started = any_keys = 1;
+				s += n;
+				continue;
+			}
+		}
+		if (word_is(s, n, "or")) b.alt = 1;
+		else if (word_is(s, n, "and")) b.together = simultaneous;
+		else if (word_is(s, n, "then")) b.together = 0;
+		else if (word_is(s, n, "twice")) canon_repeat(&b, 2);
+		else if (word_is(s, n, "three") && str_ieq_n(s + n, " times", 6)) canon_repeat(&b, 3), s += 6;
+		else if (lower(s[0]) == 'x' && n == 2 && s[1] >= '2' && s[1] <= '9') canon_repeat(&b, s[1] - '0');
+		else if (prose && started && (word_is(s, n, "to") || word_is(s, n, "for") || word_is(s, n, "while") || word_is(s, n, "when") ||
+		                              word_is(s, n, "in") || word_is(s, n, "if") || word_is(s, n, "so") || word_is(s, n, "as")))
+			stopped = 1;
+		else if (!prose && started && word_is(s, n, "in")) stopped = 1;   /* "Jump, then crouch in the air" */
+		s += n;
+	}
+	if (b.bad || !any_keys) return 0;
+	if (prose) {
+		if (dash && !double_tap) return 0;   /* "While DASHING": no row is a dash's own move */
+		c->sit = behind ? SIT_BEHIND : running && opponent ? SIT_RUNINTO : running ? SIT_OTHER : front && opponent ? SIT_FRONT : SIT_NONE;
+		if (c->sit == SIT_OTHER) return 0;
+	}
+	/* every input holds an action, not only directions */
+	for (int g = 0; g < c->n; g++)
+		for (int k = 0; k < c->slots[g]; k++)
+			if (c->mask[g][k] & (KY_P | KY_K | KY_C | KY_J | KY_A | KY_G | KY_D)) return 1;
+	return 0;
+}
+
+/* A row's input as keys: its situation by its words, the keys after it */
+static int canon_row(const char *input, Canon *c)
+{
+	const char *start = input, *note = 0;
+	char keys[CHAT_MAX];
+	int k = 0, sit = SIT_NONE;
+	for (const char *p = input; *p; p++) if (p[0] == ' ' && p[1] == '-' && p[2] == ' ') { note = p; break; }
+	for (const char *p = input; *p && (!note || p < note); p++) if (p[0] == ':' && p[1] == ' ') start = p + 2;
+	if (start != input) {
+		int n = (int)(start - input) - 2;
+		sit = n == 18 && str_ieq_n(input, "Behind an opponent", 18) ? SIT_BEHIND :
+		      n == 28 && str_ieq_n(input, "Facing an opponent, up close", 28) ? SIT_FRONT :
+		      n == 24 && str_ieq_n(input, "Running into an opponent", 24) ? SIT_RUNINTO : SIT_OTHER;
+	}
+	for (const char *p = start; *p && (!note || p < note) && k < (int)sizeof keys - 1; p++) keys[k++] = *p;
+	keys[k] = 0;
+	if (!canon_parse(keys, 0, c)) return 0;
+	c->sit = (u8)sit;
+	return 1;
+}
+
+/* page fits row: the same groups, slots and situation, each row slot's keys among the page's */
+static int canon_fits(const Canon *page, const Canon *row)
+{
+	if (page->sit != row->sit || page->n != row->n) return 0;
+	for (int g = 0; g < row->n; g++) {
+		u16 a[CANON_SLOTS], b[CANON_SLOTS];
+		int n = row->slots[g];
+		if (page->slots[g] != n) return 0;
+		memcpy(a, row->mask[g], sizeof a);
+		memcpy(b, page->mask[g], sizeof b);
+		for (int i = 0; i < n; i++) {   /* (the order keys pressed together are named in doesn't matter) */
+			int j = 0;
+			while (j < n && (!b[j] || (a[i] & ~b[j]))) j++;
+			if (j == n) return 0;
+			b[j] = 0;
+		}
+	}
+	return 1;
+}
+
+#define DIARY_MAX 128
+static struct { Canon keys; char name[64]; } g_diary[DIARY_MAX];
+static int g_ndiary;
+static u32 g_diary_level = 0xffffffffu, g_diary_pages;
+
+/* Oni's text (Windows-1252) in Arklite's (text.c: ASCII, the rest in two bytes) */
+static void from_oni_text(char *d, int size, const char *s)
+{
+	int n = 0;
+	for (; *s && n < size - 2; s++) {
+		if ((u8)*s < 0x80) d[n++] = *s;
+		else {
+			char two[2];
+			int k = text_put(two, big_font_unicode((u8)*s));
+			for (int i = 0; i < k && n < size - 1; i++) d[n++] = two[i];
+		}
+	}
+	d[n] = 0;
+}
+
+/* Every Diary page loaded, read again when the level or their count changes */
+static void diary_read(void)
+{
+	u32 level = ONrLevel_GetCurrent(), count = TMrInstance_GetTagCount(DPGE_TAG), keyed = 0;
+	if (level == g_diary_level && count == g_diary_pages) return;
+	g_diary_level = level;
+	g_diary_pages = count;
+	g_ndiary = 0;
+	for (u32 i = 0; i < count && g_ndiary < DIARY_MAX; i++) {
+		u8 *p = 0, *page, *text, *hint;
+		if (TMrInstance_GetDataPtr_ByNumber(DPGE_TAG, i, (void **)&p) || !p) continue;
+		page = DPGE_PAGE(p);
+		if (!page || !(text = IGPG_TEXT(page)) || !(hint = IGPG_HINT(page)) || !IGSA_COUNT(text) || !IGSA_COUNT(hint) ||
+		    !IGSA_STRING(text, 0) || !IGSA_STRING(hint, 0))
+			continue;
+		if (!canon_parse(IGST_TEXT(IGSA_STRING(hint, 0)), 1, &g_diary[g_ndiary].keys)) continue;
+		from_oni_text(g_diary[g_ndiary].name, sizeof g_diary[g_ndiary].name, IGST_TEXT(IGSA_STRING(text, 0)));
+		if (!g_diary[g_ndiary].name[0]) continue;
+		g_ndiary++;
+		keyed++;
+	}
+	log_msg("move list: %u Diary page(s) loaded, %u say a move's keys", count, keyed);
+}
+
+/* The Diary's name for row i (Konoko's sets only), or nothing: none, or pages of different names fit */
+static void diary_name(char *d, int size, int row)
+{
+	Canon c;
+	const char *found = 0;
+	d[0] = 0;
+	diary_read();
+	if (!canon_row(g_move_rows[row].input, &c)) return;
+	for (int i = 0; i < g_ndiary; i++) {
+		if (!canon_fits(&g_diary[i].keys, &c)) continue;
+		if (found && !ieq(found, g_diary[i].name)) return;
+		found = g_diary[i].name;
+	}
+	if (found) str_cpy(d, size, found);
+}
+
+/* Konoko's animation sets ("konoko", "konoko_alt"...): the Diary is about her */
+static int konoko_set(u8 *trac)
+{
+	char set[64];
+	set_name(set, sizeof set, trac);
+	return ieq(set, "konoko") || (str_len(set) > 7 && str_ieq_n(set, "konoko_", 7));
+}
+
+/* The move's name: the name table's, else (Konoko) the Diary's */
+static void row_name(char *d, int size, u8 *oncc, u8 *a, int row)
+{
+	move_name(d, size, oncc, a);
+	if (!d[0] && konoko_set(ONCC_ANIMATIONS(oncc))) diary_name(d, size, row);
+}
+
 static int is_stock(u8 *a)
 {
 	const char *n = TMrInstance_GetInstanceName(a);
@@ -540,31 +840,43 @@ static int word_at(const char *s, const char *w)
 	return str_ieq_n(s, w, n) && !is_alpha(s[n]);
 }
 
-/* The keys part of an input ("Back, then forward + kick") in the notation ("↓, ↑+K") */
-static void keys_icons(char *d, int *n, int size, const char *s)
+/* The keys part of an input ("Back, then forward + kick") in the notation ("↓, ↑+K"). marks: each run
+ * of one kind starts with its MOVE_MARK_* byte (the F1 Move List colors them, mp_board.c) */
+static void keys_icons(char *d, int *n, int size, const char *s, int marks)
 {
-	static const struct { const char *w; u32 sym; const char *text; } words[] = {
-		{ "punch", 0, "P" }, { "kick", 0, "K" },
-		{ "forward", SYM_FORWARD, "Fwd" }, { "back", SYM_BACK, "Back" },
-		{ "left", SYM_LEFT, "Left" }, { "right", SYM_RIGHT, "Right" },
-		{ "crouch", 0, "Crouch" }, { "jump", 0, "Jump" }, { "action", 0, "Action" },
+	static const struct { const char *w; u32 sym; const char *text; u8 mark; } words[] = {
+		{ "punch", 0, "P", MOVE_MARK_PUNCH }, { "kick", 0, "K", MOVE_MARK_KICK },
+		{ "forward", SYM_FORWARD, "Fwd", MOVE_MARK_DIR }, { "back", SYM_BACK, "Back", MOVE_MARK_DIR },
+		{ "left", SYM_LEFT, "Left", MOVE_MARK_DIR }, { "right", SYM_RIGHT, "Right", MOVE_MARK_DIR },
+		{ "crouch", 0, "Crouch", MOVE_MARK_CROUCH }, { "jump", 0, "Jump", MOVE_MARK_JUMP },
+		{ "action", 0, "Action", MOVE_MARK_ACTION },
 	};
 	int at_word = 1;   /* s is at the start of a word */
+	int cur = 0;
+#define MARK(m) do { if (marks && cur != (m) && *n < size - 1) d[(*n)++] = (char)(m), cur = (m); } while (0)
 
 	while (*s && *n < size - 1) {
 		int done = 0;
 		if (str_ieq_n(s, "Dash (double-tap forward)", 25)) {
+			MARK(MOVE_MARK_DIR);
 			put_sym(d, n, size, SYM_FORWARD, "Fwd");
 			put_sym(d, n, size, SYM_FORWARD, "Fwd");
+			MARK(MOVE_MARK_PLAIN);
 			put_str(d, n, size, " (dash)");
 			s += 25;
 			continue;
 		}
-		if (str_ieq_n(s, " + ", 3)) { put_str(d, n, size, "+"); s += 3; at_word = 1; continue; }
-		if (str_ieq_n(s, ", then ", 7)) { put_str(d, n, size, ", "); s += 7; at_word = 1; continue; }
-		if (at_word && str_ieq_n(s, "let go of crouch", 16) && !is_alpha(s[16])) { put_str(d, n, size, "let go"); s += 16; continue; }
+		if (str_ieq_n(s, " + ", 3)) { MARK(MOVE_MARK_PLAIN); put_str(d, n, size, "+"); s += 3; at_word = 1; continue; }
+		if (str_ieq_n(s, ", then ", 7)) { MARK(MOVE_MARK_PLAIN); put_str(d, n, size, ", "); s += 7; at_word = 1; continue; }
+		if (at_word && str_ieq_n(s, "let go of crouch", 16) && !is_alpha(s[16])) {
+			MARK(MOVE_MARK_CROUCH);
+			put_str(d, n, size, "let go");
+			s += 16;
+			continue;
+		}
 		/* "×4" (moves_table.h has it as "x4") */
 		if (at_word && (*s == 'x' || *s == 'X') && s[1] >= '0' && s[1] <= '9') {
+			MARK(MOVE_MARK_PLAIN);
 			put_sym(d, n, size, SYM_TIMES, "x");
 			s++;
 			continue;
@@ -572,6 +884,7 @@ static void keys_icons(char *d, int *n, int size, const char *s)
 		if (at_word && is_alpha(*s)) {
 			for (u32 i = 0; i < sizeof words / sizeof words[0] && !done; i++) {
 				if (!word_at(s, words[i].w)) continue;
+				MARK(words[i].mark);
 				if (words[i].sym) put_sym(d, n, size, words[i].sym, words[i].text);
 				else put_str(d, n, size, words[i].text);
 				s += str_len(words[i].w);
@@ -580,8 +893,10 @@ static void keys_icons(char *d, int *n, int size, const char *s)
 			if (done) { at_word = 0; continue; }
 		}
 		at_word = !is_alpha(*s);
+		MARK(MOVE_MARK_PLAIN);
 		d[(*n)++] = *s++;
 	}
+#undef MARK
 }
 
 /* An input of moves.md (plain ASCII, md_row's) in the notation: the situation before the last
@@ -597,7 +912,7 @@ static void move_icons(char *d, int size, const char *s)
 	while (s < start && n < size - 1) d[n++] = *s++;
 	while (*s && (!note || s < note) && k < (int)sizeof keys - 1) keys[k++] = *s++;
 	keys[k] = 0;
-	keys_icons(d, &n, size, keys);
+	keys_icons(d, &n, size, keys, 0);
 	if (note) put_str(d, &n, size, note);
 	d[n] = 0;
 }
@@ -618,6 +933,53 @@ static void icons_legend(void)
 	put_str(line, &n, sizeof line, " right; a+b: together, a, b: one after the other");
 	line[n] = 0;
 	info(line, 0, GRAY);
+}
+
+/* The F1 Move List (mp_board.c, network games): every move this PC's player's character has, the
+ * game's own unnamed ones too, in moves.md's order. The situation before an input's ": " and a note
+ * after its " - " come apart; the keys in the notation, with MOVE_MARK_* bytes for their colors.
+ * Returns the rows (at most max), -1 without a character, -2 without its moves; title: whose */
+int chat_move_rows(MoveListRow *out, int max, char *title, u32 tsize)
+{
+	u8 *c = my_char(), *oncc = c ? CHR_CLASS(c) : 0, *trac = oncc ? ONCC_ANIMATIONS(oncc) : 0;
+	u8 *anim[MOVE_ROWS];
+	char set[64];
+	const char *t;
+	int rows = 0;
+
+	if (title && tsize) title[0] = 0;
+	if (!c) return -1;
+	if (!trac) return -2;
+	class_moves(oncc, anim);
+	set_name(set, sizeof set, trac);
+	t = table_find(g_move_titles, sizeof g_move_titles / sizeof g_move_titles[0], set);
+	if (title && tsize > 96) {
+		if (!t) fmt(title, "Moves of %s", class_name(c));
+		else if (find(t, ":") >= 0) str_cpy(title, tsize, t);   /* "Konoko: New Combat Moves" */
+		else fmt(title, "%s's moves", t);
+	}
+	for (int i = 0; i < MOVE_ROWS && rows < max; i++) {
+		const char *s = g_move_rows[i].input, *note = 0, *start = s;
+		MoveListRow *r = &out[rows];
+		char keys[CHAT_MAX];
+		int k = 0, n = 0;
+		if (!anim[i]) continue;
+		for (const char *p = s; *p; p++) if (p[0] == ' ' && p[1] == '-' && p[2] == ' ') { note = p; break; }
+		for (const char *p = s; *p && (!note || p < note); p++) if (p[0] == ':' && p[1] == ' ') start = p + 2;
+		for (const char *p = s; p < start && n < (int)sizeof r->situation - 1; p++)
+			if (!(p + 2 >= start && *p == ':')) r->situation[n++] = *p;   /* ("Running", without its ": ") */
+		while (n > 0 && r->situation[n - 1] == ' ') n--;
+		r->situation[n] = 0;
+		for (s = start; *s && (!note || s < note) && k < (int)sizeof keys - 1; s++) keys[k++] = *s;
+		keys[k] = 0;
+		n = 0;
+		keys_icons(r->keys, &n, sizeof r->keys, keys, 1);
+		r->keys[n] = 0;
+		str_cpy(r->note, sizeof r->note, note ? note + 3 : "");
+		row_name(r->name, sizeof r->name, oncc, anim[i], i);
+		rows++;
+	}
+	return rows;
 }
 
 /* full: /movelist, with the gray lines on what everyone has and on blocking; /moves: the moves only */
@@ -645,7 +1007,7 @@ static int move_list(int full)
 	for (int i = 0; i < MOVE_ROWS; i++) {
 		name[i][0] = 0;
 		if (!anim[i]) continue;
-		move_name(name[i], sizeof name[i], oncc, anim[i]);
+		row_name(name[i], sizeof name[i], oncc, anim[i], i);
 		if (all && g_move_rows[i].common && !name[i][0] && is_stock(anim[i])) anim[i] = 0;
 		else if (mp_hud_text_width(name[i], str_len(name[i])) > mp_hud_text_width(ref, str_len(ref))) str_cpy(ref, sizeof ref, name[i]);
 	}
@@ -1033,6 +1395,7 @@ static void open_chat(void)
 	g_hold = 0;
 	g_in[0] = 0;
 	g_cur = g_anchor = g_view = g_scroll = 0;
+	g_sent_at = -1;
 	g_blink_from = GetTickCount();
 }
 
@@ -1132,6 +1495,35 @@ static void replace(int lo, int hi, const char *ins)
 
 static int down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
+/* Input history (user, 2026-11-21), as in a shell: Up shows the line sent before the one in the
+ * field, Down the one after, and Down past the newest gives back what was being typed. A line
+ * brought back edits like any other; sending it adds it again as the newest (unless it's the
+ * newest already), the lines kept stay as they were sent. */
+static void sent_add(const char *t)
+{
+	if (!*t) return;
+	if (g_nsent) {
+		const char *last = g_sent[g_nsent - 1];
+		int i = 0;
+		while (last[i] && last[i] == t[i]) i++;
+		if (last[i] == t[i]) return;
+	}
+	if (g_nsent == CHAT_HISTORY) {
+		memcpy(g_sent, g_sent + 1, sizeof g_sent[0] * (CHAT_HISTORY - 1));
+		g_nsent--;
+	}
+	str_cpy(g_sent[g_nsent++], CHAT_MAX, t);
+}
+
+static void sent_show(int at)
+{
+	if (g_sent_at < 0) str_cpy(g_draft, sizeof g_draft, g_in);
+	g_sent_at = at;
+	str_cpy(g_in, sizeof g_in, at < 0 ? g_draft : g_sent[at]);
+	g_view = 0;   /* (the field scrolls back to the cursor as it draws) */
+	move(str_len(g_in), 0);
+}
+
 static void key(u32 vk, int lines_page)
 {
 	int len = str_len(g_in), cursor = clamp(g_cur, 0, len), lo, hi, sel = selection(&lo, &hi);
@@ -1139,7 +1531,10 @@ static void key(u32 vk, int lines_page)
 
 	switch (vk) {
 	case VK_RETURN: {   /* Shift+Enter: send and keep typing; a list stays open at its top */
-		int listed = *g_in ? send() : 0;
+		int listed;
+		sent_add(g_in);
+		g_sent_at = -1;
+		listed = *g_in ? send() : 0;
 		if (*g_in && (shift || listed)) {
 			g_in[0] = 0;
 			g_cur = g_anchor = g_view = 0;
@@ -1163,8 +1558,17 @@ static void key(u32 vk, int lines_page)
 		if (sel) replace(lo, hi, "");
 		else if (cursor < len) replace(cursor, ctrl ? word_right(len, cursor) : text_next(g_in, cursor), "");
 		break;
-	case VK_UP: g_scroll++; break;
-	case VK_DOWN: if (g_scroll) g_scroll--; break;
+	case VK_UP:   /* Ctrl+Shift: the messages a line up; else the line sent before */
+		if (ctrl && shift) g_scroll++;
+		else if (g_nsent && g_sent_at != 0) sent_show(g_sent_at < 0 ? g_nsent - 1 : g_sent_at - 1);
+		break;
+	case VK_DOWN:
+		if (ctrl && shift) {
+			if (g_scroll) g_scroll--;
+		} else if (g_sent_at >= 0) {
+			sent_show(g_sent_at + 1 < g_nsent ? g_sent_at + 1 : -1);
+		}
+		break;
 	case VK_PRIOR: g_scroll += lines_page; break;
 	case VK_NEXT: g_scroll = g_scroll > lines_page ? g_scroll - lines_page : 0; break;
 	case 'A':

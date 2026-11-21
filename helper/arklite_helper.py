@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Arklite helper: the server list and introductions for Oni multiplayer games (Arklite.dll).
 
-One UDP port, Python 3 standard library only. It never carries game traffic.
+One UDP port, Python 3 standard library only. It carries game traffic only for relayed players
+(--relay-ports, below).
 
 - A host sends BEAT every 15 s from its game socket: what its game is (name, map, players). The
   helper lists it under the address and port the packets came from, which is the host's NAT
@@ -12,6 +13,22 @@ One UDP port, Python 3 standard library only. It never carries game traffic.
   there). The helper sends the host INTRO with the player's address, and the host knocks toward it,
   which opens the host's NAT for the player (hole punching). INTRO_ACK tells the player the host's
   real address and port (after the one asked about).
+
+Strict NATs (Arklite.dll helper.c "Strict NATs"):
+- BEAT and INTRO_REQ may carry the sender's address as a STUN server saw it. The same as the address
+  the helper sees: an open NAT (one public port for every destination); different: a strict one (a
+  new port per destination); none: unknown. INTRO_ACK tells the player both kinds and the caps
+  (CAP_GUESS, CAP_RELAY), INTRO tells the host both and whether the player wants guessing now. The
+  open side guesses the strict side's port (the game does that; the helper only tells the kinds).
+- RELAY_REQ (a player, after guessing didn't work): the helper opens a UDP port of its own for this
+  player and host (--relay-ports), with a random token for each side: RELAY_ACK to the player,
+  RELAY to the host (with the player's address, so the host kicks and counts the player by its own
+  IP). Each side sends R_BIND with its token to that port from its game socket; from then on the
+  port passes every packet from one side's address to the other's, and nothing from anyone else.
+  The same player asking again gets the same relay. A relay closes when it hasn't passed anything for
+  RELAY_IDLE_S (or wasn't bound by both in RELAY_BIND_S). Limits: relays per player IP and per game,
+  bytes a second per relay, and a daily byte budget for all relays (--relay-gb-per-day), both
+  directions counted with IP/UDP headers, in and out (as the provider counts them).
 
 Safety:
 - Every request needs the key of its sender's address (a keyed hash only the helper can make, sent
@@ -54,12 +71,24 @@ import time
 MAGIC = 0x50484B41          # "AKHP"
 VERSION = 1
 HEAD = struct.Struct("<IBBHI")  # magic, version, type, game protocol, key
-COOKIE, BEAT, BEAT_ACK, LIST_REQ, LIST, INTRO_REQ, INTRO_ACK, INTRO = range(1, 9)
+COOKIE, BEAT, BEAT_ACK, LIST_REQ, LIST, INTRO_REQ, INTRO_ACK, INTRO, RELAY_REQ, RELAY_ACK, RELAY = range(1, 12)
+NAT_UNKNOWN, NAT_OPEN, NAT_STRICT = 0, 1, 2
+CAP_GUESS, CAP_RELAY = 1, 2
+RMAGIC = 0x4C524B41         # "AKRL": a relay port's own packets
+BIND = struct.Struct("<IBBHII")              # magic, version, type (1 bind, 2 its answer), pad, token
+R_BIND, R_BIND_ACK = 1, 2
 
 GAME = struct.Struct("<IIIIIIII48s64s48s")   # server_id, flags, level, players, max_players, spectators, max_spectators, in_match, name, folder, map
 ENTRY = struct.Struct("<IHHIIIIIII48s64s48s")  # addr, port (network order bytes as stored), proto, then GAME without flags
 ADDR = struct.Struct("<4sHH")                # IPv4 address and port (both network order), status/pad
 FLAG_HIDDEN = 1                              # host: introductions only, not on the list
+RELAY_IDLE_S = 120          # a relay that passed nothing for this long closes...
+RELAY_BIND_S = 30           # ...and one both sides didn't bind in this long
+RELAY_PER_PLAYER_IP = 2
+RELAY_PER_GAME = 8
+RELAY_RATE = 2 << 20        # bytes a second through one relay (a match is ~30 KB/s each way; downloads more)...
+RELAY_BURST = 4 << 20       # ...with this many at once
+RELAY_REUSE_S = 300         # a closed relay's port waits this long before it's given again (the host forgets it)
 
 LIST_PAGE = 6               # entries per LIST (12 + 12 + 6 * 196 = 1200 bytes)
 EXPIRE_S = 45               # a game that stopped sending BEAT for this long goes
@@ -108,11 +137,35 @@ class Bucket:
 
 
 class Game:
-    __slots__ = ("addr", "proto", "fields", "flags", "last", "intros")
+    __slots__ = ("addr", "proto", "fields", "flags", "last", "intros", "nat")
 
     def __init__(self, addr):
         self.addr = addr
         self.intros = Bucket(INTRO_BURST)
+        self.nat = NAT_UNKNOWN
+
+
+def nat_of(addr, raw):
+    """The NAT kind from an ADDR as a STUN server saw the sender, against the address seen here"""
+    ip, port_n, _ = ADDR.unpack_from(raw)
+    if ip == b"\0\0\0\0":
+        return NAT_UNKNOWN
+    return NAT_OPEN if (socket.inet_ntoa(ip), socket.ntohs(port_n)) == addr else NAT_STRICT
+
+
+class Relay:
+    """One relayed player and host: a UDP port of the helper's own (see the top)"""
+    __slots__ = ("sock", "port", "game", "player", "tokens", "peers", "made", "last", "bucket")
+
+    def __init__(self, sock, port, game, player, now):
+        self.sock = sock
+        self.port = port
+        self.game = game          # the host's address (the game's key)
+        self.player = player      # the player's address as the helper sees it
+        self.tokens = (os.urandom(8), os.urandom(8))   # host's, player's
+        self.peers = [None, None]   # the addresses that bound it: host, player
+        self.made = self.last = now
+        self.bucket = Bucket(RELAY_BURST)
 
 
 class Reports:
@@ -273,9 +326,16 @@ class Reports:
 
 
 class Helper:
-    def __init__(self, sock, per_ip=MAX_GAMES_PER_IP):
+    def __init__(self, sock, per_ip=MAX_GAMES_PER_IP, relay_ports=(), relay_bind="0.0.0.0", relay_bytes_per_day=0):
         self.sock = sock
         self.per_ip = per_ip
+        self.relay_free = {p: 0.0 for p in relay_ports}   # port -> when it was let go (monotonic)
+        self.relay_bind = relay_bind
+        self.relays = {}          # socket -> Relay
+        self.relay_of = {}        # (player addr, game addr) -> Relay
+        self.relay_budget = relay_bytes_per_day
+        self.relay_day = None
+        self.relay_bytes = 0
         self.secret = os.urandom(32)
         self.games = {}           # (ip, port) -> Game
         self.buckets = {}         # (ip, port) -> Bucket
@@ -324,6 +384,11 @@ class Helper:
             self.list(addr, proto, struct.unpack_from("<I", body)[0], now)
         elif ptype == INTRO_REQ and len(body) >= ADDR.size:
             self.intro(addr, proto, body, now)
+        elif ptype == RELAY_REQ and len(body) >= ADDR.size:
+            self.relay_req(addr, proto, body, now)
+
+    def caps(self):
+        return CAP_GUESS | (CAP_RELAY if self.relay_free or self.relays else 0)
 
     def beat(self, addr, proto, body, now):
         g = self.games.get(addr)
@@ -335,6 +400,8 @@ class Helper:
             g = self.games[addr] = Game(addr)
             self.count("game listed")
         f = GAME.unpack_from(body)
+        if len(body) >= GAME.size + ADDR.size:   # (an older Arklite sends no STUN address: unknown)
+            g.nat = nat_of(addr, body[GAME.size:])
         g.proto = proto
         g.flags = f[1]
         g.fields = (f[0],) + f[2:]
@@ -363,16 +430,131 @@ class Helper:
         ip, port = socket.inet_ntoa(raw), socket.ntohs(port_n)
         g = self.find(ip, port, now)
         asked = ADDR.pack(raw, port_n, 0)
+        nat, want = NAT_UNKNOWN, 0
+        if len(body) >= 2 * ADDR.size + 4:   # (an older Arklite: no STUN address, no want)
+            nat = nat_of(addr, body[ADDR.size:])
+            want = struct.unpack_from("<I", body, 2 * ADDR.size)[0] & 1
         if g is None or g.proto != proto or g.addr == addr:
             self.send(addr, INTRO_ACK, proto, struct.pack("<I", 0) + asked + asked)
             self.count("intro: no such game")
             return
         if g.intros.take(INTRO_RATE, INTRO_BURST, now):
-            self.send(g.addr, INTRO, proto, ADDR.pack(socket.inet_aton(addr[0]), socket.htons(addr[1]), 0))
+            self.send(g.addr, INTRO, proto, ADDR.pack(socket.inet_aton(addr[0]), socket.htons(addr[1]), 0) + struct.pack("<III", nat, want, g.nat))
             self.count("intro")
+            if want and nat != NAT_UNKNOWN and g.nat != NAT_UNKNOWN and nat != g.nat:
+                self.count("intro: port guessing")
         else:
             self.count("intro: over the rate")
-        self.send(addr, INTRO_ACK, proto, struct.pack("<I", 1) + asked + ADDR.pack(socket.inet_aton(g.addr[0]), socket.htons(g.addr[1]), 0))
+        self.send(addr, INTRO_ACK, proto, struct.pack("<I", 1) + asked + ADDR.pack(socket.inet_aton(g.addr[0]), socket.htons(g.addr[1]), 0) +
+                  struct.pack("<III", self.caps(), g.nat, nat))
+
+    # ---- relays (see the top) ----
+
+    def relay_req(self, addr, proto, body, now):
+        raw, port_n, _ = ADDR.unpack_from(body)
+        g = self.find(socket.inet_ntoa(raw), socket.ntohs(port_n), now)
+        asked = ADDR.pack(raw, port_n, 0)
+
+        def answer(status, r=None):
+            self.send(addr, RELAY_ACK, proto, struct.pack("<I", status) + asked +
+                      (struct.pack("<HH", socket.htons(r.port), 0) + r.tokens[1] if r else bytes(12)))
+        if g is None or g.proto != proto or g.addr == addr:
+            self.count("relay: no such game")
+            return answer(0)
+        r = self.relay_of.get((addr, g.addr))
+        if r is None:
+            self.relay_new_day()
+            if (not self.relay_free or sum(1 for x in self.relays.values() if x.player[0] == addr[0]) >= RELAY_PER_PLAYER_IP or
+                    sum(1 for x in self.relays.values() if x.game == g.addr) >= RELAY_PER_GAME or
+                    (self.relay_budget and self.relay_bytes >= self.relay_budget)):
+                self.count("relay refused: busy or over the budget")
+                return answer(2)
+            port = min(self.relay_free, key=lambda p: self.relay_free[p])   # the one let go longest ago
+            if now - self.relay_free[port] < RELAY_REUSE_S and self.relay_free[port]:
+                self.count("relay refused: no port rested")
+                return answer(2)
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.bind((self.relay_bind, port))
+            except OSError:
+                s.close()
+                self.count("relay refused: port in use")
+                self.relay_free[port] = now
+                return answer(2)
+            s.setblocking(False)
+            del self.relay_free[port]
+            r = self.relays[s] = self.relay_of[(addr, g.addr)] = Relay(s, port, g.addr, addr, now)
+            self.count("relay opened")
+        answer(1, r)
+        # the host hears of it (again: it may have missed the first)
+        self.send(g.addr, RELAY, proto, ADDR.pack(socket.inet_aton(addr[0]), socket.htons(addr[1]), 0) +
+                  struct.pack("<HH", socket.htons(r.port), 0) + r.tokens[0])
+
+    def relay_new_day(self):
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        if day != self.relay_day:
+            if self.relay_day is not None and self.relay_bytes:
+                print(f"relays: {self.relay_bytes} bytes on {self.relay_day}", flush=True)
+            self.relay_day = day
+            self.relay_bytes = 0
+
+    def relay_packet(self, r, data, addr, now):
+        if len(data) == BIND.size:
+            magic, version, ptype, _, t0, t1 = BIND.unpack(data)
+            if magic == RMAGIC and version == 1 and ptype == R_BIND:
+                tok = struct.pack("<II", t0, t1)
+                for side in (0, 1):
+                    if hmac.compare_digest(tok, r.tokens[side]):
+                        if r.peers[side] != addr:
+                            self.count("relay bound" if r.peers[side] is None else "relay rebound")
+                        r.peers[side] = addr
+                        r.last = now
+                        try:
+                            r.sock.sendto(BIND.pack(RMAGIC, 1, R_BIND_ACK, 0, t0, t1), addr)
+                        except OSError:
+                            pass
+                        return
+                return
+        if addr == r.peers[0]:
+            to = r.peers[1]
+        elif addr == r.peers[1]:
+            to = r.peers[0]
+        else:
+            return                      # nobody that bound it
+        if to is None:
+            return
+        cost = 2 * (len(data) + 28)     # in and out, with the IPv4/UDP headers
+        if not r.bucket.take(RELAY_RATE, RELAY_BURST, now, float(len(data))):
+            self.count("relay: over the rate")
+            return
+        self.relay_new_day()
+        if self.relay_budget and self.relay_bytes >= self.relay_budget:
+            self.count("relay: over the day's budget")
+            return
+        try:
+            r.sock.sendto(data, to)
+        except OSError:
+            return
+        self.relay_bytes += cost
+        r.last = now
+
+    def relay_close(self, r, now, why):
+        self.relays.pop(r.sock, None)
+        if self.relay_of.get((r.player, r.game)) is r:
+            del self.relay_of[(r.player, r.game)]
+        try:
+            r.sock.close()
+        except OSError:
+            pass
+        self.relay_free[r.port] = now
+        self.count("relay closed: " + why)
+
+    def relay_expire(self, now):
+        for r in list(self.relays.values()):
+            if now - r.last >= RELAY_IDLE_S:
+                self.relay_close(r, now, "idle")
+            elif (r.peers[0] is None or r.peers[1] is None) and now - r.made >= RELAY_BIND_S:
+                self.relay_close(r, now, "never bound")
 
     def expire(self, now, force=False):
         for a in [a for a, g in self.games.items() if now - g.last >= EXPIRE_S]:
@@ -385,7 +567,8 @@ class Helper:
             return
         self.logged_at = now
         what = ", ".join(f"{k} {v}" for k, v in sorted(self.counts.items())) or "nothing"
-        print(f"{len(self.games)} games listed; last hour: {what}", flush=True)
+        relays = f", {len(self.relays)} relays open, {self.relay_bytes} relay bytes today" if self.relay_free or self.relays else ""
+        print(f"{len(self.games)} games listed{relays}; last hour: {what}", flush=True)
         self.counts.clear()
 
     def run(self, reports=None):
@@ -393,13 +576,25 @@ class Helper:
         if reports:
             reports.tidy()
         while True:
-            r, _, _ = select.select([self.sock] + (reports.sockets() if reports else []), [], [], 5.0)
+            r, _, _ = select.select([self.sock] + list(self.relays) + (reports.sockets() if reports else []), [], [], 5.0)
             now = time.monotonic()
+            for s in r:
+                rl = self.relays.get(s)
+                if rl is None:
+                    continue
+                for _ in range(256):
+                    try:
+                        data, addr = s.recvfrom(2048)
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        continue
+                    self.relay_packet(rl, data, addr, now)
             if reports:
                 for c in r:
                     if c is reports.sock:
                         reports.accept(now)
-                    elif c is not self.sock:
+                    elif c is not self.sock and c not in self.relays:
                         reports.readable(c, now)
                 if now - last_tidy >= 3600:
                     reports.tidy()
@@ -415,6 +610,7 @@ class Helper:
                     self.packet(data, addr, now)
             if now - last_expire >= 5:
                 self.expire(now)
+                self.relay_expire(now)
                 if reports:
                     reports.expire(now)
                 last_expire = now
@@ -429,12 +625,20 @@ def main():
     p.add_argument("--reports", help="folder for problem reports (TCP on the same port); none: off")
     p.add_argument("--reports-max-mb", type=int, default=4000, help="the reports folder's size limit")
     p.add_argument("--by-commit", action="store_true", help="file reports under the sender's commit (the dev helper)")
+    p.add_argument("--relay-ports", default="", help="UDP ports for relays, as FIRST-LAST (none: no relays)")
+    p.add_argument("--relay-gb-per-day", type=float, default=20.0, help="all relays' traffic a day, in and out (0: no limit)")
     a = p.parse_args()
+    ports = ()
+    if a.relay_ports:
+        first, _, last = a.relay_ports.partition("-")
+        ports = range(int(first), int(last or first) + 1)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind((a.bind, a.port))
     s.setblocking(False)
     print(f"Arklite helper on UDP {a.bind}:{a.port}", flush=True)
-    helper = Helper(s, a.games_per_ip)
+    helper = Helper(s, a.games_per_ip, ports, a.bind, int(a.relay_gb_per_day * 1e9))
+    if ports:
+        print(f"relays on UDP {a.bind}:{ports[0]}-{ports[-1]}, {a.relay_gb_per_day:g} GB a day", flush=True)
     reports = None
     if a.reports:
         t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

@@ -165,9 +165,31 @@ void ONI_FC menu_scale_display(void)
 static void ONI_FC splash_picture(void *picture, void *point, u32 width, u32 height, u32 shade, u32 alpha)
 {
 	int mode = 0, scaled = scale_begin(&mode, (int)(width & 0xffff), (int)(height & 0xffff));
+	smooth_picture(picture);   /* (its tiles are smoothed whole: hud_smooth.c) */
 	M3rDraw_BigBitmap(picture, point, width, height, shade, alpha);
 	if (scaled) scale_end(mode);
 	scale_update();   /* (the menus' own scale again, for the mouse) */
+}
+
+/* WM's texture draw (0x469fc0) for each tile of a TXMB picture, from its tile loop (0x46a2dd): EBX holds
+ * the picture there, EDX the tile. The tile is noted for hud_smooth.c (a background, smoothed whole),
+ * then the draw goes on as it was. */
+#define DCrDraw_TextureRef   0x469fc0
+#define DCcDraw_TileCall     0x46a2dd
+static void picture_tile(u8 *picture, u8 *tile) { smooth_picture_tile(picture, tile); }
+__attribute__((naked, used)) static void tile_draw_hook(void)
+{
+	__asm__ volatile(
+		"pushl %%ecx\n\t"
+		"pushl %%edx\n\t"
+		"pushl %%edx\n\t"
+		"pushl %%ebx\n\t"
+		"call %P0\n\t"
+		"addl $8, %%esp\n\t"
+		"popl %%edx\n\t"
+		"popl %%ecx\n\t"
+		"pushl $0x469fc0\n\t"
+		"ret\n" :: "i"(picture_tile));
 }
 
 /* A point on the screen, in the menus' own pixels */
@@ -237,6 +259,8 @@ void menu_scale_install(void)
 		mice += patch_call(g_mouseCalls[i], (u32)LIrMouse_Get, (u32)mouse_get);
 	for (u32 i = 0; i < sizeof g_drawCalls / sizeof g_drawCalls[0]; i++)
 		draws += patch_call(g_drawCalls[i], (u32)WMrDisplay, (u32)menu_scale_display);
+	if (!patch_call(DCcDraw_TileCall, DCrDraw_TextureRef, (u32)tile_draw_hook))
+		log_msg("menu scale: WM's picture tile call changed, background pictures get the menus' redraw");
 	if (!patch_call(ONcSplash_PictureCall, (u32)M3rDraw_BigBitmap, (u32)splash_picture))
 		log_msg("menu scale: the splash screen's picture call changed, splash pictures keep their size");
 	if (!patch_engine_jump(M3cTriangleJump, 0x20, triangle) || !patch_engine_jump(M3cSpriteJump, 0x24, sprite))

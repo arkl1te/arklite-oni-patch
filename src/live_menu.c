@@ -70,6 +70,14 @@
  *     0x501922, the value from 0x483df0 times 0.5) while it's open and puts it back at 0x501943,
  *     which then sets what it already is.
  *
+ * The F1 screen, in a network game, opens from here too (live_menu_help_request), not from the main
+ * loop's request flag gs+0x138: the main loop (0x4d488f) runs the screen while the flag is set and
+ * clears it only once it's closed (0x4d48b5), and the game runs on behind the screen, so every
+ * snapshot taken while it was up held the flag set. The first rollback after closing it put the flag
+ * back and the screen opened again: with a rollback every few frames, F1 couldn't close it (2026-11-21,
+ * a joiner's F1 screen stayed up 30 s from the start of a 3-player match). The flag is never set now,
+ * so no rewind can bring it back; the cheat-code hook goes on and off around it as the main loop does.
+ *
  * The F2 character menu (char_menu.c) is handled here too: its keys after every frame's update,
  * and utility input is skipped while it's open, so Esc closes it rather than pausing. */
 #include "arklite.h"
@@ -102,6 +110,9 @@
 #define ONcPauseMenu_SoundPauseCall 0x4d2d4a               /* init: call SSrSetPaused(1) */
 #define SSrSetPaused            ((void (ONI_FC *)(u32))0x514e60)
 #define ONcHelp_VolumeDownCall  0x501922
+#define ONrPauseScreen_Display  ((void (*)(void))0x5018c0)   /* the F1 screen, all of it */
+#define LIrInputEvent_CheatHook ((void (ONI_FC *)(void *))0x404df0)   /* ECX: the key-event hook */
+#define ONiCheatCode_Hook       ((void *)0x4f6110)   /* the cheat codes typed on the F1 screen */
 #define UIrPartSpec_Set         ((void (ONI_FC *)(void *))0x46aa90)
 /* The window manager's and the UI's globals: every address from here to the end is used by
  * their code alone (0x468000-0x47bfff): the cursor flag 0x5e96bc, the modal loop's draw hook
@@ -135,7 +146,7 @@ __declspec(dllimport) void * WINAPI GetForegroundWindow(void);
 __declspec(dllimport) u32  WINAPI GetWindowThreadProcessId(void *, u32 *);
 __declspec(dllimport) u32  WINAPI GetCurrentProcessId(void);
 
-static int g_open, g_pending;
+static int g_open, g_pending, g_help_pending;
 static struct { int pending; WMtDialogProc proc; u32 param[2]; u8 *who; } g_console;   /* text console page after the tick */
 static u8 *g_event_char;   /* the character whose console or trigger events are firing, or 0 */
 static u32 g_menu_level;
@@ -259,6 +270,20 @@ void live_menu_request(void)
 	if (!g_open) g_pending = 1;
 }
 
+/* net.c: F1 on this PC in a network game (see the top: never through gs+0x138) */
+void live_menu_help_request(void)
+{
+	if (!g_open) g_help_pending = 1;
+}
+
+/* The F1 screen as the main loop opens it (0x4d4899): the cheat-code hook on while it's up */
+static void run_help(void)
+{
+	LIrInputEvent_CheatHook(ONiCheatCode_Hook);
+	ONrPauseScreen_Display();
+	LIrInputEvent_CheatHook(0);
+}
+
 /* The text console page a script asked for inside the tick, as 0x504c30 opens it */
 static void run_console(void)
 {
@@ -349,11 +374,16 @@ static void main_loop_sound(void)
 	spin_particle_frame();
 	weapon_check_frame();
 	bench_frame();
-	if (net_dedicated_host()) g_pending = g_console.pending = 0;   /* a dedicated server shows no dialog: nobody would close it */
+	if (net_dedicated_host()) g_pending = g_console.pending = g_help_pending = 0;   /* a dedicated server shows no dialog: nobody would close it */
 	if (g_pending) {
-		g_pending = 0;
+		g_pending = g_help_pending = 0;   /* (Esc and F1 in one frame: the pause menu) */
 		g_menu_level = ONrLevel_GetCurrent();
 		if (level_running()) run_menu();
+	}
+	if (g_help_pending) {
+		g_help_pending = 0;
+		g_menu_level = ONrLevel_GetCurrent();
+		if (level_running() && !g_open && !char_menu_open() && !chat_blocking()) run_help();
 	}
 	if (g_console.pending) {
 		g_console.pending = 0;

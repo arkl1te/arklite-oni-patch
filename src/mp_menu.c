@@ -2046,8 +2046,13 @@ static int join_status(const Bookmark *b, u32 now, char *text, int spectate)
 		return 0;
 	}
 	if (!b->have_info && b->helper_knows > 0) {   /* the helper told the host: it knocks back (helper.c) */
-		str_cpy(text, TEXT_MAX, now - b->helped_at < HELPED_WAIT_MS ? "Reaching the host through the server list..."
-		                                                            : "Can't get through to that host from this network.");
+		int r = net_helper_reach_state(b->addr, b->port);   /* a strict NAT on the way: guessing, then the relay */
+		str_cpy(text, TEXT_MAX, r == REACH_GUESS ? "Reaching the host: guessing its port..." :
+		                        r == REACH_RELAY ? "Reaching the host through the relay..." :
+		                        r == REACH_FAILED ? "Can't get through to that host from this network." :
+		                        r == REACH_OK ? "Asking the server..." :   /* (through: its answer is on the way) */
+		                        r == REACH_DIRECT || now - b->helped_at < HELPED_WAIT_MS ? "Reaching the host through the server list..."
+		                                                                                 : "Can't get through to that host from this network.");
 		return 0;
 	}
 	if (!b->have_info) {
@@ -2277,6 +2282,11 @@ static void join_frame(void)
 			}
 		}
 	}
+
+	/* the selected server still silent though the helper knows it: guess its port, then the relay
+	 * (helper.c "Strict NATs"; only the selected one: a relay is a port on the helper) */
+	if (sel && sel->resolved == 1 && sel->helper_knows > 0 && (!sel->have_info || now - sel->last_reply >= NO_ANSWER_MS))
+		net_helper_reach(sel->addr, sel->port);
 
 	while (net_query_poll(&info)) {
 		Bookmark *b = 0;

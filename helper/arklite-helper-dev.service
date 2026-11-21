@@ -4,7 +4,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 -I /opt/arklite-helper-dev/arklite_helper.py --port 27781 --reports /var/lib/arklite-helper-dev/reports --by-commit
+# relays (strict NATs: helper.c): UDP 27790-27799 must be open in the Lightsail firewall; 10 GB a day for all relays (at most 30% of the plan in a month)
+ExecStart=/usr/bin/python3 -I /opt/arklite-helper-dev/arklite_helper.py --port 27781 --reports /var/lib/arklite-helper-dev/reports --by-commit --relay-ports 27790-27799 --relay-gb-per-day 10
 Restart=always
 RestartSec=2
 # its own throwaway user; on the disk it can change only its state folder (the problem reports)

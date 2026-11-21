@@ -490,8 +490,10 @@ static void drop(Copy *c, int deleteCopy)
 	c->texture = 0;
 }
 
+static void pictures_drop(void);
 static void drop_all(int deleteCopies)
 {
+	pictures_drop();
 	for (int i = 0; i < g_copyCount; i++) drop(&g_copies[i], deleteCopies);
 	g_copyCount = 0;
 }
@@ -591,6 +593,286 @@ static u32 copy_for(u8 *texture, float s, int area)
 	return c->copy;
 }
 
+/* ---- Background pictures ------------------------------------------------------------------------ *
+ *
+ * A menu's background is a TXMB, a picture in tiles of 256 x 256 (each a TXMP), drawn by WM's texture
+ * draw (0x469fc0), whose TXMB branch draws the tiles one by one (0x46a2dd); a level's splash picture the
+ * same way through M3rDraw_BigBitmap. Redrawn as pixel art (above), painted art looks hard and blocky.
+ * With Other > "Smooth scaled background pictures" the whole picture is put back together from its
+ * tiles and scaled up at once with FidelityFX Super Resolution 1's EASU (edge adaptive spatial
+ * upsampling: an edge-oriented Lanczos-like filter, clamped to the 2 x 2 texels around each pixel, so
+ * outlines stay sharp and smooth without halos), and each tile's copy is cut from it, so tiles meet
+ * without seams. Colours are premultiplied by alpha while filtered. EASU is ported from AMD's
+ * FidelityFX FSR 1 (ffx_fsr1.h), Copyright (c) 2021 Advanced Micro Devices, Inc., MIT license:
+ * src/LICENSE-fsr1.txt. */
+#define TXMB_WIDTH(b)   (*(u16 *)((b) + 0x08))
+#define TXMB_HEIGHT(b)  (*(u16 *)((b) + 0x0a))
+#define TXMB_ACROSS(b)  (*(u16 *)((b) + 0x10))
+#define TXMB_DOWN(b)    (*(u16 *)((b) + 0x12))
+#define TXMB_TILE(b, i) (((u8 **)((b) + 0x18))[i])
+#define TILE_SIDE       256
+#define TILES_MAX       64
+
+typedef struct { u8 *tile, *picture; u16 x, y; } PictureTile;
+static PictureTile g_tiles[128];
+static int g_tileCount, g_tileNext;
+static struct { u8 *picture; float scale; int w, h; u8 *pixels; } g_pic;   /* the last picture scaled up, RGBA */
+
+static void pictures_drop(void)
+{
+	if (g_pic.pixels) VirtualFree(g_pic.pixels, 0, 0x8000);
+	g_pic.pixels = 0;
+	g_pic.picture = 0;
+	g_tileCount = g_tileNext = 0;
+}
+
+/* A tile of a picture is being drawn (WM's tile loop, the splash): remember where it belongs */
+void smooth_picture_tile(u8 *picture, u8 *tile)
+{
+	u32 n;
+	PictureTile *t = 0;
+
+	if (!picture || !tile) return;
+	for (int i = 0; i < g_tileCount; i++)
+		if (g_tiles[i].tile == tile) {
+			if (g_tiles[i].picture == picture) return;
+			t = &g_tiles[i];
+			break;
+		}
+	n = (u32)TXMB_ACROSS(picture) * TXMB_DOWN(picture);
+	for (u32 k = 0; k < n && k < TILES_MAX; k++) {
+		if (TXMB_TILE(picture, k) != tile) continue;
+		if (!t) {
+			if (g_tileCount < (int)(sizeof g_tiles / sizeof g_tiles[0])) t = &g_tiles[g_tileCount++];
+			else { t = &g_tiles[g_tileNext]; g_tileNext = (g_tileNext + 1) % g_tileCount; }
+		}
+		t->tile = tile;
+		t->picture = picture;
+		t->x = (u16)(k % TXMB_ACROSS(picture));
+		t->y = (u16)(k / TXMB_ACROSS(picture));
+		return;
+	}
+}
+
+/* Every tile of a picture about to be drawn (the splash) */
+void smooth_picture(u8 *picture)
+{
+	u32 n = picture ? (u32)TXMB_ACROSS(picture) * TXMB_DOWN(picture) : 0;
+	for (u32 k = 0; k < n && k < TILES_MAX; k++) smooth_picture_tile(picture, TXMB_TILE(picture, k));
+}
+
+static int floor_f(float v) { int i = (int)v; return (float)i > v ? i - 1 : i; }
+static float clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
+
+/* EASU's direction and length from one of the four texels around the pixel (FsrEasuSetF) */
+static void easu_set(float *dx, float *dy, float *len, float w, float lA, float lB, float lC, float lD, float lE)
+{
+	float dc = lD - lC, cb = lC - lB, ec = lE - lC, ca = lC - lA, lenX, lenY, dX = lD - lB, dY = lE - lA;
+	lenX = dc < 0 ? -dc : dc;
+	if ((cb < 0 ? -cb : cb) > lenX) lenX = cb < 0 ? -cb : cb;
+	lenX = 1.0f / (lenX > 1e-8f ? lenX : 1e-8f);
+	*dx += dX * w;
+	lenX = clamp01((dX < 0 ? -dX : dX) * lenX);
+	*len += lenX * lenX * w;
+	lenY = ec < 0 ? -ec : ec;
+	if ((ca < 0 ? -ca : ca) > lenY) lenY = ca < 0 ? -ca : ca;
+	lenY = 1.0f / (lenY > 1e-8f ? lenY : 1e-8f);
+	*dy += dY * w;
+	lenY = clamp01((dY < 0 ? -dY : dY) * lenY);
+	*len += lenY * lenY * w;
+}
+
+/* src (sw x sh RGBA) scaled to dst (dw x dh) with EASU, clamped at the picture's edges; 0 if out of memory */
+static int easu(const u8 *src, int sw, int sh, u8 *dst, int dw, int dh)
+{
+	static const signed char tap[12][2] = { {0,-1}, {1,-1}, {-1,0}, {0,0}, {1,0}, {2,0}, {-1,1}, {0,1}, {1,1}, {2,1}, {0,2}, {1,2} };
+	enum { B, C, E, F, G, H, I, J, K, L, N, O };
+	u32 n = (u32)sw * sh;
+	float *pm = VirtualAlloc(0, n * 5 * sizeof(float), 0x3000, 4), *lu, sx = (float)sw / dw, sy = (float)sh / dh;
+
+	if (!pm) return 0;
+	lu = pm + n * 4;
+	for (u32 i = 0; i < n; i++) {   /* premultiplied, and EASU's luma (B / 2 + R / 2 + G) */
+		float a = src[i * 4 + 3] / 255.0f;
+		for (int c = 0; c < 3; c++) pm[i * 4 + c] = src[i * 4 + c] / 255.0f * a;
+		pm[i * 4 + 3] = a;
+		lu[i] = pm[i * 4 + 2] * 0.5f + (pm[i * 4] * 0.5f + pm[i * 4 + 1]);
+	}
+	for (int oy = 0; oy < dh; oy++) {
+		float py = (oy + 0.5f) * sy - 0.5f, ty;
+		int fy = floor_f(py);
+		ty = py - fy;
+		for (int ox = 0; ox < dw; ox++) {
+			float px = (ox + 0.5f) * sx - 0.5f, tx, l[12], dx = 0, dy = 0, len = 0, d2, stretch, l2x, l2y, lob, clp;
+			float acc[4] = { 0, 0, 0, 0 }, aw = 0, mn[4], mx[4];
+			const float *t[12];
+			int fx = floor_f(px);
+			tx = px - fx;
+			for (int k = 0; k < 12; k++) {
+				int x = fx + tap[k][0], y = fy + tap[k][1];
+				x = x < 0 ? 0 : x >= sw ? sw - 1 : x;
+				y = y < 0 ? 0 : y >= sh ? sh - 1 : y;
+				t[k] = pm + ((u32)y * sw + x) * 4;
+				l[k] = lu[(u32)y * sw + x];
+			}
+			easu_set(&dx, &dy, &len, (1 - tx) * (1 - ty), l[B], l[E], l[F], l[G], l[J]);
+			easu_set(&dx, &dy, &len, tx * (1 - ty), l[C], l[F], l[G], l[H], l[K]);
+			easu_set(&dx, &dy, &len, (1 - tx) * ty, l[F], l[I], l[J], l[K], l[N]);
+			easu_set(&dx, &dy, &len, tx * ty, l[G], l[J], l[K], l[L], l[O]);
+			d2 = dx * dx + dy * dy;
+			if (d2 < 1.0f / 32768.0f) { dx = 1.0f; d2 = 1.0f; }   /* no direction: the dir stays x */
+			else { float q; __asm__("fsqrt" : "=t"(q) : "0"(d2)); dx /= q; dy /= q; }
+			len *= 0.5f;
+			len *= len;
+			{
+				float ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+				stretch = (dx * dx + dy * dy) / (ax > ay ? ax : ay);
+			}
+			l2x = 1.0f + (stretch - 1.0f) * len;
+			l2y = 1.0f - 0.5f * len;
+			lob = 0.5f + ((1.0f / 4.0f - 0.04f) - 0.5f) * len;
+			clp = 1.0f / lob;
+			for (int k = 0; k < 12; k++) {
+				float offx = tap[k][0] - tx, offy = tap[k][1] - ty, vx, vy, dd, wA, wB, w;
+				vx = (offx * dx + offy * dy) * l2x;
+				vy = (offx * -dy + offy * dx) * l2y;
+				dd = vx * vx + vy * vy;
+				if (dd > clp) dd = clp;
+				wB = 2.0f / 5.0f * dd - 1.0f;
+				wA = lob * dd - 1.0f;
+				wB *= wB;
+				wA *= wA;
+				wB = 25.0f / 16.0f * wB - (25.0f / 16.0f - 1.0f);
+				w = wB * wA;
+				for (int c = 0; c < 4; c++) acc[c] += t[k][c] * w;
+				aw += w;
+			}
+			for (int c = 0; c < 4; c++) {   /* no ringing: within the 2 x 2 texels around */
+				float a = t[F][c], b = t[G][c], cc = t[J][c], d = t[K][c];
+				mn[c] = a < b ? a : b; mn[c] = mn[c] < cc ? mn[c] : cc; mn[c] = mn[c] < d ? mn[c] : d;
+				mx[c] = a > b ? a : b; mx[c] = mx[c] > cc ? mx[c] : cc; mx[c] = mx[c] > d ? mx[c] : d;
+				acc[c] = aw != 0.0f ? acc[c] / aw : t[F][c];
+				acc[c] = acc[c] < mn[c] ? mn[c] : acc[c] > mx[c] ? mx[c] : acc[c];
+			}
+			{
+				u8 *o = dst + ((u32)oy * dw + ox) * 4;
+				float a = acc[3];
+				for (int c = 0; c < 3; c++) o[c] = to_byte(a > 0.0f ? clamp01(acc[c] / a) : 0.0f);
+				o[3] = to_byte(a);
+			}
+		}
+	}
+	VirtualFree(pm, 0, 0x8000);
+	return 1;
+}
+
+/* g_pic: picture scaled by s, put together from its tiles; 0 when a tile isn't uploaded yet (try again later) */
+static int picture_ready(u8 *picture, float s)
+{
+	int w = TXMB_WIDTH(picture), h = TXMB_HEIGHT(picture), across = TXMB_ACROSS(picture), down = TXMB_DOWN(picture);
+	int dw = (int)(w * s + 0.5f), dh = (int)(h * s + 0.5f), ok = 1;
+	u8 *src, *tile, *out;
+
+	if (g_pic.pixels && g_pic.picture == picture && g_pic.scale == s) return 1;
+	if (w < 1 || h < 1 || across < 1 || down < 1 || across * down > TILES_MAX || dw > cMaxSide * 2 || dh > cMaxSide * 2) return 0;
+	for (int k = 0; k < across * down; k++) {
+		u8 *t = TXMB_TILE(picture, k);
+		if (!t || !TXMP_GLNAME(t) || TXMP_DIRTY(t)) return 0;
+	}
+	src = VirtualAlloc(0, (u32)w * h * 4 + TILE_SIDE * TILE_SIDE * 4, 0x3000, 4);
+	if (!src) return 0;
+	tile = src + (u32)w * h * 4;
+	for (int i = 0; i < 32 && gl.GetError() != GL_NO_ERROR; i++) {}
+	pixel_store_default();
+	for (int k = 0; k < across * down && ok; k++) {
+		int gw = 0, gh = 0, x0 = k % across * TILE_SIDE, y0 = k / across * TILE_SIDE;
+		bind_unit0(TXMP_GLNAME(TXMB_TILE(picture, k)));
+		gl.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &gw);
+		gl.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &gh);
+		if (gw < 1 || gh < 1 || gw > TILE_SIDE || gh > TILE_SIDE) { ok = 0; break; }
+		gl.GetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, tile);
+		if (gl.GetError() != GL_NO_ERROR) { ok = 0; break; }
+		for (int y = 0; y < gh && y0 + y < h; y++)
+			for (int x = 0; x < gw && x0 + x < w; x++)
+				((u32 *)src)[(u32)(y0 + y) * w + x0 + x] = ((u32 *)tile)[(u32)y * gw + x];
+	}
+	pixel_store_restore();
+	out = ok ? VirtualAlloc(0, (u32)dw * dh * 4, 0x3000, 4) : 0;
+	if (out && !easu(src, w, h, out, dw, dh)) { VirtualFree(out, 0, 0x8000); out = 0; }
+	VirtualFree(src, 0, 0x8000);
+	if (!out) {
+		if (ok) log_msg("hud smooth: picture %dx%d not scaled to %d%% (memory)", w, h, (int)(s * 100.0f + 0.5f));
+		return 0;
+	}
+	if (g_pic.pixels) VirtualFree(g_pic.pixels, 0, 0x8000);
+	g_pic.pixels = out;
+	g_pic.picture = picture;
+	g_pic.scale = s;
+	g_pic.w = dw;
+	g_pic.h = dh;
+	return 1;
+}
+
+/* The copy of a picture's tile at scale s, cut from the picture scaled up whole; 0 if it can't be made now */
+static u32 picture_copy_for(u8 *texture, float s)
+{
+	PictureTile *t = 0;
+	Copy *c = 0;
+	int dw = (int)(TXMP_WIDTH(texture) * s + 0.5f), dh = (int)(TXMP_HEIGHT(texture) * s + 0.5f), x0, y0, clampU, clampV;
+	u8 *buf;
+	u32 copy = 0;
+
+	for (int i = 0; i < g_tileCount && !t; i++)
+		if (g_tiles[i].tile == texture) t = &g_tiles[i];
+	if (!t) return 0;
+	for (int i = 0; i < g_copyCount; i++)
+		if (g_copies[i].texture == texture && g_copies[i].scale == s && g_copies[i].area == SMOOTH_PICTURE) { c = &g_copies[i]; break; }
+	if (c && c->name == TXMP_GLNAME(texture) && c->flags == TXMP_FLAGS(texture) &&
+	    c->width == TXMP_WIDTH(texture) && c->height == TXMP_HEIGHT(texture))
+		return c->copy;
+	if (dw < 1 || dh < 1 || dw > cMaxSide || dh > cMaxSide || !picture_ready(t->picture, s)) return 0;
+	buf = VirtualAlloc(0, (u32)dw * dh * 4, 0x3000, 4);
+	if (!buf) return 0;
+	x0 = (int)(t->x * TILE_SIDE * s + 0.5f);
+	y0 = (int)(t->y * TILE_SIDE * s + 0.5f);
+	for (int y = 0; y < dh; y++) {   /* (a tile's texels past the picture: its edge, as clamping gives) */
+		int sy = y0 + y >= g_pic.h ? g_pic.h - 1 : y0 + y;
+		for (int x = 0; x < dw; x++) {
+			int sx = x0 + x >= g_pic.w ? g_pic.w - 1 : x0 + x;
+			((u32 *)buf)[(u32)y * dw + x] = ((u32 *)g_pic.pixels)[(u32)sy * g_pic.w + sx];
+		}
+	}
+	clampU = (TXMP_FLAGS(texture) & 0x4) != 0;
+	clampV = (TXMP_FLAGS(texture) & 0x8) != 0;
+	for (int i = 0; i < 32 && gl.GetError() != GL_NO_ERROR; i++) {}
+	pixel_store_default();
+	gl.GenTextures(1, &copy);
+	bind_unit0(copy);
+	gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, clampU ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+	gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, clampV ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+	gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, dw, dh, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+	if (gl.GetError() != GL_NO_ERROR) { gl.DeleteTextures(1, &copy); copy = 0; }
+	pixel_store_restore();
+	VirtualFree(buf, 0, 0x8000);
+	if (!copy) return 0;
+	if (c) drop(c, 1);
+	for (int i = 0; i < g_copyCount && !c; i++)
+		if (!g_copies[i].texture) c = &g_copies[i];
+	if (!c && g_copyCount < (int)(sizeof g_copies / sizeof g_copies[0])) c = &g_copies[g_copyCount++];
+	if (!c) { c = &g_copies[g_nextEvict]; g_nextEvict = (g_nextEvict + 1) % g_copyCount; drop(c, 1); }
+	c->texture = texture;
+	c->name = TXMP_GLNAME(texture);
+	c->flags = TXMP_FLAGS(texture);
+	c->width = TXMP_WIDTH(texture);
+	c->height = TXMP_HEIGHT(texture);
+	c->scale = s;
+	c->area = SMOOTH_PICTURE;
+	c->copy = copy;
+	return copy;
+}
+
 /* ---- Uploads ---------------------------------------------------------------------------------- */
 
 /* Oni writes into some textures as it goes (the font's glyph cache, as text is drawn) and uploads
@@ -668,14 +950,15 @@ void hud_smooth_frame(void)
 
 u8 *hud_smooth_swap(float s, u32 *saved) { return smooth_swap(s, SMOOTH_LANCZOS, saved); }
 
-/* The menus' (menu_scale.c): Area or Redraw */
+/* The menus' (menu_scale.c): Area or Redraw, a background picture's tiles smoothed whole */
 u8 *smooth_swap(float s, int area, u32 *saved)
 {
 	u8 *texture = M3gDrawState ? M3gDrawState[4] : 0;
 	u32 copy;
 
 	if (!texture || !gl.ok || !g_context || !TXMP_GLNAME(texture) || TXMP_DIRTY(texture)) return 0;
-	if (!(copy = copy_for(texture, s, area))) return 0;
+	copy = area != SMOOTH_LANCZOS && menu_smooth_pictures() ? picture_copy_for(texture, s) : 0;   /* a background's tile */
+	if (!copy && !(copy = copy_for(texture, s, area))) return 0;
 	*saved = TXMP_GLNAME(texture);
 	TXMP_GLNAME(texture) = copy;
 	GLgBound = cNotBound;

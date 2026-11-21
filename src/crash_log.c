@@ -36,6 +36,64 @@ static void log_stack(u32 esp)
 	}
 }
 
+/* A fault outside those three: which module it's in, from the loader's list (read without its
+ * lock, which the crash may hold), else what the memory is. 2026-11-21, a Linux player's crash
+ * at 7bcda6b0 logged "?+0": none of Wine's DLLs had that address at its preferred base. Every
+ * pointer is checked readable first, so a broken list can't fault in here */
+typedef struct { u32 base, alloc, alloc_protect, size, state, protect, type; } MBI;
+__declspec(dllimport) u32 WINAPI VirtualQuery(const void *, MBI *, u32);
+
+static int readable(u32 a, u32 n)
+{
+	MBI m;
+	if (!a || !VirtualQuery((const void *)a, &m, sizeof m) || m.state != 0x1000 /* MEM_COMMIT */) return 0;
+	if ((m.protect & 0x101) || !(m.protect & 0xee)) return 0;   /* no access, guard; any readable kind */
+	return a + n >= a && a + n <= m.base + m.size;
+}
+
+static void where(u32 a, char *out, u32 size)
+{
+	u8 *peb, *head, *e;
+	u32 count = 0;
+	MBI m;
+
+	__asm__ volatile("movl %%fs:0x30, %0" : "=r"(peb));
+	head = readable((u32)peb + 0x0c, 4) && readable(*(u32 *)(peb + 0x0c) + 0x0c, 8) ? *(u8 **)(peb + 0x0c) + 0x0c : 0;
+	for (e = head ? *(u8 **)head : 0; e && e != head && count < 512 && readable((u32)e, 0x34); e = *(u8 **)e, count++) {
+		u32 base = *(u32 *)(e + 0x18), len = *(u32 *)(e + 0x20), blen = *(const u16 *)(e + 0x2c) / 2;
+		const u16 *name = *(const u16 **)(e + 0x30);
+		char n[64];
+		u32 i;
+		if (a < base || a - base >= len) continue;
+		if (!name || !readable((u32)name, blen * 2)) blen = 0;
+		for (i = 0; i < blen && i < sizeof n - 1; i++) n[i] = name[i] < 0x80 ? (char)name[i] : '?';
+		n[i] = 0;
+		fmt(out, "%s+%x (loaded at %08x, %u KB)", i ? n : "a module without a name", a - base, base, len >> 10);
+		return;
+	}
+	if (!VirtualQuery((const void *)a, &m, sizeof m) || m.state != 0x1000) {
+		str_cpy(out, size, "no module: memory that isn't committed");
+		return;
+	}
+	if (m.type == 0x1000000 && readable(m.alloc, 0x40) && *(const u16 *)m.alloc == 0x5a4d) {   /* MEM_IMAGE, "MZ" */
+		u32 pe = m.alloc + *(const u32 *)(m.alloc + 0x3c), exp, nm;
+		if (readable(pe, 0x80) && (exp = *(const u32 *)(pe + 0x78)) && readable(m.alloc + exp, 0x10) &&
+		    (nm = *(const u32 *)(m.alloc + exp + 0x0c)) && readable(m.alloc + nm, 1)) {
+			char n[64];
+			u32 i;
+			for (i = 0; i < sizeof n - 1 && readable(m.alloc + nm + i, 1) && ((const char *)m.alloc)[nm + i]; i++)
+				n[i] = ((const char *)m.alloc)[nm + i];
+			n[i] = 0;
+			fmt(out, "%s+%x (an image at %08x the loader doesn't list)", n, a - m.alloc, m.alloc);
+			return;
+		}
+		fmt(out, "an image at %08x without an export name, +%x", m.alloc, a - m.alloc);
+		return;
+	}
+	fmt(out, "no module: %s memory, allocated at %08x, protection %x", m.type == 0x40000 ? "mapped" : m.type == 0x20000 ? "private" :
+	    "other", m.alloc, m.protect);
+}
+
 static int g_faults;
 static u32 g_last_at, g_last_ms;
 
@@ -54,6 +112,11 @@ static long WINAPI fault_handler(u32 **info)
 	g_faults++;
 	log_msg("FAULT %08x at %08x (%s+%x), %s %08x", code, rec[3], m ? m->name : "?",
 	        m ? rec[3] - m->base : 0, rec[5] ? "write" : "read", rec[4] > 1 ? rec[6] : 0);
+	if (!m) {
+		char in[160];
+		where(rec[3], in, sizeof in);
+		log_msg("  in %s", in);
+	}
 	log_msg("  eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x esp=%08x",
 	        R(0xb0), R(0xa4), R(0xac), R(0xa8), R(0xa0), R(0x9c), R(0xb4), R(0xc4));
 	{   /* what heap_check.c's journal knows of the small blocks the registers point into */

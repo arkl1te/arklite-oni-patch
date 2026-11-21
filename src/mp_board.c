@@ -32,6 +32,16 @@
  * (/spectate), a Spectator list with Ping and Chat (no score); then the result once the match is
  * over. This PC's player in white, the others orange.
  *
+ * Move List (2026-11-21, user): in a network game the Diary tab is "Move List" and shows every move
+ * of the character this PC's player plays now (chat.c chat_move_rows, the moves /moves knows, the
+ * game's own unnamed ones too): a row per move, its input on the left and its name on the right, the
+ * situation it needs as a short gray tag after the input ("P (running)"), each situation's moves
+ * apart from the others by half a row (user, 2026-11-21: a heading line each took too much room);
+ * the input in the chat's notation,
+ * P punch, K kick, Crouch, Jump and Action each in a color of its own and the directions white
+ * (MOVE_MARK_*), the joining signs in gray. Pages turn with Previous / Next (the stock buttons, the
+ * Diary's own pages left alone) and the wheel; the sub area under it says what the colors mean.
+ *
  * A vote (net.c "Votes"): while one is on, or its result for a moment, the stock sub area (111,
  * with its outline 120; hidden on the Scoreboard otherwise) shows it in two lines, and Yes / No
  * buttons (copies of the stock Previous, 130x40) stand where Previous and Next are on the stock
@@ -53,6 +63,8 @@ void *memcpy(void *, const void *, unsigned);
 #define ONgHelpPage             (*(u32 *)0x5ed0f8)
 #define ONgHelpObjectives       (*(void **)(0x5ed0f8 + 0x10))
 #define ONgObjectiveCount       (*(short *)0x5ecfb0)
+#define WMrWindow_SetEnabled    ((u8 (ONI_FC *)(WMtWindow *, u32))0x475580)   /* DL: enabled */
+#define HELP_PAGE_DIARY         4
 
 #define WMcMessage_Destroy      0x13
 #define WMcMessage_Paint        0x2b
@@ -136,8 +148,8 @@ static void text_at(const char *s, int x, int y, int align, u32 color, int width
 	DCrDrawText(g_dc, fit, 0, point);
 }
 
-/* s wrapped to the area's width; returns the lines drawn (or that would be, with draw 0) */
-static int text_wrapped(const char *s, int y, u32 color, int draw)
+/* s wrapped to width from x, rows of row_h; returns the lines drawn (or that would be, with draw 0) */
+static int wrapped(const char *s, int x, int y, int width, int row_h, u32 color, int draw)
 {
 	char line[128];
 	int lines = 0;
@@ -147,18 +159,26 @@ static int text_wrapped(const char *s, int y, u32 color, int draw)
 		while (s[n] && n < (int)sizeof line - 1) {
 			line[n] = s[n];
 			line[n + 1] = 0;
-			if (ui_text_width(line) > AREA_W) break;
+			if (ui_text_width(line) > width) break;
 			if (s[n] == ' ') cut = n;
 			n++;
 		}
 		if (s[n] && n < (int)sizeof line - 1 && cut) n = cut;   /* back to the last space */
+		if (!n) n = 1;   /* (one character wider than the column: it goes alone) */
 		line[n] = 0;
-		if (draw) text_at(line, 0, y + lines * ROW_H, UI_LEFT, UI_ORANGE, AREA_W);
+		if (draw) text_at(line, x, y + lines * row_h, UI_LEFT, color, width);
 		lines++;
 		s += n;
 		while (*s == ' ') s++;
 	}
 	return lines;
+}
+
+/* s wrapped to the area's width; returns the lines drawn (or that would be, with draw 0) */
+static int text_wrapped(const char *s, int y, u32 color, int draw)
+{
+	(void)color;
+	return wrapped(s, 0, y, AREA_W, ROW_H, UI_ORANGE, draw);
 }
 
 /* The limits' row: the time left (the lobby: the time limit) on the left, the score limit on the right */
@@ -176,6 +196,8 @@ static void draw_limits(const NetHud *h)
 		else fmt(line, "Time limit: %d min", h->time_limit);
 	} else if ((left = players_time_left()) < 0) {
 		str_cpy(line, sizeof line, "Time left: no limit");
+	} else if (players_sudden_tick() && !h->over) {   /* (players.c "Score") */
+		str_cpy(line, sizeof line, "Sudden death");
 	} else {
 		fmt(line, "Time left: %d:%02d", (left + 59) / 60 / 60, (left + 59) / 60 % 60);
 	}
@@ -335,6 +357,207 @@ static void draw_goal(void)
 	text_wrapped(goal, y, UI_ORANGE, 1);
 }
 
+/* ---- The Move List (see the top) -------------------------------------------------------------- */
+
+#define MOVE_LIST_MAX   160
+#define MOVE_ROW_H      16
+#define MOVE_TITLE_H    22
+#define MOVE_GAP        12        /* between the input and the name */
+#define MOVE_KEYS_MAX   150       /* the input column at most this wide: wider inputs push their name a line down */
+#define MOVE_GRAY       0xffa0a0a0u
+static MoveListRow g_move_rows_buf[MOVE_LIST_MAX];
+static int g_move_order[MOVE_LIST_MAX];
+static int g_move_page, g_move_pages = 1;
+
+static int moves_shown(void) { return !g_board && ONgHelpPage == HELP_PAGE_DIARY && board_wanted(); }
+
+static u32 mark_color(int m)
+{
+	switch (m) {
+	case MOVE_MARK_PUNCH: return 0xffff5a50u;    /* red */
+	case MOVE_MARK_KICK: return 0xff4ea8ffu;     /* blue */
+	case MOVE_MARK_DIR: return WHITE;
+	case MOVE_MARK_CROUCH: return 0xffffd23cu;   /* yellow */
+	case MOVE_MARK_JUMP: return 0xff5ee07au;     /* green */
+	case MOVE_MARK_ACTION: return 0xffc88cffu;   /* violet */
+	default: return MOVE_GRAY;                   /* "+", ",", "let go"'s company, "(dash)"... */
+	}
+}
+
+static int is_mark(char c) { return (u8)c >= MOVE_MARK_PUNCH && (u8)c <= MOVE_MARK_PLAIN; }
+
+/* A marked line (MOVE_MARK_* runs): its width, drawn at x, y when draw */
+static int marked(const char *s, int x, int y, int draw)
+{
+	char piece[96];
+	int w = 0, cur = MOVE_MARK_PLAIN;
+	while (*s) {
+		int n = 0;
+		if (is_mark(*s)) { cur = (u8)*s++; continue; }
+		while (s[n] && !is_mark(s[n]) && n < (int)sizeof piece - 1) piece[n] = s[n], n++;
+		piece[n] = 0;
+		s += n;
+		if (draw) text_at(piece, x + w, y, UI_LEFT, mark_color(cur), AREA_W);
+		w += ui_text_width(piece);
+	}
+	return w;
+}
+
+static int same(const char *a, const char *b)
+{
+	while (*a && *a == *b) a++, b++;
+	return *a == *b;
+}
+
+/* A situation's short tag (moves_table.h's words before the ": "), a row's input then "P (running)" */
+static const char *situation_tag(const char *s)
+{
+	static const char *const tags[][2] = {
+		{ "Running", "running" }, { "Running backwards", "back running" },
+		{ "Sidestepping left", "left sidestep" }, { "Sidestepping right", "right sidestep" },
+		{ "Crouched", "crouched" }, { "In the air", "air" }, { "On the ground", "ground" },
+		{ "Holding a rifle", "rifle" }, { "Facing an opponent, up close", "up close" },
+		{ "Behind an opponent", "behind" }, { "Running into an opponent", "running into" },
+		{ "Running into an opponent's back", "running into back" },
+	};
+	for (u32 i = 0; i < sizeof tags / sizeof *tags; i++) if (same(s, tags[i][0])) return tags[i][1];
+	return s;   /* (a situation a newer table has: as it is) */
+}
+
+/* The row's input with its situation's tag, marked */
+static void row_keys(char *d, int size, const MoveListRow *r)
+{
+	str_cpy(d, (unsigned)size, r->keys);
+	{   /* "Jump, Crouch in the air": the air as a tag too, "(air)" */
+		int n = (int)str_len(d);
+		if (n > 11 && same(d + n - 11, " in the air")) str_cpy(d + n - 11, (unsigned)(size - n + 11), " (air)");
+	}
+	if (r->situation[0] && str_len(d) + str_len(r->situation) + 5 < (unsigned)size) {
+		int n = (int)str_len(d);
+		d[n++] = MOVE_MARK_PLAIN;
+		d[n] = 0;
+		str_cpy(d + n, (unsigned)(size - n), " (");
+		str_cpy(d + str_len(d), (unsigned)(size - str_len(d)), situation_tag(r->situation));
+		str_cpy(d + str_len(d), (unsigned)(size - str_len(d)), ")");
+	}
+}
+
+/* A row's height: its input's line (and one more when the input is wider than the column), its name's
+ * and note's lines in the name column */
+static int move_row_height(const MoveListRow *r, int kw, int nw)
+{
+	char keys[160];
+	int lines;
+	row_keys(keys, sizeof keys, r);
+	lines = (marked(keys, 0, 0, 0) > kw) + (r->name[0] ? wrapped(r->name, 0, 0, nw, MOVE_ROW_H, 0, 0) : 0) +
+	        (r->note[0] ? wrapped(r->note, 0, 0, nw, MOVE_ROW_H, 0, 0) : 0);
+	return (lines > 1 ? lines : 1) * MOVE_ROW_H;
+}
+
+/* The page g_move_page of this PC's player's character's moves; counts the pages (g_move_pages) */
+static void draw_moves(void)
+{
+	char title[128], line[48];
+	int n = chat_move_rows(g_move_rows_buf, MOVE_LIST_MAX, title, sizeof title), k = 0, kw = 0, nx, nw, avail, page = 0, used = 0;
+	const char *sit = "";
+
+	if (n <= 0) {
+		text_wrapped(n == -1 ? "You have no character right now." : n == -2 ? "Can't tell which moves your character has." :
+		             "No hand-to-hand moves.", 0, UI_ORANGE, 1);
+		g_move_page = 0;
+		g_move_pages = 1;
+		return;
+	}
+	/* the moves any time first, then each situation's (moves.md's order otherwise) */
+	for (int pass = 0; pass < 2; pass++)
+		for (int i = 0; i < n; i++)
+			if ((g_move_rows_buf[i].situation[0] != 0) == pass) g_move_order[k++] = i;
+	for (int i = 0; i < n; i++) {
+		char keys[160];
+		int w;
+		row_keys(keys, sizeof keys, &g_move_rows_buf[i]);
+		w = marked(keys, 0, 0, 0);
+		if (w > kw) kw = w;
+	}
+	if (kw > MOVE_KEYS_MAX) kw = MOVE_KEYS_MAX;
+	nx = kw + MOVE_GAP;
+	nw = AREA_W - nx;
+	avail = AREA_H - MOVE_TITLE_H - MOVE_ROW_H;   /* (the page count's row at the bottom) */
+	text_at(title, 0, 0, UI_LEFT, WHITE, AREA_W);
+	for (int o = 0; o < n; o++) {
+		MoveListRow *r = &g_move_rows_buf[g_move_order[o]];
+		char keys[160];
+		int gap, wide, lines, h;
+		row_keys(keys, sizeof keys, r);
+		gap = o && !same(r->situation, sit) ? MOVE_ROW_H / 2 : 0;   /* another situation: half a row apart */
+		wide = marked(keys, 0, 0, 0) > kw;
+		lines = wide + (r->name[0] ? wrapped(r->name, 0, 0, nw, MOVE_ROW_H, 0, 0) : 0) +
+		        (r->note[0] ? wrapped(r->note, 0, 0, nw, MOVE_ROW_H, 0, 0) : 0);
+		h = (lines > 1 ? lines : 1) * MOVE_ROW_H;
+		if (o == 0 || gap) {   /* a situation's first move: its moves stay on one page when they fit on one */
+			int group = 0;
+			for (int q = o; q < n && same(g_move_rows_buf[g_move_order[q]].situation, r->situation); q++)
+				group += move_row_height(&g_move_rows_buf[g_move_order[q]], kw, nw);
+			if (used && used + gap + group > avail && group <= avail) page++, used = 0;
+		}
+		if (used && used + gap + h > avail) page++, used = 0;
+		else used += used ? gap : 0;   /* (no gap at a page's top) */
+		if (page == g_move_page) {
+			int y = MOVE_TITLE_H + used, ny;
+			marked(keys, 0, y, 1);
+			ny = y + wide * MOVE_ROW_H;
+			if (r->name[0]) ny += wrapped(r->name, nx, ny, nw, MOVE_ROW_H, UI_ORANGE, 1) * MOVE_ROW_H;
+			if (r->note[0]) wrapped(r->note, nx, ny, nw, MOVE_ROW_H, MOVE_GRAY, 1);
+		}
+		used += h;
+		sit = r->situation;
+	}
+	g_move_pages = page + 1;
+	if (g_move_page >= g_move_pages) g_move_page = g_move_pages - 1;   /* (another character, fewer pages: the next draw) */
+	if (g_move_pages > 1) {
+		fmt(line, "Page %d of %d", g_move_page + 1, g_move_pages);
+		text_at(line, AREA_W, AREA_H - MOVE_ROW_H, UI_RIGHT, UI_BLUE, AREA_W);
+	}
+}
+
+/* Under it, in the sub area (310x60): what the colors mean */
+static void draw_moves_legend(void)
+{
+	static const struct { u8 mark; u32 sym; const char *key, *what; } keys[] = {
+		{ MOVE_MARK_PUNCH, 0, "P", " punch" }, { MOVE_MARK_KICK, 0, "K", " kick" }, { MOVE_MARK_CROUCH, 0, "Crouch", "" },
+		{ MOVE_MARK_JUMP, 0, "Jump", "" }, { MOVE_MARK_ACTION, 0, "Action", "" },
+		{ MOVE_MARK_DIR, 0x2191, "Fwd", " forward" }, { MOVE_MARK_DIR, 0x2193, "Back", " back" },
+		{ MOVE_MARK_DIR, 0x2190, "Left", " left" }, { MOVE_MARK_DIR, 0x2192, "Right", " right" },
+	};
+	char line[2][160];
+	int n[2] = { 0, 0 };
+	for (u32 i = 0; i < sizeof keys / sizeof *keys; i++) {
+		int l = keys[i].sym != 0;
+		char *d = line[l];
+		char two[2];
+		int c;
+		if (n[l]) d[n[l]++] = MOVE_MARK_PLAIN, d[n[l]++] = ' ', d[n[l]++] = ' ', d[n[l]++] = ' ';
+		d[n[l]++] = (char)keys[i].mark;
+		if (keys[i].sym && (c = text_put(two, keys[i].sym)) > 0) for (int j = 0; j < c; j++) d[n[l]++] = two[j];
+		else for (const char *t = keys[i].key; *t; t++) d[n[l]++] = *t;
+		d[n[l]++] = MOVE_MARK_PLAIN;
+		for (const char *t = keys[i].what; *t; t++) d[n[l]++] = *t;
+	}
+	line[0][n[0]] = 0;
+	line[1][n[1]] = 0;
+	marked(line[0], 0, 3, 1);
+	marked(line[1], 0, 21, 1);
+	marked("a+b: together   a, b: one after the other", 0, 39, 1);   /* (gray, as the signs in the rows) */
+}
+
+/* Previous / Next: enabled as the pages allow (every paint) */
+static void moves_parts(WMtWindow *dialog)
+{
+	WMtWindow *prev = WMrDialog_GetItemByID(dialog, ID_MAIN_PREV), *next = WMrDialog_GetItemByID(dialog, ID_MAIN_NEXT);
+	if (prev) WMrWindow_SetEnabled(prev, g_move_page > 0);
+	if (next) WMrWindow_SetEnabled(next, g_move_page + 1 < g_move_pages);
+}
+
 /* ---- The dialog ----------------------------------------------------------------------------- */
 
 /* The stock pages' Previous/Next buttons and sub area; the stock proc shows them again with its page */
@@ -389,6 +612,8 @@ static void board_init(WMtWindow *dialog)
 	/* after Objective, which comes before the frames in the child list (a window after a frame is
 	 * drawn under its dark fill) */
 	ui_add(dialog, objective, objective, 0, ~0u, "Scoreboard", ID_BOARD, 25, 15, 130, 40);
+	if ((w = WMrDialog_GetItemByID(dialog, ID_DIARY))) WMrWindow_SetTitle(w, "Move List", 0x100);   /* (see the top) */
+	g_move_page = 0;
 	if ((w = WMrDialog_GetItemByID(dialog, ID_MAIN_PREV))) {   /* where Previous and Next are, the same size */
 		g_vote_yes = ui_add(dialog, objective, w, 0, ~0u, "Yes", ID_VOTE_YES, 165, 420, 130, 40);
 		g_vote_no = ui_add(dialog, objective, w, 0, ~0u, "No", ID_VOTE_NO, 365, 420, 130, 40);
@@ -429,6 +654,13 @@ static u8 ONI_FC help_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 		return g_stock(dialog, msg, p1, p2);
 	}
 	if (msg == WMcMessage_Command && code == WMcNotify_Click) {
+		if ((id == ID_MAIN_PREV || id == ID_MAIN_NEXT) && moves_shown()) {   /* the Move List's pages, not the Diary's */
+			if (id == ID_MAIN_PREV && g_move_page > 0) g_move_page--;
+			if (id == ID_MAIN_NEXT && g_move_page + 1 < g_move_pages) g_move_page++;
+			moves_parts(dialog);
+			return 1;
+		}
+		if (id == ID_DIARY && board_wanted()) g_move_page = 0;
 		if (id == ID_BOARD) {
 			board_show(dialog);
 			return 1;
@@ -453,6 +685,7 @@ static u8 ONI_FC help_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	if (msg == WMcMessage_Paint) {
 		r = g_stock(dialog, msg, p1, p2);
 		if (board_wanted()) board_tab_colors(dialog), vote_parts(dialog);
+		if (moves_shown()) moves_parts(dialog);
 		return r;
 	}
 	if (msg == WMcMessage_OwnerDraw && p2 && *(const u16 *)(p2 + 8) == ID_SUB_AREA && g_board && board_wanted()) {
@@ -466,9 +699,20 @@ static u8 ONI_FC help_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 		text_multibyte_end();
 		return 1;
 	}
+	if (msg == WMcMessage_OwnerDraw && p2 && *(const u16 *)(p2 + 8) == ID_SUB_AREA && moves_shown()) {
+		WMtWindow *area = *(WMtWindow *const *)(p2 + 4);
+		g_dc = *(void *const *)p2;
+		DCrSetFont(WIN_FONTINFO(area));
+		DCrSetTextAlign(1);
+		g_ascent = (int)(DCrFont_Ascent() & 0xffff);
+		text_multibyte_begin();   /* (the arrows) */
+		draw_moves_legend();
+		text_multibyte_end();
+		return 1;
+	}
 	if (msg == WMcMessage_OwnerDraw && p2 && *(const u16 *)(p2 + 8) == ID_MAIN_AREA && board_wanted()) {
 		WMtWindow *area = *(WMtWindow *const *)(p2 + 4);
-		if (g_board) {
+		if (g_board || ONgHelpPage == HELP_PAGE_DIARY) {   /* (the Move List in the Diary's place) */
 			r = 1;
 		} else {
 			r = g_stock(dialog, msg, p1, p2);
@@ -480,6 +724,7 @@ static u8 ONI_FC help_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 		g_ascent = (int)(DCrFont_Ascent() & 0xffff);
 		text_multibyte_begin();   /* names beyond ASCII (text.c) */
 		if (g_board) draw_board();
+		else if (ONgHelpPage == HELP_PAGE_DIARY) draw_moves();
 		else draw_goal();
 		text_multibyte_end();
 		return r;

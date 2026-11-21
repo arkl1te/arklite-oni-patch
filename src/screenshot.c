@@ -549,6 +549,7 @@ static int WINAPI swap_buffers(void *dc)
 {
 	flare_depth_present();
 	test_build_present(dc);   /* a test build's label: in every frame shown, so in screenshots too */
+	version_label_present(dc);   /* "Arklite v0.7.0" in the menus (version_label.c) */
 	if (g_done) {   /* the game-saved sound, as chat's mp_sound plays it */
 		static int warned;
 		u8 *sound = SSrImpulse_GetByName("autosave");

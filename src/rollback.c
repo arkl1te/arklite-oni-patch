@@ -1065,11 +1065,25 @@ void rollback_keep(const void *p, u32 n)
  * so such a page gets rewound, but the list isn't the game's: when a tick emptied a segment, Wine
  * unmapped it and wrote the neighbour's next, which made the neighbour's page known with the old
  * link in its snapshot. Put back, that link pointed at unmapped memory, and the next walk of the
- * heap (rb_find_oni, at the next match's first tick) faulted in ntdll. Windows keeps other words
- * there, so this finds nothing on Windows. */
+ * heap (rb_find_oni, at the next match's first tick) faulted in ntdll. Only under Wine, and only
+ * with both links list pointers (the list is circular: never 0): on Windows (2026-11-21, a v0.6.0
+ * dedicated server) a page of 16-bit sound samples matched by chance, the heap's handle as two
+ * samples at +0x14 ("links" ff2effa2 / 0), and 32 bytes of it were kept out of restores. */
+__declspec(dllimport) void *WINAPI GetProcAddress(HANDLE, const char *);
+
+static int rb_on_wine(void)
+{
+	static int wine = -1;
+	if (wine < 0) {
+		HANDLE nt = GetModuleHandleA("ntdll.dll");
+		wine = nt && GetProcAddress(nt, "wine_get_version") ? 1 : 0;
+	}
+	return wine;
+}
+
 static int rb_wine_segment(u32 a, const u32 *page)
 {
-	return !(a & 0xffff) && page[5] == (u32)ONgCrtHeap;
+	return !(a & 0xffff) && page[5] == (u32)ONgCrtHeap && page[3] && page[4] && !((page[3] | page[4]) & 3) && rb_on_wine();
 }
 
 static void rb_keep_mask(u32 p)

@@ -172,7 +172,7 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           24
+#define PROTO           25   /* 25: level slots agreed ("Level slots") */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -213,7 +213,7 @@ typedef unsigned long long u64;
 #define END_MS          30000        /* after a match ends: back to the lobby when everyone pressed fire, or after this */
 #define END_GUARD_MS    8000         /* ...but fire counts only after this: players still mashing punch see the score first */
 #define END_SEND_MS     200
-#define GS_HELP_REQUEST 0x138        /* u8: the main loop opens the F1 screen (0x5018c0) after the frame */
+/* (gs+0x138, the main loop's F1 request, is never set in a network game: live_menu_help_request) */
 #define ACTION_HELP     4            /* record word 0: "pausescreen", F1 */
 #define ACTION_FIRE_LO  0x60000000u  /* punch, kick */
 #define ACTION_FIRE_HI  0x1c0u       /* fire1-3 */
@@ -313,6 +313,7 @@ typedef struct {
 	u32 catchup_failed;    /* phase 0: the replay came out differently: let this PC in the old way */
 	u32 watch;             /* this PC's player wants to watch: a spectator's place (protocol 24, see "Spectators") */
 	u32 move;              /* its /spectate and /join count: each one is a move the host does (or refuses) once */
+	u32 free_slots;        /* bit s (20..31): this PC can put a custom map in level s (protocol 25, "Level slots") */
 } PktHello;
 typedef struct {
 	PktHead h;
@@ -341,6 +342,7 @@ typedef struct {
 	u32 spectators;        /* the spectators' places taken (protocol 24; /spectate asks only when one is free) */
 	u32 places;            /* the players' places taken (a spectator's /join asks only when one is free) */
 	u32 move_done;         /* the receiver's last move (PktHello.move) the host did or refused */
+	u32 next_level;        /* the level slot every PC reloads into next (protocol 25, "Level slots"; 0: this one) */
 } PktLobby;
 typedef struct {
 	PktHead h;
@@ -458,6 +460,7 @@ typedef struct {
 	u32 level;
 	u32 ready;             /* the sender's player pressed fire */
 	u32 players, ready_count, left_ms;   /* host: what it knows */
+	u32 next_level;        /* host: the level slot the way back to the lobby reloads into (0: this one; "Level slots") */
 } PktEnd;
 
 /* ---- State -------------------------------------------------------------------------------- */
@@ -491,6 +494,7 @@ typedef struct {
 	int entered;           /* host: "Name entered the game" was said (its first PKT_NAME) */
 	u32 move_seen;         /* host: the newest move number its HELLOs had (an older HELLO, reordered, doesn't count) */
 	u32 move_done;         /* host: the move it did or refused last (LOBBY.move_done: its PC knows it's settled) */
+	u32 free_slots;        /* host: its HELLO's (protocol 25, "Level slots") */
 	u32 sent_hi[NPL];      /* send_inputs: player p's inputs it sent up to here (each new one goes once at once) */
 	u32 ack[NPL];          /* it has player p's inputs for ticks < ack[p] */
 	int adv, adv_known;    /* time sync: its ticks past its inputs of our player, as it sent */
@@ -516,6 +520,23 @@ static void aim_rewound(u32 from);
 static int g_record = 1;               /* [net] record: Arklite-net-host.akr / -join.akr */
 
 static u32 g_level, g_last_tick;
+/* Level slots (protocol 25, 2026-11-21): Custom Game mounts a map in a free level slot, 31 down to 20
+ * (custom_game.c choose_slot), and every PC of a game must load it as the same level number: it's
+ * in every packet's level, and the host turns away a joiner on another. A joiner loads in the
+ * host's slot, but an AE level may hold it there (Omega Tournament installs level 31): it then
+ * loads in another, and its HELLO says which slots it has free (custom_game_free_slots). The host
+ * answers a HELLO on another level with LOBBY refused NETBAD_SLOT:
+ *   - its own slot is free there: the joiner moves its map to it (custom_game_move_slot), reloads;
+ *   - else it picks one free on itself, that joiner and every PC in its game (the joiner's own
+ *     first), and the next reload of every PC goes there (g_move_to, LOBBY/END next_level): at
+ *     once in the lobby or the warm-up (at most every SLOT_MOVE_MS), after the match during one;
+ *   - none free on all: the joiner can't join, and both screens say why.
+ * Only for custom maps: a numbered level (an AE map) has its number on every PC. */
+static u32 g_move_to;                  /* the level slot the next reload goes to (0: this one) */
+static u32 g_slot_moved_at;            /* host: when it last moved everyone at once */
+static char g_slot_note[96];           /* what the HUD says about it (NETBAD_SLOT) */
+#define SLOT_MOVE_MS 30000
+static int slot_free_here(u32 level) { return level >= 20 && level <= 31 && (custom_game_free_slots() >> level & 1); }
 static char g_session[40];             /* the session's ID on every PC (level, starting seeds): problem reports */
 static char g_dump_img[MAX_PATH], g_dump_ticks[MAX_PATH];   /* the desync dumps written, for report.c */
 static u32 g_ticks;                    /* ticks run this session */
@@ -819,6 +840,15 @@ static int live(int l)
 	       !(g_state != S_LOBBY && g_mode == NET_HOST && (gone(l) || g_link[l].waiting || g_link[l].joining == 1));
 }
 
+/* host: the IP a PC is at, for what goes by address (kicks and bans, votes' player numbers,
+ * reloads): a relayed player's own, as the helper saw it (helper.c "Strict NATs"), never the
+ * helper's that every relayed player shares (a kick would shut them all out) */
+static u32 ip_of(const SOCKADDR_IN *a)
+{
+	u32 real = g_mode == NET_HOST ? helper_relay_peer(a->addr, a->port, 0) : 0;
+	return real ? real : a->addr;
+}
+
 static int link_of(const SOCKADDR_IN *a)
 {
 	for (int l = 0; l < NPL; l++)
@@ -903,7 +933,7 @@ static int add_link(const SOCKADDR_IN *a, int watch)
 		link_reset(&g_link[l]);
 		g_link[l].last_recv = g_last_join = GetTickCount();
 		g_names_serial++;
-		pid_of(a->addr, 1);
+		pid_of(ip_of(a), 1);
 		return l;
 	}
 	return -1;
@@ -1099,6 +1129,7 @@ const char *net_problem_text(u32 bit)
 	case NETBAD_PLAYERS:    return "Arklite.ini [players] p2 (0 turns multiplayer off)";
 	case NETBAD_KICKED:     return "the server removed this player";
 	case NETBAD_SPECTATE:   return "spectating needs rollback on the host ([net] delay=0)";
+	case NETBAD_SLOT:       return "the map's level slot (an AE level takes it)";
 	}
 	return "?";
 }
@@ -1685,6 +1716,13 @@ static u32 g_strangers, g_strangers_at;
 #define INTRO_PUNCH_MS  15000        /* host: knocking toward a player the helper introduced */
 #define INTRO_AFTER_MS  300          /* joiner: the host silent this long, the helper is asked to introduce it... */
 #define INTRO_EVERY_MS  2000         /* ...and again this often while it stays silent */
+/* host: port guessing toward a player behind a strict NAT (helper.c "Strict NATs"; the same numbers) */
+#define SPRAY_MAX       4
+#define SPRAY_MS        8000         /* each introduction that asks for it: this long... */
+#define SPRAY_WIDTH     256          /* ...cookies to this many ports each way from the one the helper saw... */
+#define SPRAY_PER_S     500          /* ...this many a second (40 bytes each with the headers) */
+#define SPRAY_CAP_MS    12000        /* at most this long toward one IP... */
+#define SPRAY_CAP_EVERY 60000        /* ...in this long */
 static u32 g_qsock = INVALID_SOCKET;   /* the Join list's (see "Server info for the Join list") */
 static u32 g_adopt = INVALID_SOCKET;   /* the Join list's socket, kept for the game's (Play) */
 static struct { SOCKADDR_IN a; u32 until, last; int quiet; } g_punch[PUNCH_MAX];
@@ -1692,6 +1730,7 @@ static u32 g_intro_at;                 /* joiner: the last introduction asked fo
 static int g_helper_knows;             /* joiner: the helper said it knows the host (1) or not (-1); 0 no answer */
 static u32 g_opened_at;                /* when g_sock opened */
 static char g_hint_addr[32];           /* joiner: its address when the chat last gave the /punch hint */
+static struct { u32 addr, first, until, at, i; u16 port; } g_spray[SPRAY_MAX];   /* host: until 0: off */
 static int g_punch_said;               /* host: the /punch line was in the chat (helper off) */
 
 static u64 rotl64(u64 x, int b) { return x << b | x >> (64 - b); }
@@ -1786,10 +1825,78 @@ static int host_keyed(const PktHead *h)
 	return 1;
 }
 
+/* host: spray cookies at the ports around addr:port (the helper's introduction of a player behind
+ * a strict NAT while this host's is open): one lands on the port that player's packets to this
+ * host come from, which opens this host's NAT for them (helper.c "Strict NATs") */
+static void spray_add(u32 addr, u16 port, u32 now)
+{
+	int k = -1;
+	for (int i = 0; i < SPRAY_MAX && k < 0; i++)
+		if (g_spray[i].addr == addr) k = i;
+	if (k >= 0 && g_spray[k].first && (int)(now - g_spray[k].first) < SPRAY_CAP_EVERY) {   /* that IP again: within its cap */
+		u32 until = now + SPRAY_MS;
+		if ((int)(until - (g_spray[k].first + SPRAY_CAP_MS)) > 0) until = g_spray[k].first + SPRAY_CAP_MS;
+		if (g_spray[k].until && (int)(until - g_spray[k].until) > 0) g_spray[k].until = until | 1;
+		else if (!g_spray[k].until && (int)(until - now) > 0) g_spray[k].until = until | 1, g_spray[k].at = 0;
+		return;
+	}
+	if (k < 0)
+		for (int i = 0; i < SPRAY_MAX; i++)
+			if (k < 0 || !g_spray[i].until || (g_spray[k].until && (int)(g_spray[i].first - g_spray[k].first) < 0)) k = i;
+	if (!g_spray[k].until || g_spray[k].addr != addr) {
+		const u8 *ip = (const u8 *)&addr;
+		log_msg("net: a player at %d.%d.%d.%d:%d is behind a strict NAT: guessing its port (%d each way)", ip[0], ip[1], ip[2], ip[3],
+		        ntohs(port), SPRAY_WIDTH);
+	}
+	g_spray[k].addr = addr;
+	g_spray[k].port = port;
+	g_spray[k].first = now | 1;
+	g_spray[k].until = (now + SPRAY_MS) | 1;
+	g_spray[k].at = g_spray[k].i = 0;
+}
+
+/* host: a packet from addr came in: a spray toward that IP did its work */
+static void spray_heard(u32 addr)
+{
+	for (int i = 0; i < SPRAY_MAX; i++)
+		if (g_spray[i].until && g_spray[i].addr == addr) {
+			const u8 *ip = (const u8 *)&addr;
+			log_msg("net: the player at %d.%d.%d.%d got through (port guessing)", ip[0], ip[1], ip[2], ip[3]);
+			g_spray[i].until = 0;
+		}
+}
+
+static void spray_frame(u32 now)
+{
+	for (int k = 0; k < SPRAY_MAX; k++) {
+		u32 n;
+		if (!g_spray[k].until) continue;
+		if ((int)(now - g_spray[k].until) >= 0) {
+			g_spray[k].until = 0;
+			continue;
+		}
+		n = !g_spray[k].at ? 8 : (int)(now - g_spray[k].at) > 0 ? (now - g_spray[k].at) * SPRAY_PER_S / 1000 : 0;
+		if (n > 64) n = 64;
+		if (n) g_spray[k].at = now | 1;
+		while (n--) {
+			int off = (int)(g_spray[k].i + 1) / 2 * (g_spray[k].i & 1 ? 1 : -1), port = (int)ntohs(g_spray[k].port) + off;
+			SOCKADDR_IN a;
+			g_spray[k].i = g_spray[k].i >= 2 * SPRAY_WIDTH ? 0 : g_spray[k].i + 1;
+			if (port < 1024 || port > 65535) continue;
+			memset(&a, 0, sizeof a);
+			a.family = 2;
+			a.addr = g_spray[k].addr;
+			a.port = htons((u16)port);
+			send_cookie(&a);   /* (with that address's key: its HELLO comes back with it) */
+		}
+	}
+}
+
 /* host: knock toward the addresses /punch named, until each is a player here or time's up */
 static void punch_frame(u32 now)
 {
 	if (g_mode != NET_HOST || g_sock == INVALID_SOCKET) return;
+	spray_frame(now);
 	for (int i = 0; i < PUNCH_MAX; i++) {
 		const u8 *ip = (const u8 *)&g_punch[i].a.addr;
 		if (!g_punch[i].until) continue;
@@ -1876,8 +1983,10 @@ static void head(PktHead *h, u8 type)
 
 static void send_addr(const void *p, u32 n, const SOCKADDR_IN *to)
 {
+	SOCKADDR_IN via = *to;
 	put_key(p, to);
-	if (sendto(g_sock, p, n, 0, to, sizeof *to) < 0) {
+	if (g_mode == NET_JOIN) helper_route_out(g_sock, &via.addr, &via.port);   /* the host by a guessed port or the relay (helper.c) */
+	if (sendto(g_sock, p, n, 0, &via, sizeof via) < 0) {
 		if (WSAGetLastError() == 10093) return;   /* WSANOTINITIALISED: the process is exiting */
 		if (g_send_errors++ < 5) log_msg("net: send failed (error %d)", WSAGetLastError());
 	} else {
@@ -1894,6 +2003,52 @@ static void send_link(int l, const void *p, u32 n)
 
 /* joiner: to the host */
 static void send_to_host(const void *p, u32 n) { send_link(0, p, n); }
+
+/* helper.c's port guessing: a 12-byte knock from that socket (a host takes it for a stranger's; it
+ * only opens this PC's NAT toward that port) */
+void net_knock(u32 sock, u32 addr, u16 port)
+{
+	PktHead h;
+	SOCKADDR_IN to;
+	memset(&h, 0, sizeof h);
+	head(&h, PKT_COOKIE);
+	memset(&to, 0, sizeof to);
+	to.family = 2;
+	to.addr = addr;
+	to.port = port;
+	sendto(sock, &h, sizeof h, 0, &to, sizeof to);
+}
+
+static void mark_gone(int p, int left, const char *why, int said);
+
+/* host: helper.c's relay port addr:port carries another player now. A link still at that address
+ * is the old player's, silent at least as long as the helper keeps an idle relay: it mustn't be
+ * taken for the new one (link_of), who comes in as anyone new */
+void net_relay_reused(u32 addr, u16 port)
+{
+	SOCKADDR_IN a;
+	int l;
+	if (g_mode != NET_HOST) return;
+	memset(&a, 0, sizeof a);
+	a.family = 2;
+	a.addr = addr;
+	a.port = port;
+	if ((l = link_of(&a)) < 1) return;
+	log_msg("net: %s (player %d) was at a relay port that carries another player now: that one is someone new", mp_name(l), l + 1);
+	if (g_state == S_LOBBY || g_state == S_IDLE) {
+		lobby_leave(l);
+		return;
+	}
+	if (spect_place(l)) {   /* a spectator's place: free (as switch_place leaves one) */
+		memset(&g_link[l], 0, sizeof g_link[l]);
+		g_names_serial++;
+		names_push();
+		return;
+	}
+	if (l < (int)g_nplayers) mark_gone(l, 0, "was lost (its relay port went to another player)", 0);
+	memset(&g_link[l].addr, 0, sizeof g_link[l].addr);   /* its place stays a leaver's until free_place gives it away */
+	g_link[l].waiting = g_link[l].rejoin = g_link[l].joining = 0;
+}
 
 static void send_hello(void)
 {
@@ -1914,6 +2069,7 @@ static void send_hello(void)
 	p.watch = g_watch_want;
 	if (!g_move_seq) g_move_seq = GetTickCount() * 0x9e3779b1u | 1;   /* (a restarted PC's moves don't look old) */
 	p.move = g_move_seq;
+	p.free_slots = custom_game_free_slots();
 	send_to_host(&p, sizeof p);
 	g_last_hello = GetTickCount();
 }
@@ -2016,6 +2172,7 @@ static void send_lobby_addr(const SOCKADDR_IN *to, int slot, int go, u32 refused
 	p.spectators = spectators_here();
 	p.places = places_taken();
 	p.move_done = slot > 0 ? g_link[slot].move_done : 0;
+	p.next_level = g_move_to;
 	if ((refused & NETBAD_KICKED) && g_lobby_note) str_cpy(p.note, sizeof p.note, g_lobby_note);
 	if (go) p.players = g_nplayers;
 	if (!go && !refused && slot > 0 && g_link[slot].joining && g_state == S_RUN) {   /* in now, as the session goes on */
@@ -2035,7 +2192,7 @@ static void send_lobby_addr(const SOCKADDR_IN *to, int slot, int go, u32 refused
  * the lobby as "let in" between the refusals its HELLOs get, and its "Can't join" line flashed */
 static void send_lobby(int l, int go)
 {
-	if (gone(l) && ban_note(g_link[l].addr.addr)) return;
+	if (gone(l) && ban_note(ip_of(&g_link[l].addr))) return;
 	send_lobby_addr(&g_link[l].addr, l, go, 0);
 }
 
@@ -2395,11 +2552,13 @@ static void refuse(const char *who, u32 bad, const Compat *c)
 			log_msg("net: %s", g_mode == NET_HOST ? "a removed player was turned away" : g_kick_note[0] ? g_kick_note : "the server removed this PC");
 		else if (bad == NETBAD_SPECTATE)
 			log_msg("net: %s", g_mode == NET_HOST ? "a spectator was turned away: spectating needs rollback ([net] delay=0)" : "the server has input delay: spectating needs rollback");
+		else if (bad == NETBAD_SLOT)
+			log_msg("net: %s", g_slot_note);
 		else
 			log_msg("net: the %s's game isn't the same as this PC's, so they can't play together:", who);
 		if (c) check_files(who, c);
 		for (u32 bit = 1; bit <= NETBAD_LAST; bit <<= 1)
-			if ((bad & bit) && bit != NETBAD_FULL && bit != NETBAD_KICKED && bit != NETBAD_SPECTATE) log_msg("net:   differs: %s", net_problem_text(bit));
+			if ((bad & bit) && bit != NETBAD_FULL && bit != NETBAD_KICKED && bit != NETBAD_SPECTATE && bit != NETBAD_SLOT) log_msg("net:   differs: %s", net_problem_text(bit));
 	}
 	g_problem = bad;
 	g_problem_at = now ? now : 1;
@@ -2655,8 +2814,10 @@ static int list_tree(const char *dir, const char *rel, int depth, MapFile *out, 
 
 static void send_to(const void *p, u32 n, const SOCKADDR_IN *to)
 {
+	SOCKADDR_IN via = *to;
 	put_key(p, to);
-	if (sendto(g_sock, p, n, 0, to, sizeof *to) >= 0) g_npackets_sent++;   /* a full buffer: asked again */
+	if (g_mode == NET_JOIN) helper_route_out(g_sock, &via.addr, &via.port);   /* (see send_addr) */
+	if (sendto(g_sock, p, n, 0, &via, sizeof via) >= 0) g_npackets_sent++;   /* a full buffer: asked again */
 }
 
 /* -- The host's side -- */
@@ -3047,6 +3208,17 @@ static void reload_level(u32 level, int seeds)
 		return;
 	}
 	g_reload = 0;
+	/* "Level slots": a reload of this level goes to the slot agreed, the custom map moved there first */
+	if (g_move_to && level == g_level && g_move_to != level) {
+		if (custom_game_move_slot(g_move_to)) {
+			log_msg("net: reloading in level slot %d instead of %d (\"Level slots\")", g_move_to, level);
+			if (g_dl_level == level) g_dl_level = g_move_to;
+			level = g_move_to;
+		} else {
+			log_msg("net: can't move the map to level slot %d here: reloading level %d", g_move_to, level);
+		}
+		g_move_to = 0;
+	}
 	if (seeds) {
 		lockstep_set_seeds(g_match_seed, g_match_local_seed);
 		players_set_spawn_seed(g_match_seed);   /* every PC starts the players at the same points */
@@ -3244,6 +3416,7 @@ static u32 dl_receive(u8 *buf, u32 size)
 		}
 		if (stun_packet(buf, (u32)n, &from) || helper_packet(g_sock, buf, (u32)n, &from)) continue;
 		const PktHead *h = (const PktHead *)buf;
+		helper_route_in(g_sock, &from.addr, &from.port, (u32)n >= sizeof *h && h->magic == MAGIC && h->type == PKT_COOKIE);
 		if ((u32)n < sizeof *h || h->magic != MAGIC || h->proto != PROTO ||
 		    from.addr != g_link[0].addr.addr || from.port != g_link[0].addr.port) {
 			stranger(&from, "not the host");
@@ -5164,10 +5337,11 @@ static void helper_frame_host(u32 now)
 	const char *folder = custom_game_level_folder(g_level), *map = custom_game_level_name(g_level);
 	u32 addr;
 	u16 port;
-	int news;
+	int news, spray;
 
-	while (helper_take_intro(&addr, &port)) {   /* a player wants in: knock toward it (see "Hole punching") */
+	while (helper_take_intro(&addr, &port, &spray)) {   /* a player wants in: knock toward it (see "Hole punching") */
 		SOCKADDR_IN a;
+		if (spray) spray_add(addr, port, now);   /* behind a strict NAT: guess its port too (helper.c "Strict NATs") */
 		memset(&a, 0, sizeof a);
 		a.family = 2;
 		a.addr = addr;
@@ -5225,6 +5399,8 @@ static void helper_frame_join(u32 now)
 			g_intro_at = 0;   /* introduce to that address too */
 		}
 	}
+	/* the helper knows the host, which hasn't answered: guess its port or go through the relay (helper.c "Strict NATs") */
+	if (!g_key && g_helper_knows > 0) helper_reach(g_sock, g_link[0].addr.addr, g_link[0].addr.port, now);
 	if (g_key || now - g_opened_at < INTRO_AFTER_MS || (g_intro_at && now - g_intro_at < INTRO_EVERY_MS)) return;
 	g_intro_at = now ? now : 1;
 	helper_intro(g_sock, g_link[0].addr.addr, g_link[0].addr.port);
@@ -5289,6 +5465,7 @@ static void send_end(int l)
 	p.players = end_players();
 	p.ready_count = end_ready_count();
 	p.left_ms = now - g_over_at < END_MS ? END_MS - (now - g_over_at) : 0;
+	p.next_level = g_move_to;
 	send_link(l, &p, sizeof p);
 	g_link[l].last_end = now;
 }
@@ -5321,6 +5498,10 @@ static void end_received(int l, const PktEnd *p)
 		if (g_link[l].end_ready != (int)p->ready && p->ready) log_msg("net: %s (player %d) pressed fire", mp_name(l), l + 1);
 		g_link[l].end_ready = p->ready;
 		return;
+	}
+	if (p->next_level != g_move_to && (!p->next_level || slot_free_here(p->next_level))) {
+		if (p->next_level) log_msg("net: back in the lobby, every PC's map is in level slot %d (\"Level slots\")", p->next_level);
+		g_move_to = p->next_level;
 	}
 	g_end_players = p->players;
 	g_end_ready_count = p->ready_count;
@@ -5475,7 +5656,7 @@ static u32 over_frame(u32 count, const u8 *actions, u32 now, u32 *ticks_run)
 	int down = fire_down(), help = focused() && oni_action_down(ONI_ACTION_PAUSESCREEN);
 
 	/* F1 (the keys bound to pausescreen) from the key itself: the records skip frames while the clock stands (and are stripped) */
-	if (help && !help_down && !live_menu_open() && !chat_blocking()) ONgGameState[GS_HELP_REQUEST] = 1;
+	if (help && !help_down && !live_menu_open() && !chat_blocking()) live_menu_help_request();
 	help_down = help;
 	/* (fire held when the guard ends doesn't count: it must go down again) */
 	if (down && !g_fire_down && !g_end_ready && now - g_over_at >= END_GUARD_MS && !live_menu_open() && !char_menu_open() &&
@@ -5563,7 +5744,7 @@ static int free_place(const SOCKADDR_IN *from)
 	g_link[l].last_recv = g_last_join = GetTickCount();
 	g_names_serial++;
 	names_push();
-	pid_of(from->addr, 1);
+	pid_of(ip_of(from), 1);
 	return l;
 }
 
@@ -5694,23 +5875,96 @@ static int switch_place(int l, int watch, const SOCKADDR_IN *from)
 	return n;
 }
 
+/* "Level slots": a slot mask's levels, "31 30 20" ("none" for 0) */
+static const char *slots_text(u32 mask, char *out)
+{
+	char *o = out;
+	for (u32 s = 31; s >= 20; s--)
+		if (mask >> s & 1) {
+			fmt(o, o == out ? "%u" : " %u", s);
+			o += str_len(o);
+		}
+	if (o == out) str_cpy(out, 8, "none");
+	return out;
+}
+
+/* host: a HELLO from a PC on another level than this one (see "Level slots") */
+static void slot_hello(int l, const PktHello *p, const SOCKADDR_IN *from)
+{
+	static u32 said_level, said_to, said_at;
+	u32 now = GetTickCount(), all, target = 0;
+	int place = l > 0 ? l : 0, say = said_level != p->level || said_to != g_move_to || now - said_at > LOST_MS;
+	char a[48], b[48];
+
+	if (g_state == S_IDLE) return;   /* reloading: its level isn't g_level yet (the next HELLO is answered) */
+	if (say) said_level = p->level, said_at = now;
+	if (!custom_game_level_dir(g_level)) {   /* a numbered level: the same number on every PC, nothing moves */
+		if (say) log_msg("net: a joiner is on level %d, this is level %d (not a custom map: it can't move)", p->level, g_level);
+		said_to = g_move_to;
+		send_lobby_addr(from, place, 0, NETBAD_SLOT);
+		return;
+	}
+	if (p->free_slots >> g_level & 1) {   /* it can come to this slot: it moves (joiner_slot) */
+		if (say) log_msg("net: a joiner is on level %d: it moves its map to this one, %d", p->level, g_level);
+		said_to = g_move_to;
+		send_lobby_addr(from, place, 0, NETBAD_SLOT);
+		return;
+	}
+	if (g_move_to && (p->free_slots >> g_move_to & 1)) {
+		target = g_move_to;
+	} else {
+		all = custom_game_free_slots() & p->free_slots;
+		for (int k = 1; k < NPL; k++)
+			if (g_link[k].used && k != l) all &= g_link[k].free_slots;   /* (every PC of this game moves too) */
+		if (p->level <= 31 && (all >> p->level & 1)) target = p->level;   /* the joiner's own: one reload fewer */
+		for (u32 s = 31; s >= 20 && !target; s--)
+			if (all >> s & 1) target = s;
+	}
+	if (!target) {
+		if (say) log_msg("net: a joiner is on level %d: level %d is taken there (free there: %s), and no slot is free on every PC "
+		                 "(here: %s)", p->level, g_level, slots_text(p->free_slots, a), slots_text(custom_game_free_slots(), b));
+		said_to = g_move_to;
+		str_cpy(g_slot_note, sizeof g_slot_note, "A player can't join: no level slot free on every PC");
+		refuse("joiner", NETBAD_SLOT, 0);
+		send_lobby_addr(from, place, 0, NETBAD_SLOT);
+		return;
+	}
+	if (g_move_to != target) {
+		g_move_to = target;
+		log_msg("net: a joiner has level slot %d taken (an AE level?): every PC's map moves to slot %d at the next reload", g_level,
+		        target);
+	}
+	said_to = g_move_to;
+	send_lobby_addr(from, place, 0, NETBAD_SLOT);   /* (next_level: target) */
+	/* at once where a reload costs nothing: the lobby, or the warm-up (its countdown to the match aside) */
+	if ((g_state == S_LOBBY || (g_state == S_RUN && g_warm && !g_countdown_end)) && !g_match_pending && !g_reload &&
+	    (!g_slot_moved_at || now - g_slot_moved_at >= SLOT_MOVE_MS)) {
+		g_slot_moved_at = now | 1;
+		log_msg("net: everyone reloads with the map in level slot %d", target);
+		if (g_dedicated) server_print("Moving the map to level slot %u for a joiner.", target);
+		host_go(1);
+	} else if (g_state != S_LOBBY && !g_warm) {
+		str_cpy(g_slot_note, sizeof g_slot_note, "A player joins after this match (level slot taken there)");
+		refuse("joiner", NETBAD_SLOT, 0);
+	}
+}
+
 /* The host: from a joiner (link l, -1 for an address it doesn't know yet) */
 static void host_hello(int l, const PktHello *p, const SOCKADDR_IN *from)
 {
-	static u32 warned_level;
 	u32 bad;
 
+	if (l > 0) g_link[l].free_slots = p->free_slots;
 	if (p->level != g_level) {
-		if (warned_level != p->level) log_msg("net: a joiner is on level %d, this is level %d", p->level, g_level);
-		warned_level = p->level;
+		slot_hello(l, p, from);
 		return;
 	}
 	if (l >= 0) g_link[l].last_recv = GetTickCount();
 	/* removed by the server's admin: it hears why, nothing else. By IP address (a new port is a
 	 * restart away), but only for someone new or the removed link itself: players already in the
 	 * game behind the same address (one router, CGNAT, this PC) stay */
-	if ((l < 0 || gone(l)) && ban_note(from->addr)) {
-		g_lobby_note = ban_note(from->addr);
+	if ((l < 0 || gone(l)) && ban_note(ip_of(from))) {
+		g_lobby_note = ban_note(ip_of(from));
 		send_lobby_addr(from, 0, 0, NETBAD_KICKED);
 		g_lobby_note = 0;
 		if (l > 0 && (g_state == S_LOBBY || g_link[l].waiting || g_link[l].joining)) remove_link(l);
@@ -5775,6 +6029,7 @@ static void host_hello(int l, const PktHello *p, const SOCKADDR_IN *from)
 				log_msg("net: %d.%d.%d.%d:%d joined the lobby as player %d (%d of %d)", ip[0], ip[1], ip[2], ip[3],
 				        ntohs(from->port), l + 1, places_taken(), capacity());
 			g_link[l].move_seen = g_link[l].move_done = p->move;   /* (a new PC: its moves before don't count) */
+			g_link[l].free_slots = p->free_slots;
 			check_files("joiner", &p->c);
 			g_problem = 0;
 			if (g_state != S_LOBBY) {
@@ -5843,6 +6098,46 @@ static void host_hello(int l, const PktHello *p, const SOCKADDR_IN *from)
 	send_start(l);   /* again for every HELLO: the first START may be lost */
 }
 
+/* joiner: the host's LOBBY is on another level than this PC (see "Level slots") */
+static void joiner_slot(const PktLobby *p)
+{
+	u32 to = p->level;
+
+	if (!custom_game_level_dir(g_level)) {   /* a numbered level: nothing moves */
+		fmt(g_slot_note, "Can't join: the host is on level %u, you on %u", p->level, g_level);
+		refuse("host", NETBAD_SLOT, 0);
+		return;
+	}
+	if (!slot_free_here(to)) to = p->next_level;   /* the host moves everyone (to this one, or one free here) */
+	if (to == g_level) {   /* the host comes to this PC's slot: wait for it */
+		if (p->in_match) fmt(g_slot_note, "Level slot %u is taken here: you join after this match", p->level);
+		else str_cpy(g_slot_note, sizeof g_slot_note, "The host moves the map to your level slot...");
+		refuse("host", NETBAD_SLOT, 0);
+		g_problem_hidden = !p->in_match;   /* (a moment, logged only) */
+		return;
+	}
+	if (!slot_free_here(to)) {
+		str_cpy(g_slot_note, sizeof g_slot_note, "Can't join: no level slot free on every PC");
+		refuse("host", NETBAD_SLOT, 0);
+		return;
+	}
+	if (p->in_match && to != p->level) {   /* the host moves after its match: this PC's reload then goes there */
+		fmt(g_slot_note, "Level slot %u is taken here: you join after this match", p->level);
+		refuse("host", NETBAD_SLOT, 0);
+		return;
+	}
+	log_msg("net: the host's map is in level slot %u, this PC's in %u: moving it to %u (\"Level slots\")", p->level, g_level, to);
+	g_problem = 0;
+	g_move_to = to;
+	g_quiet_end = 1;   /* (no goodbye: it comes back as it is) */
+	session_end("the map moves to another level slot");
+	g_quiet_end = 0;
+	g_match_pending = 0;
+	g_cover_pending = 1;   /* one loading popup until it's in */
+	g_load_step = "Moving the map to the host's level slot";
+	reload_level(g_level, 0);
+}
+
 static void joiner_lobby(const PktLobby *p)
 {
 	int go = p->go && p->session != g_go_taken;   /* a repeat of a reload already done means nothing */
@@ -5868,7 +6163,12 @@ static void joiner_lobby(const PktLobby *p)
 		log_msg("net: the host %s a dedicated server", g_ded_host ? "is" : "isn't");
 	}
 	if (!p->refused) set_char_rules(p->char_rules & NET_MUTATORS_ALL, "the host's");
-	if (g_state == S_WAIT || p->level != g_level) return;
+	if (g_state == S_WAIT) return;
+	if (p->level != g_level) {   /* "Level slots" */
+		if ((p->refused & NETBAD_SLOT) || !p->refused) joiner_slot(p);
+		return;
+	}
+	if (p->refused & NETBAD_SLOT) return;   /* (an old answer: this PC is on the host's level now) */
 	if (g_state != S_LOBBY && !go) {   /* in a synced session only the ready state and "go" count */
 		if (g_warm && !p->refused) {
 			g_host_heard = 1;
@@ -5935,6 +6235,10 @@ static void joiner_lobby(const PktLobby *p)
 		g_go_taken = p->session;
 		g_warm = p->warm != 0;
 		g_catchup = 0;
+		/* the host's reload goes to another level slot ("Level slots"): this PC's too */
+		g_move_to = p->next_level && p->next_level != g_level && slot_free_here(p->next_level) ? p->next_level : 0;
+		if (p->next_level && p->next_level != g_level && !g_move_to)
+			log_msg("net: the host moves the map to level slot %u, which is taken here", p->next_level);
 		start_match();
 	} else if (p->catchup && g_state == S_LOBBY && p->session != g_go_taken && p->session != g_cu_failed &&
 	           !(g_move_asked && spect_place((int)p->slot) != g_watch_want)) {   /* (not into the place a move leaves) */
@@ -6003,11 +6307,14 @@ static void receive(void)
 		if (stun_packet(buf, (u32)n, &from)) continue;   /* this PC's internet address (stun.c) */
 		if (helper_packet(g_sock, buf, (u32)n, &from)) continue;   /* the server list and introductions (helper.c) */
 		const PktHead *h = (const PktHead *)buf;
+		if (g_mode == NET_JOIN)   /* the host by a guessed port or the relay: its own address from here on (helper.c) */
+			helper_route_in(g_sock, &from.addr, &from.port, (u32)n >= sizeof *h && h->magic == MAGIC && h->type == PKT_COOKIE);
 		if ((u32)n < 8 || h->magic != MAGIC) {
 			stranger(&from, "not Arklite's");
 			continue;
 		}
 		g_npackets_recv++;
+		if (g_mode == NET_HOST) spray_heard(from.addr);
 		if (h->type == PKT_INFO_REQ && g_mode == NET_HOST) {   /* the Join list: anyone may ask */
 			if (h->proto == PROTO ? (u32)n >= sizeof(PktInfo) : (u32)n >= 16) answer_info(buf, (u32)n, &from);
 			continue;
@@ -6175,6 +6482,7 @@ static void session_begin(u32 level)
 	u32 n;
 
 	g_level = level;
+	if (g_move_to == level) g_move_to = 0;   /* ("Level slots": there) */
 	g_state = g_match_pending ? S_WAIT : S_LOBBY;
 	g_look_who = 0;   /* S_WAIT's camera starts again from the character */
 	{
@@ -7013,7 +7321,7 @@ static int newcomers(void)
 		Link *k = &g_link[l];
 		u32 *at;
 		if (!k->used || !(k->waiting || k->rejoin)) continue;
-		if ((at = reload_ip_at(k->addr.addr, 0)) && now - *at < RELOAD_EVERY_MS) {
+		if ((at = reload_ip_at(ip_of(&k->addr), 0)) && now - *at < RELOAD_EVERY_MS) {
 			if (!k->reload_held++)
 				log_msg("net: %s (player %d) wants in again %d s after the last reload for its address: it waits for the next one",
 				        mp_name(l), l + 1, (now - *at) / 1000);
@@ -7027,6 +7335,7 @@ static int newcomers(void)
 /* The lobby's and the warm-up's frame: F3, HELLO or LOBBY, and on the host what starts next.
  * 1: the level is being reloaded */
 static int g_ready_ask;   /* chat.c's /ready (1) or /unready (2), for the next ready_frame */
+static int g_ded_played;  /* host, dedicated: someone played in (or came to) this warm-up since it last started empty */
 
 /* /ready, /unready: what F3 does, typed (F3 is a developer key in Oni's developer mode, which only a
  * test build allows in network games; user, 2026-11-16). 0: asked, else why not. */
@@ -7071,8 +7380,10 @@ static int ready_frame(u32 now)
 		char a[32], t[CHAT_MAX];
 		if (now - g_last_hello >= HELLO_MS) send_hello();
 		/* the host never answered: maybe it's behind a NAT that only opens with /punch */
-		if (g_state == S_LOBBY && !g_host_heard && !g_key && !g_problem && now - g_opened_at >= (g_helper_knows > 0 ? HINT_HELPED_MS : HINT_AFTER_MS) &&
-		    stun_text(a) &&
+		int reaching = helper_reach_state(g_sock, g_link[0].addr.addr, g_link[0].addr.port, now);
+		reaching = reaching == REACH_DIRECT || reaching == REACH_GUESS || reaching == REACH_RELAY;   /* (still trying: no hint yet) */
+		if (g_state == S_LOBBY && !g_host_heard && !g_key && !g_problem && !reaching &&
+		    now - g_opened_at >= (g_helper_knows > 0 ? HINT_HELPED_MS : HINT_AFTER_MS) && stun_text(a) &&
 		    !str_ieq_n(a, g_hint_addr, sizeof g_hint_addr)) {
 			str_cpy(g_hint_addr, sizeof g_hint_addr, a);
 			str_cpy(t, sizeof t, "The host doesn't answer. If it's outside your network, it can let you in with /punch and your /ip");
@@ -7089,6 +7400,25 @@ static int ready_frame(u32 now)
 	if (g_state == S_LOBBY)
 		for (int l = NPL - 1; l >= 1; l--)
 			if (g_link[l].used && (int)(now - g_link[l].last_recv) > LOST_MS) lobby_leave(l);
+	/* a dedicated server's warm-up its last player left starts again at once, empty: the next player
+	 * then catches up from its start, not through all the time it ran with nobody in it (2026-11-21,
+	 * v0.6.0: a joiner caught up 176830 ticks, 194 s behind the loading popup, of a warm-up that ran
+	 * 49 minutes, 45 of them empty; its inputs fill up after ~97 minutes, and joins then wait for a
+	 * reload). Once each time it empties, not while it stays empty */
+	if (g_dedicated && g_state == S_RUN && g_warm) {
+		int in = 0;
+		for (int l = 1; l < PLS; l++)
+			if (g_link[l].used && (!gone(l) || g_link[l].joining || g_link[l].waiting || g_link[l].rejoin)) in = 1;
+		if (in) {
+			g_ded_played = 1;
+		} else if (g_ded_played) {
+			g_ded_played = 0;
+			log_msg("net: everyone left the warm-up (tick %d): it starts again, so the next player catches up from its start", g_ticks);
+			server_print("Everyone left: the warm-up starts again.");
+			host_go(1);
+			return 1;
+		}
+	}
 	u32 players = ready_players(), ready = lobby_ready();
 	int enough = g_state != S_LOBBY && players >= 2 && ready * 100 >= players * 51;
 	if (enough && !g_countdown_end) {
@@ -7118,7 +7448,7 @@ static int ready_frame(u32 now)
 		if (g_state != S_LOBBY)
 			for (int l = 1; l < PLS; l++)
 				if (g_link[l].used && (g_link[l].waiting || g_link[l].rejoin)) {
-					*reload_ip_at(g_link[l].addr.addr, 1) = now ? now : 1;
+					*reload_ip_at(ip_of(&g_link[l].addr), 1) = now ? now : 1;
 					g_link[l].reload_held = 0;
 				}
 		host_go(1);
@@ -7223,6 +7553,7 @@ void net_hud(NetHud *h)
 	h->needed = (h->players * 51 + 99) / 100;
 	if (h->needed < 2) h->needed = 2;
 	if (g_problem && !g_problem_hidden && g_problem_at && now - g_problem_at < PROBLEM_MS) h->problem = g_problem;
+	if (h->problem == NETBAD_SLOT) str_cpy(h->slot_note, sizeof h->slot_note, g_slot_note);
 	h->desynced = (g_state == S_RUN || g_state == S_LOST) && g_bad_checks;
 	if (g_state != S_LOBBY) {
 		h->gone = g_gone;
@@ -7831,7 +8162,7 @@ static u32 net_update_frame(u32 count, void *actions, u32 *ticks_run)
 		esc_down = esc;
 		/* F1 the same way: the tick's own request (0x4faf36) needs the bit, which is per PC */
 		if (help && !help_down && !live_menu_open() && !char_menu_open() && !chat_blocking())
-			gs[GS_HELP_REQUEST] = 1;
+			live_menu_help_request();   /* (not gs+0x138: a rewind would bring it back, live_menu.c) */
 		help_down = help;
 	}
 
@@ -8616,7 +8947,9 @@ int net_server_players(NetPlayerRow *rows, int max)
 	int n = 0;
 	for (int l = 1; l < NPL && n < max; l++) {
 		NetPlayerRow *r = &rows[n];
-		const u8 *ip = (const u8 *)&g_link[l].addr.addr;
+		u16 port = g_link[l].addr.port;
+		u32 real = helper_relay_peer(g_link[l].addr.addr, g_link[l].addr.port, &port);   /* a relayed player: its own */
+		const u8 *ip = (const u8 *)(real ? &real : &g_link[l].addr.addr);
 		if (!g_link[l].used) continue;
 		memset(r, 0, sizeof *r);
 		r->used = 1;
@@ -8629,7 +8962,7 @@ int net_server_players(NetPlayerRow *rows, int max)
 		r->ping = g_link[l].ping;
 		r->score = players_score(l);
 		str_cpy(r->name, sizeof r->name, mp_name(l)[0] ? mp_name(l) : "(no name yet)");
-		fmt(r->addr, "%d.%d.%d.%d:%d", ip[0], ip[1], ip[2], ip[3], ntohs(g_link[l].addr.port));
+		fmt(r->addr, "%d.%d.%d.%d:%d%s", ip[0], ip[1], ip[2], ip[3], ntohs(port), real ? " relay" : "");
 		n++;
 	}
 	return n;
@@ -8682,12 +9015,12 @@ static const char *kick_link(int l, u32 minutes, const char *reason, int voted)
 	else fmt(note, "Banned from this server%s%s", reason && reason[0] ? ": " : ".", reason ? reason : "");
 	note[sizeof note - 1] = 0;
 	for (i = 0; i < BANS; i++) {   /* the same address again, else a free entry, else the oldest kick */
-		if (g_ban[i].on && g_ban[i].addr == g_link[l].addr.addr) break;
+		if (g_ban[i].on && g_ban[i].addr == ip_of(&g_link[l].addr)) break;
 		if (!g_ban[i].on) b = i;
 	}
 	if (i < BANS) b = i;
 	g_ban[b].on = 1;
-	g_ban[b].addr = g_link[l].addr.addr;
+	g_ban[b].addr = ip_of(&g_link[l].addr);   /* (a relayed player's own IP: the others behind the relay stay) */
 	g_ban[b].until = minutes ? (now + minutes * 60000u) | 1 : 0;
 	str_cpy(g_ban[b].note, sizeof g_ban[b].note, note);
 	str_cpy(g_ban[b].name, sizeof g_ban[b].name, name);
@@ -8808,7 +9141,8 @@ const char *net_server_status(char *out, u32 size)
 
 	info_counts(&players, &max, &spect);
 	fmt(limits, "time limit %d min, score limit %d", g_time_limit, g_score_limit);
-	if (left >= 0) fmt(tl, ", %d:%02d left", left / 3600, left / 60 % 60);
+	if (left >= 0 && players_sudden_tick()) str_cpy(tl, sizeof tl, ", sudden death");
+	else if (left >= 0) fmt(tl, ", %d:%02d left", left / 3600, left / 60 % 60);
 	else tl[0] = 0;
 	fmt(out, "\"%s\" on UDP port %d: %s (%s), %s%s; %d of %d players, %d watching; %s",
 	    g_server_name, g_port, map ? map : "no map", folder ? folder : "-", state_text(), tl, players, max, spect, limits);
@@ -8937,7 +9271,7 @@ static void vote_reset(void)
 u32 net_player_id(int slot)
 {
 	if (slot < 0 || slot >= NPL) return 0;
-	if (g_mode == NET_HOST) return slot == 0 ? g_pid_host : g_link[slot].used ? pid_of(g_link[slot].addr.addr, 0) : 0;
+	if (g_mode == NET_HOST) return slot == 0 ? g_pid_host : g_link[slot].used ? pid_of(ip_of(&g_link[slot].addr), 0) : 0;
 	return g_mode == NET_JOIN ? g_slot_pid[slot] : 0;
 }
 
@@ -9088,7 +9422,7 @@ static const char *vote_check_kick(int caller, const char *args, int *target, co
 		*reason = skip_space(args + e);
 		if (id && id == g_pid_host) return "The host can't be kicked.";
 		for (int l = 1; l < NPL; l++)
-			if (vote_present(l) && id && pid_of(g_link[l].addr.addr, 0) == id) found = l, count++;
+			if (vote_present(l) && id && pid_of(ip_of(&g_link[l].addr), 0) == id) found = l, count++;
 		if (!count) fmt(why, "Nobody here has the number %d (/players lists them).", id);
 		else if (count > 1) fmt(why, "Number %d is %d players at one internet address: /callvote kick <name> instead.", id, count);
 		if (count != 1) return why;
@@ -9853,6 +10187,7 @@ void net_query_send(u32 token, u32 addr, u16 port)
 	to.family = 2;
 	to.addr = addr;
 	to.port = port;
+	helper_route_out(g_qsock, &to.addr, &to.port);   /* a host by a guessed port or the relay (helper.c "Strict NATs") */
 	sendto(g_qsock, &u, sizeof u, 0, &to, sizeof to);
 }
 
@@ -9885,6 +10220,7 @@ int net_query_poll(NetServerInfo *out)
 		}
 		if (stun_packet(buf, (u32)n, &from) || helper_packet(g_qsock, buf, (u32)n, &from)) continue;
 		const PktInfo *p = (const PktInfo *)buf;
+		helper_route_in(g_qsock, &from.addr, &from.port, (u32)n >= sizeof p->h && p->h.magic == MAGIC && p->h.type == PKT_COOKIE);
 		if ((u32)n < sizeof p->h || p->h.magic != MAGIC || p->h.type != PKT_INFO) continue;
 		memset(out, 0, sizeof *out);
 		/* another protocol's reply may not be laid out like ours: only its token and time count
@@ -9942,6 +10278,16 @@ void net_helper_intro(u32 addr, u16 port)
 int net_helper_intro_ack(u32 *asked_addr, u16 *asked_port, int *known, u32 *addr, u16 *port)
 {
 	return g_qsock != INVALID_SOCKET && helper_intro_ack(g_qsock, asked_addr, asked_port, known, addr, port);
+}
+
+void net_helper_reach(u32 addr, u16 port)
+{
+	if (query_open()) helper_reach(g_qsock, addr, port, GetTickCount());
+}
+
+int net_helper_reach_state(u32 addr, u16 port)
+{
+	return g_qsock != INVALID_SOCKET ? helper_reach_state(g_qsock, addr, port, GetTickCount()) : REACH_NONE;
 }
 
 void net_query_close(void)

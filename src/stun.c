@@ -216,6 +216,16 @@ int stun_text(char *out)
 	return 1;
 }
 
+/* sock's internet address and port (network order) as the STUN server saw them: 1, or 0 when not
+ * known for that socket (helper.c sends it to the helper, which tells strict NATs from open ones) */
+int stun_mapping(u32 sock, u32 *addr, u16 *port)
+{
+	if (sock != g_sock || !g_addr) return 0;
+	*addr = g_addr;
+	*port = g_port;
+	return 1;
+}
+
 /* 1 once after the address became known or changed */
 int stun_take_change(void)
 {

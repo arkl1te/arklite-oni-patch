@@ -126,6 +126,8 @@ const char *custom_game_level_ini(u32 level);   /* level.ini of the custom level
 const char *custom_game_level_dir(u32 level);   /* that level's folder (ends with '\'), or 0 */
 const char *custom_game_level_folder(u32 level); /* that folder's name in CustomLevels, or 0 */
 int  custom_game_remount(u32 level);             /* list its files again and mount them (net.c's map download) */
+u32  custom_game_free_slots(void);               /* bit s (20..31): a custom map can go in level s here (net.c "Level slots") */
+int  custom_game_move_slot(u32 level);           /* the mounted custom map in that slot instead: 1 done or there, 0 can't */
 int  custom_game_mount_folder(u32 level, const char *folder);   /* CustomLevels\<folder> in that slot instead */
 int  custom_game_folder_path(const char *folder, char *out, u32 size);   /* CustomLevels\<folder>\, there or not */
 u32  custom_game_debug_spawn(void);              /* ARKLITE_SPAWN's object id while loading the autostarted level, or 0 */
@@ -157,7 +159,7 @@ void  more_options_install(void);
  * Centering (percent, MO_CENTER_43 for 4:3), Pause Background (percent), Show FPS (0/1), the pause
  * music (PAUSE_MUSIC_*), mouse sensitivity (thousandths) */
 enum { MO_HUD_SCALE, MO_HUD_CENTER, MO_PAUSE_BG, MO_SHOW_FPS, MO_PAUSE_MUSIC, MO_SENS, MO_CURSOR, MO_SKIP_STOCK, MO_MENU_SCALE,
-       MO_MENU_REDRAW, MO_COUNT };
+       MO_MENU_REDRAW, MO_MENU_SMOOTH, MO_COUNT };
 #define MO_HUD_SCALE_MIN  50
 #define MO_HUD_SCALE_MAX  300
 #define MO_HUD_SCALE_STEP 5
@@ -174,6 +176,7 @@ void  cursor_draw(void *partspec, int x, int y);   /* the menus' arrow at the cu
 int   mo_skip_stock(void);                 /* Options opens Arklite's page straight away ([options] skip_stock_options) */
 int   menu_scale_percent(void);            /* Menu UI Scale, percent ([options] menu_scale; menu_scale.c) */
 int   menu_redraw(void);                   /* scaled menu pictures redrawn, not just doubled ([options] menu_redraw) */
+int   menu_smooth_pictures(void);          /* scaled background pictures smoothed whole ([options] menu_smooth_pictures) */
 #define MO_MENU_SCALE_STEP 25              /* from 100% up to what fits the screen (menu_scale_fit) */
 #define MO_MENU_SCALE_MAX  400
 void  menu_scale_install(void);            /* menu_scale.c */
@@ -268,7 +271,9 @@ int  hud_center_43_step(int step);
 
 void hud_smooth_frame(void);                   /* before the HUD draws at a scale other than 1 */
 u8  *hud_smooth_swap(float scale, u32 *saved); /* the draw's texture, now our resampled copy, or 0 */
-enum { SMOOTH_LANCZOS, SMOOTH_AREA, SMOOTH_REDRAW };   /* the copies' filters (hud_smooth.c) */
+enum { SMOOTH_LANCZOS, SMOOTH_AREA, SMOOTH_REDRAW, SMOOTH_PICTURE };   /* the copies' filters (hud_smooth.c) */
+void smooth_picture_tile(u8 *picture, u8 *tile);   /* a background picture (TXMB) draws this tile (menu_scale.c) */
+void smooth_picture(u8 *picture);                  /* ... and every tile of this one (the splash) */
 u8  *smooth_swap(float scale, int filter, u32 *saved);   /* the same with a filter: SMOOTH_* (menu_scale.c) */
 void hud_smooth_restore(u8 *texture, u32 saved);
 void smooth_bind(u32 name);                    /* on texture unit 0, as Oni's driver binds; it binds again after */
@@ -507,13 +512,15 @@ typedef struct {
 	int joining_pct;           /* joining 1: how far (0..100) */
 	int fight_ms;              /* match (not warm-up) just began on this PC: "FIGHT!" this much longer */
 	char punch_me[32];         /* joiner, the host silent: this PC's internet address, for the host's /punch ("" none) */
+	char slot_note[96];        /* problem NETBAD_SLOT: what happens about the level slot (net.c "Level slots") */
 } NetHud;
 /* What differs between the two PCs, so the host doesn't let the joiner in */
 enum {
 	NETBAD_PROTO = 1, NETBAD_DLL = 2, NETBAD_DAODAN = 4, NETBAD_DAODAN_INI = 8, NETBAD_LEVEL0 = 16,
 	NETBAD_MAP = 32, NETBAD_PLAYERS = 64, NETBAD_FULL = 128, NETBAD_KICKED = 256, NETBAD_SPECTATE = 512,
+	NETBAD_SLOT = 1024,   /* the host's level slot isn't this PC's: they agree on one (net.c "Level slots") */
 };
-#define NETBAD_LAST NETBAD_SPECTATE
+#define NETBAD_LAST NETBAD_SLOT
 const char *net_kick_note(void);   /* joiner: why the server removed this PC, and for how long ("" none) */
 /* Votes (net.c "Votes"): /callvote map <name>, /callvote kick <player> [reason], /callvote restart; the host runs them. A
  * vote lasts NET_VOTE_SECONDS; it passes when more than half of the players answered Yes, and its
@@ -557,6 +564,7 @@ void stun_frame(u32 sock, u32 now);     /* each frame the socket is open: asks e
 int  stun_packet(const u8 *p, u32 n, const void *from);   /* 1: a STUN server's answer, taken */
 int  stun_text(char *out);              /* this socket's internet address "a.b.c.d:port" (0, "": not known) */
 int  stun_take_change(void);            /* 1 once after it became known or changed */
+int  stun_mapping(u32 sock, u32 *addr, u16 *port);   /* sock's address as the STUN server saw it (network order); 0: not known */
 
 /* Hole punching (net.c): /ip and /punch */
 int  net_my_address(char *out);         /* this PC's game (or Join list) socket's internet address; 0 if not known */
@@ -568,12 +576,23 @@ int  helper_packet(u32 sock, const u8 *p, u32 n, const void *from);   /* 1: the 
 int  helper_beat_due(u32 sock, u32 now);   /* host: then helper_beat */
 void helper_beat(u32 sock, const NetServerInfo *game);
 int  helper_take_news(void);           /* host: 1 listed, 0 refused, 2 silent, 3 hidden; -1 nothing new */
-int  helper_take_intro(u32 *addr, u16 *port);   /* host: a player to knock toward */
+int  helper_take_intro(u32 *addr, u16 *port, int *spray);   /* host: a player to knock toward (spray: guess its port too) */
 void helper_list(u32 sock);            /* the Join list: ask for the list from the first page */
 int  helper_list_next(NetServerInfo *out);   /* a game on it (from_addr/from_port its address) */
 void helper_intro(u32 sock, u32 addr, u16 port);   /* introduce this socket to that host */
 int  helper_intro_ack(u32 sock, u32 *asked_addr, u16 *asked_port, int *known, u32 *addr, u16 *port);
 void helper_closed(u32 sock);
+/* Strict NATs (helper.c): guessing the strict side's port, then the helper's relay */
+enum { REACH_NONE, REACH_DIRECT, REACH_GUESS, REACH_RELAY, REACH_FAILED, REACH_OK };
+void helper_reach(u32 sock, u32 addr, u16 port, u32 now);   /* joiner: this socket wants that host, unheard (each frame) */
+int  helper_route_out(u32 sock, u32 *addr, u16 *port);      /* joiner: where packets for that host really go (1: rewritten) */
+void helper_route_in(u32 sock, u32 *addr, u16 *port, int knock);   /* joiner: a host's route's source back to the host's */
+int  helper_reach_state(u32 sock, u32 addr, u16 port, u32 now);    /* REACH_* */
+u32  helper_relay_peer(u32 addr, u16 port, u16 *real_port); /* host: a relay address's player's own IP; 0: not one */
+void net_knock(u32 sock, u32 addr, u16 port);              /* helper.c's port guessing: a small knock from that socket */
+void net_relay_reused(u32 addr, u16 port);                 /* host: a relay port now carries another player */
+void net_helper_reach(u32 addr, u16 port);                 /* the Join list's socket: helper_reach */
+int  net_helper_reach_state(u32 addr, u16 port);           /* ...helper_reach_state */
 void net_helper_list(void);            /* the Join list's socket: helper_list */
 void net_helper_intro(u32 addr, u16 port);   /* ...helper_intro */
 int  net_helper_intro_ack(u32 *asked_addr, u16 *asked_port, int *known, u32 *addr, u16 *port);   /* ...its answers */
@@ -735,6 +754,11 @@ void chat_frame(void);                /* every frame, after the update */
 void chat_draw(int width, int height);   /* from the HUD */
 int  chat_typing(void);               /* the chat is open */
 int  chat_blocking(void);             /* open (or Enter/Esc that closed it still down): the game gets the mouse but no keyboard */
+/* The F1 Move List's rows (chat.c chat_move_rows, drawn by mp_board.c). keys: the input in the chat's
+ * notation, each run of one kind after its MOVE_MARK_* byte (bytes 1-7: never in Arklite's text) */
+enum { MOVE_MARK_PUNCH = 1, MOVE_MARK_KICK, MOVE_MARK_DIR, MOVE_MARK_CROUCH, MOVE_MARK_JUMP, MOVE_MARK_ACTION, MOVE_MARK_PLAIN };
+typedef struct { char situation[64], keys[96], name[64], note[96]; } MoveListRow;
+int  chat_move_rows(MoveListRow *out, int max, char *title, u32 tsize);   /* -1: no character, -2: no moves known */
 void chat_receive(int who, const char *text);   /* net.c: player who (another PC's) said it */
 void chat_server(const char *text);   /* net.c: a server line ("Name entered the game") */
 int  chat_wrap(const char *s, int width, int *starts, int max);   /* line starts of s wrapped to width (HUD text); returns the count */
@@ -839,6 +863,7 @@ int  players_can_join(int who);               /* the map has a spawn placement f
  * negative score limit is reached going down (suicides). Checked in ticks, so rollback corrects it. */
 void players_set_limits(int on, u32 ticks, int score);
 u32  players_over_tick(void);                 /* tick + 1 in which a limit was reached, 0: not over */
+u32  players_sudden_tick(void);               /* tick + 1 in which the time ran out with the lead tied (sudden death), 0: not */
 int  players_time_left(void);                 /* ticks, -1: no time limit */
 int  players_winner(u32 mask);                /* the best of mask's players (a bit per slot), -1 for a draw */
 int  players_ranking(u32 mask, int *out);     /* mask's players, best first; returns how many */
@@ -912,6 +937,7 @@ void items_stop_firing(void);               /* release every held trigger: the f
 void live_menu_install(void);
 int  live_menu_open(void);     /* the pause menu is open and the game runs behind it */
 void live_menu_request(void);  /* open it after this frame's update */
+void live_menu_help_request(void);   /* the F1 screen after this frame's update (net.c, network games) */
 void live_menu_close(void);    /* end every live dialog (as Esc does), before a level reload */
 /* WMrDialog_ModalBegin for every dialog (lockstep.c wraps the calls): in a multiplayer game a
  * dialog outside a tick runs with the game going on behind it, one inside a tick isn't shown */
@@ -1021,6 +1047,7 @@ int  invis_hidden(u8 *c);              /* cloaked (or still fading back in): no 
 /* test_build.c: test builds (TEST_DIR, OWN_DIR above) */
 void test_build_install(void);         /* a test build: Oni's persist.dat in AE\arklite-test\ (at load, before Oni reads it) */
 void test_build_present(void *dc);     /* screenshot.c's SwapBuffers hook: a test build's label and window title */
+void version_label_present(void *dc);  /* screenshot.c's SwapBuffers hook: "Arklite v<version>" in the menus' bottom left */
 void net_helper_address(char *out, u32 size);   /* [net] helper; a test build's default is the dev helper */
 int  test_build_installed(char *desc, u32 size); /* AE\arklite-test\ holds a test build: 1, desc its "commit date" */
 int  test_build_chosen(void);          /* the loader runs the test build at the next start */
