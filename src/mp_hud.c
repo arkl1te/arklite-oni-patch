@@ -649,6 +649,12 @@ static void ONI_FC timer_display(void *timer)
 		char line[MAX_PATH + 48];
 		fmt(line, "Out of sync with another PC (see %s)", log_path());
 		text(line, width / 2, mp_hud_px(24), CENTER, RED);
+	} else if (h.oos) {   /* this PC is in sync with the host, another isn't (net.c g_oos_heard) */
+		char line[MP_NAME_MAX + 48];
+		int p = 0;
+		while (!(h.oos >> p & 1)) p++;
+		fmt(line, "%s is out of sync with the server", mp_name(p));
+		text(line, width / 2, mp_hud_px(24), CENTER, RED);
 	}
 	/* a vote at the match's end (the next map, 2026-11-21) goes under the result, which takes the
 	 * vote's place at the top: before, no vote showed until the warm-up */

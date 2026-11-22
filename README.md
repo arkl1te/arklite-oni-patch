@@ -16,19 +16,16 @@ Arklite's aim is to be the Oni update that never came.
 - **Join any time**: a warm-up until everyone is ready (F3), and players can join a match in progress.
 - **Matches** with time and score limits, sudden death on a tie, a kill feed and a scoreboard (F1).
 - **Chat** (Enter) in any language, with commands: type /help.
-- **Status icons** over players: typing, typing a command, picking a character, F1 or the menu.
 - **Votes** to change the map, kick a player or restart (/callvote, then Y or N).
 - **Mutators**: Daodan for All, No Weapons, Jamming Guns, One Character and more.
 - **Spectate** any game, a full one too.
 - **Dedicated servers**, run from a console.
 - **Maps download by themselves**, and a modded level0 comes as a small patch.
-- **No input delay**: the other players are predicted.
-- **Safe to stream**: your game never shows anyone's address.
 
 ### Characters
 
-- **Pick your character with F2**, your mods' characters too, and your name over your head.
-- **Your move list** on the F1 screen.
+- **Character selection (F2)**, your mods' characters too, and your name over your head.
+- **Move List** on the F1 screen.
 - **Barabas regenerates**: crouch, let go, then press Action.
 
 ### Options (Options → More...)

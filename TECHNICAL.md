@@ -201,6 +201,14 @@ could see (on screen, no wall in between, not cloaked); a muted player's typing 
 their name and message when those show. The PCs send each other what their player is doing, never
 as game state.
 
+While you have the chat, F2, F1 or the pause menu open, your character also acts it out, standing
+where it is: Konoko and the Furies look at their watch, Comguy's family (Thugs, Tankers, TCTF
+lites, Ninjas, Griffin, Muro...) talks on the radio, and Strikers, Elites, Barabas and TCTF SWAT go
+through their talking and shouting gestures at random. Each body plays an animation made for it,
+so the feet stay on the ground. It starts only when your character stands still, and ends at once
+when you close the chat or menu, move, or attack (clicking while you type ends it). This one is part
+of the game: everyone sees the same animation at the same moment.
+
 **Chat commands**: a line starting with `/` isn't sent, it's a command. Only you see their answers
 (in light blue).
 

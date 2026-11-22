@@ -968,6 +968,10 @@ static void col_install(void)
  *   0x45d610 P3iEmitParticle (ECX parent class, EDX parent, emitter, index, time): decided by
  *            the emitted class, whose draws (chance, burst, place, speed) come first, 2 calls
  *   0x45cc70 P3iUpdateParticleClass (ECX class, EDX time), the update loop's 2 calls
+ *   0x45f7f0 P3iStartFadeOut (ECX class, EDX particle): a fade's time drawn (P3iCalculateValue), or the
+ *            particle killed; P3rUpdate's own 2 calls for a class with a particle limit (flag2 0x800000, the
+ *            limit at definition +0x200, halved at Medium and quartered at Low): its oldest particles over
+ *            the limit start fading, a fade run out ends one. See "Particle limits" below.
  * and the texture frame draws Oni's own code makes right after making a particle (class flag
  * 0x40000), with the class or its definition in a register: 0x453a98 (ECX definition), 0x4cd76c
  * (EDX definition), 0x5184a4 (ECX definition), 0x50a30e (ESI class). */
@@ -991,6 +995,7 @@ static void col_install(void)
 #define P3iPerformActionList_ 0x45b170
 #define P3iEmitParticle_      0x45d610
 #define P3iUpdateParticleClass_ 0x45cc70
+#define P3iStartFadeOut_      0x45f7f0
 
 static const u32 g_create_calls[] = { 0x4538cd, 0x453f6b, 0x4542bf, 0x45479a, 0x454e05, 0x455208, 0x4557a5,
 	0x456088, 0x45e24f, 0x465044, 0x4cd635, 0x50a0b2, 0x518377 };
@@ -1003,6 +1008,18 @@ static const u32 g_actions_calls[] = { 0x456ba0, 0x456cfa, 0x45ac86, 0x45b2f7, 0
 	0x45e909, 0x462840, 0x465398, 0x465502, 0x4663b2, 0x4663d2, 0x467532, 0x46778c, 0x467f4e, 0x46800b };
 static const u32 g_emit_calls[] = { 0x45d3a5, 0x464f69 };
 static const u32 g_update_calls[] = { 0x45ca5f, 0x45cc48 };
+/* Particle limits (2026-11-22, test build a8e213c: three desyncs on PowerPlant, StalwartXL and Versus, every
+ * character equal, the tick's effects seed apart; never on Condemned). P3rUpdate's loop over the decorative
+ * classes (flag 1: the per-frame update, run in the tick here, "Per-frame particles") ends each class with its
+ * limit: the oldest particles over it start fading out (0x45cbe3) and a fade run out ends one (0x45cbc4),
+ * both through 0x45f7f0, which draws the fade's time from the local RNG. Inline in P3rUpdate, those draws
+ * had no class decided and went to the tick's stream, also for a class that only looks: but how many of its
+ * particles are alive is this PC's (their lifetimes come from this PC's stream, which drawing advances too),
+ * so how many draws the tick made was too. Found by replaying s10k's recording of L31-cf7dfed0 on their exact
+ * level0 (from the user's level0 cache) with a TEMP log of every tick-local draw and its Oni.exe callers:
+ * the replay without frames and the one drawing parted at tick 17262, two draws of 0x45f7f0 from
+ * 0x45cbe3 on one only. Now the class decides, as everywhere else. */
+static const u32 g_fade_calls[] = { 0x45cbc4, 0x45cbe3 };
 
 /* per class index: the definition it was worked out for, and 1 looks only, 2 not, 3 working on it */
 static u8 *g_decor_def[P3cMaxClasses];
@@ -1179,6 +1196,13 @@ static void ONI_FC decor_update_class(u8 *cls, u32 time)
 	DECOR_CALL(cls, ((void (ONI_FC *)(u8 *, u32))P3iUpdateParticleClass_)(cls, time));
 }
 
+static u32 ONI_FC decor_fade(u8 *cls, u8 *particle)   /* (its result in AL: true when the particle was killed) */
+{
+	u32 r;
+	DECOR_CALL(cls, r = ((u32 (ONI_FC *)(u8 *, u8 *))P3iStartFadeOut_)(cls, particle));
+	return r;
+}
+
 /* For Arklite's own calls (items.c, mutators.c): the same choice */
 u8 *ONI_FC lockstep_p3_create_particle(u8 *cls, u32 time) { return decor_create_particle(cls, time); }
 u8 *ONI_FC lockstep_p3_create_effect(void *spec, void *data) { return decor_create_effect((u8 **)spec, data); }
@@ -1242,20 +1266,20 @@ static void decor_install(void)
 #define N(a) (sizeof a / sizeof a[0])
 	static const u32 def_ecx[] = { 0x453a98, 0x5184a4 }, def_edx[] = { 0x4cd76c }, cls_esi[] = { 0x50a30e };
 	u32 want = N(g_create_calls) + N(g_effect_calls) + N(g_event_calls) + N(g_actions_calls) + N(g_emit_calls) +
-	           N(g_update_calls) + 4, got = 0;
+	           N(g_update_calls) + N(g_fade_calls) + 4, got = 0;
 	const u32 *all[] = { g_create_calls, g_effect_calls, g_event_calls, g_actions_calls, g_emit_calls, g_update_calls,
-	                     def_ecx, def_edx, cls_esi };
+	                     g_fade_calls, def_ecx, def_edx, cls_esi };
 	const u32 counts[] = { N(g_create_calls), N(g_effect_calls), N(g_event_calls), N(g_actions_calls), N(g_emit_calls),
-	                       N(g_update_calls), N(def_ecx), N(def_edx), N(cls_esi) };
+	                       N(g_update_calls), N(g_fade_calls), N(def_ecx), N(def_edx), N(cls_esi) };
 	const u32 targets[] = { P3rCreateParticle_, P3rCreateEffect_, P3rSendEvent_, P3iPerformActionList_, P3iEmitParticle_,
-	                        P3iUpdateParticleClass_, UUrLocalRandom, UUrLocalRandom, UUrLocalRandom };
+	                        P3iUpdateParticleClass_, P3iStartFadeOut_, UUrLocalRandom, UUrLocalRandom, UUrLocalRandom };
 	char v[8];
 	if (GetEnvironmentVariableA("ARKLITE_DECOR_FIX", v, sizeof v) && v[0] == '0') {
 		log_msg("decorative particles: left as Oni draws them (ARKLITE_DECOR_FIX=0)");
 		return;
 	}
 	void *const with[] = { (void *)decor_create_particle, (void *)decor_create_effect, (void *)decor_send_event,
-	                       (void *)decor_actions, (void *)decor_emit, (void *)decor_update_class,
+	                       (void *)decor_actions, (void *)decor_emit, (void *)decor_update_class, (void *)decor_fade,
 	                       (void *)decor_random_ecx_def, (void *)decor_random_edx_def, (void *)decor_random_esi_class };
 	for (u32 k = 0; k < N(all); k++) {   /* all or nothing: half of them would split a class's draws */
 		for (u32 i = 0; i < counts[k]; i++) {

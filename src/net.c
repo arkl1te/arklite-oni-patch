@@ -172,7 +172,7 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           25   /* 25: level slots agreed ("Level slots") */
+#define PROTO           26   /* 26: input packets carry a check sum ("Damaged input packets") */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -369,6 +369,8 @@ typedef struct {
 	u32 base[NPL];         /* host: a player added during the session has inputs from this tick (before: none pressed) */
 	u32 absent;            /* host: players nobody plays (yet): no character, the host makes their inputs */
 	u32 nstreams;
+	u32 oos;               /* host: the players out of sync with it this session ("Every PC is told of a desync") */
+	u32 sum;               /* input_sum: the packet's bytes after the header, this field left out ("Damaged input packets") */
 } PktInput;
 typedef struct {
 	PktHead h;
@@ -674,6 +676,11 @@ static u32 g_checks, g_bad_checks, g_first_bad;
  * alone: 2026-11-20 (v0.6.0), a dedicated server's third player came apart from it and the other
  * player, in sync with the server, saw no sign of it for the 3 minutes the match went on. */
 static u32 g_oos_said;
+/* joiner: the host's g_oos_said, this PC left out. Every PC is told of a desync (2026-11-22, test build a8e213c,
+ * session L31-8724dcb9): only the host and the joiner whose hash differed showed "Out of sync"; the other two
+ * players, in sync with the host, had a chat line that scrolled away, played on and asked afterwards. Now
+ * their screens say which player and the server came apart (mp_hud.c), as long as the match lasts. */
+static u32 g_oos_heard;
 /* Per hash slot, the full image of each character in use (character, then active data), for
  * the dump written at the first desync: Arklite-desync-host.bin / -join.bin */
 typedef struct { u32 index, pad; u8 img[IMG_SIZE]; } CharImage;
@@ -682,6 +689,7 @@ static u32 g_nimages[HASH_SLOTS];
 static u8 *g_cam_set;                  /* the character the joiner's camera was pointed at */
 static u8 g_cam_held;                  /* this PC's camera is standing for players_killcam */
 static u32 g_npackets_sent, g_npackets_recv, g_ninputs_recv, g_last_status, g_send_errors;
+static u32 g_bad_input_packets;   /* "Damaged input packets": this session's */
 
 /* The lobby */
 static int g_match_pending;            /* the level was reloaded for the match: start synced */
@@ -2230,6 +2238,27 @@ static void send_lobby_all(int go)
 		if (g_link[l].used) send_lobby(l, go);
 }
 
+/* Damaged input packets (2026-11-22, test build a8e213c, session L31-8724dcb9: DESYNC at tick 16500).
+ * The host took one tick's input of a joiner as 48 bytes no PC had made (random words, the float
+ * words strip() refuses zeroed: they went through on_input), ran it and passed it on to the other
+ * joiners; the joiner itself ran its real input, and from that tick on only it differed. All four
+ * recordings: every other input of the 18240 ticks the same. A packet's header (magic, protocol,
+ * key) was right; the joiner's ring held its real input for that tick (its recording), and
+ * send_inputs copies from there, so the bytes were damaged between the two games (where can't be
+ * told from the logs; the UDP check sum didn't stop it). An input taken once is never taken again
+ * (on_input keeps the first of each tick), so one damaged packet was enough. So every PKT_INPUT carries a sum of all its
+ * bytes but the header's; one that doesn't add up is dropped whole (the next packet resends everything not
+ * acknowledged) and counted: `net: a damaged input packet from ...` (the first 8 a session) and
+ * the count at the level's end. */
+static u32 input_sum(const PktInput *p, u32 size)
+{
+	u32 at = (u32)((const u8 *)&p->sum - (const u8 *)p), h = 0x811c9dc5u;
+	/* (not the header: send_addr writes the receiver's key into it after this; magic, protocol and
+	 * key are checked on their own) */
+	h = fnv(h, (const u8 *)p + sizeof p->h, at - sizeof p->h);
+	return fnv(h, (const u8 *)p + at + 4, size - at - 4);
+}
+
 /* What a PKT_INPUT to link l carries: if it changes, a new one goes at once */
 static u32 sig_for(int l)
 {
@@ -2269,6 +2298,7 @@ static void send_inputs(int l)
 	p->nplayers = g_nplayers;
 	memcpy(p->base, g_base, sizeof p->base);
 	p->absent = g_absent;
+	if (g_mode == NET_HOST) p->oos = g_oos_said;
 	if (g_mode == NET_HOST && ((absent(l) && k->joining) || spect_place(l))) {   /* its own inputs don't count (yet): what came of them */
 		p->ack[l] = k->spect_gen;
 		p->adv = (int)g_ticks - (int)k->spect_gen;
@@ -2316,6 +2346,7 @@ static void send_inputs(int l)
 			p->nstreams++;
 		}
 	}
+	p->sum = input_sum(p, (u32)(out - buf));
 	send_link(l, buf, (u32)(out - buf));
 	k->sent_sig = sig_for(l);
 }
@@ -2746,6 +2777,12 @@ static void on_input(int l, const PktInput *p, u32 size)
 	u32 now = GetTickCount();
 
 	if (size < sizeof *p || p->nstreams > 2 * NPL) return;   /* (send_inputs: two streams a player at most) */
+	if (input_sum(p, size) != p->sum) {   /* "Damaged input packets" */
+		if (g_bad_input_packets++ < 8)
+			log_msg("net: a damaged input packet from %s (player %d, %u bytes, its sum %08x, its bytes' %08x): dropped, the next one "
+			        "resends its inputs", g_mode == NET_HOST ? mp_name(l) : "the host", l + 1, size, p->sum, input_sum(p, size));
+		return;
+	}
 	for (int q = 0; q < NPL && q < (int)g_nplayers; q++) {
 		if (p->ack[q] > k->ack[q] && p->ack[q] <= have_of(q)) k->ack[q] = p->ack[q];
 		if (g_mode == NET_HOST && p->ack[q] >= g_base[q]) k->knows |= 1u << q;
@@ -2782,6 +2819,7 @@ static void on_input(int l, const PktInput *p, u32 size)
 			                           p->left >> q & 1 ? "left" : "stopped answering");
 		}
 		g_gone = p->gone & all;   /* (one who comes back joins again: no longer gone) */
+		g_oos_heard = p->oos & ~(1u << g_slot);
 		g_left = p->left & g_gone;
 		g_absent = p->absent & all;
 	}
@@ -6787,7 +6825,7 @@ static void session_begin(u32 level)
 	memset(g_peer_ping, 0xff, sizeof g_peer_ping);
 	g_last_hash_tick = g_last_hash = 0;
 	g_checks = g_bad_checks = g_first_bad = 0;
-	g_oos_said = 0;
+	g_oos_said = g_oos_heard = 0;
 	memset(g_published, 0, sizeof g_published);
 	memset(g_pred, 0, sizeof g_pred);
 	g_absent = 0;
@@ -6803,6 +6841,7 @@ static void session_begin(u32 level)
 	g_rb_started = 0;
 	g_rollbacks = g_resim_ticks = g_rb_failed = g_rb_deepest = g_rb_frames = 0;
 	g_npackets_sent = g_npackets_recv = g_ninputs_recv = g_send_errors = 0;
+	g_bad_input_packets = 0;
 	g_last_status = g_wait_since = GetTickCount();
 	g_gen = g_delay;   /* ticks 0..delay-1: no input from any PC */
 	g_start_tick = GS_TICK(ONgGameState);
@@ -7410,8 +7449,9 @@ static void session_end(const char *why)
 		g_rb_started = 0;
 	}
 	if (g_state == S_RUN || g_state == S_LOST || g_state == S_OVER)
-		log_msg("net: level %d ended (%s) after %d ticks (%d s); state hashes: %d compared, %d differed%s",
-		        g_level, why, g_ticks, g_ticks / 60, g_checks, g_bad_checks, g_bad_checks ? ", see DESYNC above" : "");
+		log_msg("net: level %d ended (%s) after %d ticks (%d s); state hashes: %d compared, %d differed%s; %u damaged input "
+		        "packet(s) dropped", g_level, why, g_ticks, g_ticks / 60, g_checks, g_bad_checks,
+		        g_bad_checks ? ", see DESYNC above" : "", g_bad_input_packets);
 	else if (g_state == S_WAIT)
 		log_msg("net: level %d ended (%s) before the match started", g_level, why);
 	lockstep_fpu_watch(0);
@@ -7844,6 +7884,7 @@ void net_hud(NetHud *h)
 	if (g_problem && !g_problem_hidden && g_problem_at && now - g_problem_at < PROBLEM_MS) h->problem = g_problem;
 	if (h->problem == NETBAD_SLOT) str_cpy(h->slot_note, sizeof h->slot_note, g_slot_note);
 	h->desynced = (g_state == S_RUN || g_state == S_LOST) && g_bad_checks;
+	if (g_mode == NET_JOIN && (g_state == S_RUN || g_state == S_LOST)) h->oos = g_oos_heard;
 	if (g_state != S_LOBBY) {
 		h->gone = g_gone;
 		h->left = g_left;

@@ -589,10 +589,13 @@ static void emote_tick(int who, u32 word)
  * screen or the pause menu open has PLAYERS_BUSY_FLAG in every record (net.c make_input), and their
  * character plays an animation for it, the same tick on every PC:
  *   - Konoko's base (konokocore: Konoko, the Furies): KONOKOwatch_idle, looking at her watch;
- *   - Comguy's (Tankers, Ninjas, Thugs, TCTF lites): COMGUYtalk_radio;
+ *   - Comguy's (Tankers, Thugs, TCTF lites, Griffin, Muro...): COMGUYtalk_radio;
  *   - anything else: its own act animations ("act_" in the name, Standing to Standing, the plain
- *     stance; strikercore's STRIKEact_*: give, no, shout, shrug, talk, yes), one after another at
- *     random, each standing at the class's own height (idle_fits).
+ *     stance; strikercore's STRIKEact_*: give, no, shout, shrug, talk, yes: Strikers, Elites,
+ *     Barabas, TCTF SWAT), one after another at random, each standing at the class's own height
+ *     (idle_fits);
+ *   - a class with none of these (the Ninjas, whose chain has only strikercore's taller acts):
+ *     COMGUYtalk_radio all the same, by name (a body within 0.07 of Comguy's height).
  * Each class plays the one its own collection chain holds, so the feet stay on the ground (another
  * body's animation sinks or floats). It starts only while the character stands still (a Stand or an
  * Idle from Standing), blended in over BUSY_STITCH_IN frames (0x4eb340 with a stitch count: 0x4e41e0
@@ -612,6 +615,8 @@ static void emote_tick(int who, u32 word)
 #define BUSY_STITCH_AGAIN       6       /* one act into the next (both start and end standing) */
 #define BUSY_STITCH_OUT         6
 #define BUSY_ACTS_MAX           16
+#define TAG_TRAM                0x5452414d
+#define TMrInstance_GetDataPtr  ((u16 (ONI_FC *)(u32, const char *, void **))0x4232e0)
 #define REC_GAME_LO             0xffe00000u   /* record bits 21-31: move, turn, jump, crouch, punch, kick, block */
 #define REC_GAME_HI             0x000001ffu   /* 32-40: walk, action, hypo, reload, swap, drop, fire 1-3 */
 
@@ -652,6 +657,10 @@ static int busy_anims(u8 *c, u8 **out)
 			for (int j = 0; j < n; j++) dup |= out[j] == a;
 			if (!dup) out[n++] = a;
 		}
+	if (!n) {   /* none of its own (the Ninjas: strikercore's acts are a taller body's): Comguy's radio */
+		u8 *a = 0;
+		if (!TMrInstance_GetDataPtr(TAG_TRAM, named[1], (void **)&a) && a) out[n++] = a;
+	}
 	return n;
 }
 

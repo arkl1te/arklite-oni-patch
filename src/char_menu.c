@@ -1246,9 +1246,6 @@ u32 char_menu_record_word(void)
 		char_menu_level0_changed();
 		roster_resolve();
 	}
-	{ char tn[48]; u8 *tp = 0; u32 tk;   /* TEMP busy test: ARKLITE_TEMP_CLASS=<ONCC name> */
-	  if (GetEnvironmentVariableA("ARKLITE_TEMP_CLASS", tn, sizeof tn) && !TMrInstance_GetDataPtr(TAG_ONCC, tn, &tp) && tp &&
-	      (tk = class_number(tp)) != 0xffffffffu) return PLAYERS_CHOICE_TAG | (tk + 1); }
 	return PLAYERS_CHOICE_TAG | (choice_kept() ? g_roster[g_choice].vnumber[g_choice_var] + 1 : 0);
 }
 

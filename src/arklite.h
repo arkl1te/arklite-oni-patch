@@ -521,6 +521,7 @@ typedef struct {
 	int countdown_ms;          /* -1: none */
 	u32 problem;               /* NETBAD_*: what keeps the joiner out (joiner: of the host's game; host: a joiner) */
 	int desynced;              /* a state hash differed in this match */
+	u32 oos;                   /* joiner: players the host says are out of sync with it (bit per place; this PC's own left out) */
 	u32 present;               /* the players in this lobby or match, a bit per player (gone ones not) */
 	u32 gone, left;            /* match: players who stopped answering, and of them those who left (they stand) */
 	u32 spectators;            /* the spectators' places taken (bits PLS..: net.c "Spectators"), this PC's own included */
