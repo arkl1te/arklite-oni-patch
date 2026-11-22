@@ -192,6 +192,15 @@ most two lines) for a few seconds. The chat also says, in green and without a so
 enters or leaves the game. With the chat closed, messages stay on screen for 10 seconds, then fade
 (`fade` in `[chat]`).
 
+**Status icons**: an animated icon pops up over another player's head while they type in the chat
+(three dots pulsing left to right), type a command, a line starting with `/` (lines scrolling down
+like a computer screen), pick a character in the F2 menu (a rocking question mark), or have the F1
+screen or the pause menu open (pie, bar and ring charts). Each sits in Oni's blue menu frame at 80%
+opacity over 25% black, read from the game's own art. Network games only, and only for players you
+could see (on screen, no wall in between, not cloaked); a muted player's typing doesn't show. Above
+their name and message when those show. The PCs send each other what their player is doing, never
+as game state.
+
 **Chat commands**: a line starting with `/` isn't sent, it's a command. Only you see their answers
 (in light blue).
 

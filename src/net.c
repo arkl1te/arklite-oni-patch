@@ -282,7 +282,7 @@ __declspec(dllimport) u32  WINAPI GetCurrentThreadId(void);
 enum { PKT_HELLO = 1, PKT_START, PKT_INPUT, PKT_BYE, PKT_LOBBY, PKT_NAME,
        PKT_MAP_LIST_REQ, PKT_MAP_LIST, PKT_MAP_REQ, PKT_MAP_DATA, PKT_INFO_REQ, PKT_INFO,
        PKT_CHAT, PKT_CHAT_ACK, PKT_END, PKT_NAMES, PKT_HIST_REQ, PKT_HIST, PKT_COOKIE,
-       PKT_L0_REQ, PKT_L0_DATA, PKT_VOTE };
+       PKT_L0_REQ, PKT_L0_DATA, PKT_VOTE, PKT_STATUS };
 
 #define NPL             NET_SLOTS
 #define PLS             NET_PLAYER_SLOTS   /* the players' places 0..PLS-1; PLS..NPL-1: spectators' (see "Spectators") */
@@ -379,6 +379,14 @@ typedef struct {
 	char name[NPL][MP_NAME_MAX];   /* host: every player's ("" none) */
 	u32 id[NPL];                   /* host: every player's number (/players, /callvote kick; 0 none) */
 } PktNames;
+/* What each player is doing (status_icon.c STATUS_*: chat, command, F2, F1 or menu), only shown as
+ * an icon over their head, never game state. A joiner fills its own place, the host every place;
+ * sent at once on a change and every STATUS_MS. A new type, not a new protocol: every PC in a game
+ * runs the same Arklite.dll (NETBAD_DLL). */
+typedef struct {
+	PktHead h;
+	u8 status[NPL];
+} PktStatus;
 /* Chat (chat.c): only shown, never game state. Each link (host and one joiner) numbers its
  * messages in a stream (random per link); the receiver shows them in order and acknowledges the
  * last one it showed, and the sender sends every unacknowledged one again every CHAT_RESEND_MS. A
@@ -438,8 +446,19 @@ typedef struct {
 	u32 rules;             /* g_char_rules: the mutators */
 	u32 nnames, watching;  /* the names below, a bit per spectator's */
 	char names[NPL][MP_NAME_MAX];   /* the players in the level, then the spectators */
+	/* the Join page's Status (added to protocol 25 the same way: INFO_CONTENTS for a build from before) */
+	char admin[MP_NAME_MAX];   /* the hosting PC's player name ([multiplayer] name) */
+	u32 type;              /* NET_TYPE_*: deathmatch, the only one so far */
+	u32 uptime_s;          /* since it began hosting */
+	int score_limit;       /* 0: none; below 0: reached going down */
+	u32 time_limit;        /* minutes, 0: none */
+	int time_left_s;       /* the match's time left, -1: no match on or no time limit */
+	u32 dedicated;
+	int scores[NPL];       /* each name's score (a spectator's: 0) */
+	int pings[NPL];        /* each name's round trip to the host in ms, -1: not known (the hosting player's own) */
 } PktInfo;
 #define INFO_SHORT ((u32)(u32)&((PktInfo *)0)->rules)   /* protocol 25's answer before Contents and Players */
+#define INFO_CONTENTS ((u32)(u32)&((PktInfo *)0)->admin)   /* ...and before Status */
 
 /* Joining a session in progress: the session's inputs from its first tick. The joiner asks for
  * ticks from..from+count-1; the host answers with as many PKT_HIST as they take (up to what it has).
@@ -509,6 +528,8 @@ typedef struct {
 	u32 ping_sum, ping_n, ping_max;   /* round trips since the last 30 s log line */
 	u32 last_lobby, last_end;
 	u32 last_names, names_at;   /* host: g_names_serial last sent, and when */
+	u8 status_sent[NPL];        /* host: the statuses last sent it (send_status), and when */
+	u32 status_at;
 	struct { u32 tick, hash; } theirs[HASH_SLOTS];
 	u32 checked[HASH_SLOTS];          /* the tick each slot was last compared at */
 	struct { u32 seq, at, from, to; char text[CHAT_MAX]; } chat_out[CHAT_QUEUE];
@@ -766,6 +787,7 @@ static int g_startup_mode;             /* set by the environment or Arklite.ini 
 /* Dedicated server (server.c; "Dedicated server" below): the host's player always watches and
  * isn't one of the players; joiners learn it from LOBBY */
 static int g_dedicated;                /* host: this is a dedicated server */
+static u32 g_host_since;               /* host: when it began hosting (the Join page's Server Uptime) */
 static int g_ded_host;                 /* joiner: the host said it's one */
 static const char *g_lobby_note;       /* the next send_lobby_addr's note (a kick's) */
 static char g_kick_note[64];           /* joiner: the server removed this PC: why ("" no) */
@@ -2336,6 +2358,43 @@ static void send_names(u32 now)
 		send_link(l, &p, sizeof p);
 		k->last_names = g_names_serial;
 		k->names_at = now;
+	}
+}
+
+/* Statuses (status_icon.c): a joiner sends its own player's to the host, the host every player's
+ * to every joiner; at once on a change, else every STATUS_MS (a lost one is put right then) */
+#define STATUS_MS 500
+static void send_status(u32 now)
+{
+	static int sent = -1;
+	static u32 sent_at;
+	PktStatus p;
+	u8 all[NPL];
+
+	if (g_mode == NET_JOIN) {
+		int s = status_local();
+		if (!g_link[0].used || g_slot < 0 || g_slot >= NPL || (s == sent && now - sent_at < STATUS_MS)) return;
+		memset(&p, 0, sizeof p);
+		head(&p.h, PKT_STATUS);
+		p.status[g_slot] = (u8)s;
+		send_to_host(&p, sizeof p);
+		sent = s;
+		sent_at = now;
+		return;
+	}
+	all[0] = (u8)(g_dedicated ? STATUS_NONE : status_local());
+	for (int q = 1; q < NPL; q++) all[q] = (u8)(g_link[q].used ? status_of(q) : STATUS_NONE);
+	for (int l = 1; l < NPL; l++) {
+		Link *k = &g_link[l];
+		int same = 1;
+		for (int q = 0; q < NPL; q++) same &= all[q] == k->status_sent[q];
+		if (!live(l) || (same && now - k->status_at < STATUS_MS)) continue;
+		memset(&p, 0, sizeof p);
+		head(&p.h, PKT_STATUS);
+		memcpy(p.status, all, NPL);
+		send_link(l, &p, sizeof p);
+		memcpy(k->status_sent, all, NPL);
+		k->status_at = now;
 	}
 }
 
@@ -5515,16 +5574,31 @@ static void answer_info(const u8 *buf, u32 n, const SOCKADDR_IN *to)
 	p.rules = g_char_rules;
 	{
 		u32 mine = g_dedicated ? ~1u : ~0u, present = g_state == S_IDLE ? !g_dedicated : present_mask() & mine;
+		int playing = g_state != S_IDLE && g_state != S_LOBBY;
 		for (int l = 0; l < NPL && p.nnames < NPL; l++) {
 			int watching = spect_place(l);
 			if (watching ? !g_link[l].used : !(present >> l & 1)) continue;
 			str_cpy(p.names[p.nnames], MP_NAME_MAX, mp_name(l));
 			if (watching) p.watching |= 1u << p.nnames;
+			p.scores[p.nnames] = playing && !watching ? players_score(l) : 0;
+			p.pings[p.nnames] = l && g_link[l].used ? g_link[l].ping : -1;
 			p.nnames++;
 		}
+		/* Status */
+		str_cpy(p.admin, sizeof p.admin, mp_name_local());
+		p.type = NET_TYPE_DEATHMATCH;
+		p.uptime_s = (GetTickCount() - g_host_since) / 1000;
+		p.score_limit = g_score_limit;
+		p.time_limit = g_time_limit;
+		p.time_left_s = -1;
+		if (playing && !g_warm && g_time_limit) {
+			int t = players_time_left();   /* ticks, 60 a second */
+			if (t >= 0) p.time_left_s = (t + 59) / 60;
+		}
+		p.dedicated = g_dedicated != 0;
 	}
-	/* no longer than the question (see "Strangers"): a build of 25 before Contents asks the short way */
-	send_addr(&p, n >= sizeof p ? sizeof p : INFO_SHORT, to);
+	/* no longer than the question (see "Strangers"): a build of 25 before Contents or Status asks the short way */
+	send_addr(&p, n >= sizeof p ? sizeof p : n >= INFO_CONTENTS ? INFO_CONTENTS : INFO_SHORT, to);
 }
 
 /* host: what the server list shows of this game (helper.c's BEAT), as PKT_INFO says it */
@@ -6634,6 +6708,12 @@ static void receive(void)
 				mp_name_set(q, name);
 				if (spect_place(q) && name[0]) g_spect_names |= 1u << q;
 			}
+		} else if (h->type == PKT_STATUS && (u32)n >= sizeof(PktStatus)) {
+			const PktStatus *p = (const PktStatus *)buf;
+			if (g_mode == NET_HOST) status_set(l, p->status[l]);   /* its own place only */
+			else
+				for (int q = 0; q < NPL; q++)
+					if (q != g_slot) status_set(q, p->status[q]);
 		} else if ((h->type == PKT_CHAT && (u32)n >= sizeof(PktChat)) || (h->type == PKT_CHAT_ACK && (u32)n >= sizeof(PktChatAck))) {
 			if (h->type == PKT_CHAT) chat_received(l, (const PktChat *)buf);
 			else chat_acked(l, (const PktChatAck *)buf);
@@ -8378,6 +8458,7 @@ static u32 net_update_frame(u32 count, void *actions, u32 *ticks_run)
 	vote_keys();
 	vote_frame(now);   /* (a passed map vote reloads the level: S_IDLE below) */
 	send_names(now);
+	send_status(now);
 	chat_resend_due(now);
 	u32 wanted = GS_SERVER_TIME(gs) - GS_TICK(gs);
 	if (wanted > 6) wanted = 6;
@@ -10229,6 +10310,7 @@ void net_menu_host(u32 port, const char *name, u32 max_players, u32 time_limit, 
 	set_char_rules(char_rules & NET_MUTATORS_ALL, "the Host dialog's");
 	motd_load();
 	g_server_id = GetTickCount() * 2654435761u ^ (u32)GetCurrentProcessId();
+	g_host_since = GetTickCount();
 	net_prepare();
 	load_install();
 	pid_start();
@@ -10468,7 +10550,7 @@ int net_query_poll(NetServerInfo *out)
 			out->map_ok = p->map_ok;
 			out->nmods = p->nmods;
 			memcpy(out->mods, p->mods, sizeof out->mods);
-			if ((u32)n >= sizeof *p) {   /* (a build of 25 from before Contents: none) */
+			if ((u32)n >= INFO_CONTENTS) {   /* (a build of 25 from before Contents: none) */
 				out->has_contents = 1;
 				out->rules = p->rules;
 				out->nnames = p->nnames < NPL ? p->nnames : NPL;
@@ -10477,6 +10559,22 @@ int net_query_poll(NetServerInfo *out)
 					memcpy(out->names[i], p->names[i], sizeof out->names[i]);
 					out->names[i][sizeof out->names[i] - 1] = 0;
 					clean_text(out->names[i], sizeof out->names[i]);
+				}
+			}
+			if ((u32)n >= sizeof *p) {   /* (a build of 25 from before Status: none) */
+				out->has_status = 1;
+				memcpy(out->admin, p->admin, sizeof out->admin);
+				out->admin[sizeof out->admin - 1] = 0;
+				clean_text(out->admin, sizeof out->admin);
+				out->type = p->type;
+				out->uptime_s = p->uptime_s;
+				out->score_limit = p->score_limit;
+				out->time_limit = p->time_limit;
+				out->time_left_s = p->time_left_s;
+				out->dedicated = p->dedicated != 0;
+				for (u32 i = 0; i < out->nnames; i++) {
+					out->scores[i] = p->scores[i];
+					out->pings[i] = p->pings[i];
 				}
 			}
 		}
@@ -10623,6 +10721,7 @@ void net_install(void)
 	}
 	g_startup_mode = 1;
 	g_server_id = GetTickCount() * 2654435761u ^ (u32)GetCurrentProcessId();
+	g_host_since = GetTickCount();
 
 	if (g_mode == NET_HOST) {   /* ARKLITE_HOST=1, or a port number */
 		u32 v = 0;

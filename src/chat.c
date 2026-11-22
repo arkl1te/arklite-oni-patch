@@ -1423,6 +1423,15 @@ int chat_blocking(void) { return g_open || g_hold; }
 
 int chat_typing(void) { return g_open; }
 
+/* status_icon.c: the line would be a command if sent now (send's test) */
+int chat_typing_command(void)
+{
+	char t[CHAT_MAX];
+	if (!g_open) return 0;
+	clean(t, g_in);
+	return t[0] == '/';
+}
+
 /* Oni's key reads (0x403220): only the mouse buttons while the chat has the keyboard */
 static short WINAPI key_poll(int vk)
 {

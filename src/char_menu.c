@@ -1453,6 +1453,7 @@ void hud_textures_prepare(void)
 	if (done) return;
 	done = 1;
 	obit_textures_prepare();   /* the kill feed's icons */
+	status_icons_prepare();    /* the players' status icons */
 	mp_hud_prepare();          /* the text's fonts (big_font.c) */
 	if (!g_resolved) roster_resolve();
 	places = g_count > 48 ? g_count : 48;   /* room for a level0 with more mods later */
@@ -1469,6 +1470,7 @@ void hud_textures_prepare(void)
 
 /* For chat.c and mp_names.c (one color only: M3rDraw_Bitmap repeats a texture past its size) */
 u8 *hud_solid(u16 argb1555, const char *name) { return solid(argb1555, name); }
+u8 *hud_texture(int w, int h, const char *name) { return texture_new(w, h, name); }
 void hud_rect(u8 *texture, int x, int y, int w, int h, u32 alpha) { rect(texture, x, y, w, h, alpha); }
 void hud_rect_shade(u8 *texture, int x, int y, int w, int h, u32 shade, u32 alpha)
 {

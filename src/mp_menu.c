@@ -425,41 +425,67 @@ static void box_draw(WMtWindow *w)
 	DCrDraw_End(dc, w);
 }
 
-/* A smaller button (the Join page's Contents and Players, user 2026-11-22): the button art scaled
- * down whole, as a picture would be, never squashed: each of its nine parts drawn on its own with
- * the corners and edges at `scale` of their size (Oni's own drawer keeps them full size, or squeezes
- * them unevenly when the button is too small), the middle filling the rest. */
+/* A smaller button (the Join page's Contents and Status, the user's picture of 2026-11-22): the
+ * 130x40 button art with bands cut out of it, every pixel left 1:1 (never scaled, never Oni's
+ * squeeze). Matched pixel for pixel on the picture: art columns 36-45 and 92-101 and rows 24-29 go,
+ * 110x34. The off art's columns 91-118 are all alike, so the second cut could be anywhere there; at
+ * 92 it spares the checked art's three green pills (at 108 two of them went). Each of the nine
+ * parts is drawn in the pieces the cuts leave of it, its UVs swapped into the middle's place. */
 #define BNcFlag_Toggle   0x20000
 #define MAX_MINI_BUTTONS 2
-#define MINI_TITLE_DX    2      /* the title from Oni's centered place (see small_button_proc), 25 px tall */
-#define MINI_TITLE_DX_ON 4
-#define MINI_TITLE_DY    3
+#define MINI_W           110
+#define MINI_H           34
+#define MINI_TITLE_DY    2      /* the picture's title: 2 px under Oni's centering on 34 px */
+static const short g_cutCols[][2] = { { 36, 46 }, { 92, 102 } };   /* art columns cut out, in order */
+static const short g_cutRows[][2] = { { 24, 30 } };                /* art rows */
 static WMtWindow *g_mini[MAX_MINI_BUTTONS];
 static int g_nmini;
 
-static void scaled_parts_draw(WMtWindow *w, void *part, float scale)
+/* the pieces of art pixels [a, b) the cuts leave: {art start, length, place in the button} */
+static int cut_axis(int a, int b, const short (*cut)[2], int ncut, int (*out)[3])
 {
-	float *uv, saved[8], mid[8];
-	int cw[3], rh[3];
+	int n = 0, s = a;
+	for (int k = 0; k <= ncut && s < b; k++) {
+		int e = k < ncut && cut[k][0] < b ? cut[k][0] : b, before = 0;
+		if (e > s) {
+			for (int j = 0; j < ncut; j++) before += cut[j][1] <= s ? cut[j][1] - cut[j][0] : cut[j][0] < s ? s - cut[j][0] : 0;
+			out[n][0] = s, out[n][1] = e - s, out[n][2] = s - before, n++;
+			s = e;
+		}
+		if (k < ncut && cut[k][0] <= s && cut[k][1] > s) s = cut[k][1];
+	}
+	return n;
+}
+
+static void cut_parts_draw(WMtWindow *w, void *part)
+{
+	float *uv, saved[8];
+	int X[4], Y[4], cols[4][3], rows[4][3];
 	u8 *pd;
 	void *dc;
 
 	if (!part || !(pd = PSrPartSpec_Prepared(PSgPreparedTable, part)) || !(dc = DCrDraw_Begin(w))) return;
-	uv = (float *)(pd + 0x80);   /* the middle's UVs: each part's go there in turn */
-	for (int i = 0; i < 8; i++) saved[i] = mid[i] = uv[i];
-	cw[0] = (int)(*(short *)(pd + 0x120) * scale + 0.5f);
-	cw[2] = (int)(*(short *)(pd + 0x122) * scale + 0.5f);
-	rh[0] = (int)(*(short *)(pd + 0x124) * scale + 0.5f);
-	rh[2] = (int)(*(short *)(pd + 0x126) * scale + 0.5f);
-	cw[1] = WIN_W(w) - cw[0] - cw[2];
-	rh[1] = WIN_H(w) - rh[0] - rh[2];
-	for (int c = 0, x = 0; c < 3; x += cw[c++])
-		for (int r = 0, y = 0; r < 3; y += rh[r++]) {
-			const float *from = c == 1 && r == 1 ? mid : (const float *)(pd + (c * 3 + r) * 32);
-			short at[2] = { (short)x, (short)y };
-			if (cw[c] <= 0 || rh[r] <= 0) continue;
-			for (int i = 0; i < 8; i++) uv[i] = from[i];
-			DCrDrawPart(dc, part, PS_MIDDLE_MIDDLE, at, cw[c], rh[r], 0xff);
+	uv = (float *)(pd + 0x80);   /* the middle's UVs: each piece's go there in turn */
+	for (int i = 0; i < 8; i++) saved[i] = uv[i];
+	X[0] = 0, X[1] = *(short *)(pd + 0x120), X[2] = BUTTON_W - *(short *)(pd + 0x122), X[3] = BUTTON_W;
+	Y[0] = 0, Y[1] = *(short *)(pd + 0x124), Y[2] = BUTTON_H - *(short *)(pd + 0x126), Y[3] = BUTTON_H;
+	for (int c = 0; c < 3; c++)
+		for (int r = 0; r < 3; r++) {
+			const float *p = c == 1 && r == 1 ? saved : (const float *)(pd + (c * 3 + r) * 32);
+			float u0 = p[0], du = p[2] - p[0], v0 = p[1], dv = p[5] - p[1];
+			int nc, nr;
+			if (X[c + 1] <= X[c] || Y[r + 1] <= Y[r]) continue;
+			nc = cut_axis(X[c], X[c + 1], g_cutCols, sizeof g_cutCols / sizeof *g_cutCols, cols);
+			nr = cut_axis(Y[r], Y[r + 1], g_cutRows, sizeof g_cutRows / sizeof *g_cutRows, rows);
+			for (int i = 0; i < nc; i++)
+				for (int j = 0; j < nr; j++) {
+					short at[2] = { (short)cols[i][2], (short)rows[j][2] };
+					uv[0] = uv[4] = u0 + du * (float)(cols[i][0] - X[c]) / (float)(X[c + 1] - X[c]);
+					uv[2] = uv[6] = u0 + du * (float)(cols[i][0] + cols[i][1] - X[c]) / (float)(X[c + 1] - X[c]);
+					uv[1] = uv[3] = v0 + dv * (float)(rows[j][0] - Y[r]) / (float)(Y[r + 1] - Y[r]);
+					uv[5] = uv[7] = v0 + dv * (float)(rows[j][0] + rows[j][1] - Y[r]) / (float)(Y[r + 1] - Y[r]);
+					DCrDrawPart(dc, part, PS_MIDDLE_MIDDLE, at, cols[i][1], rows[j][1], 0xff);
+				}
 		}
 	for (int i = 0; i < 8; i++) uv[i] = saved[i];
 	DCrDraw_End(dc, w);
@@ -499,21 +525,14 @@ static u32 ONI_FC small_button_proc(WMtWindow *w, u32 msg, u32 p1, u32 p2)
 	for (int i = 0; i < g_nbox && !ours; i++) ours = box = g_box[i] == w;
 	for (int i = 0; i < g_nmini && !ours; i++) if (g_mini[i] == w) ours = 1, box = 2;
 	if (!ours || msg != WMcMessage_Paint || !(ctx = ONiUI_GetContext())) return g_buttonProc(w, msg, p1, p2);
-	if (box == 2 && (WIN_STYLE(w) & BNcStyle_HasBackground)) {   /* the scaled art, then the title alone */
+	if (box == 2 && (WIN_STYLE(w) & BNcStyle_HasBackground)) {   /* the cut art, then the title alone */
 		int on = (WIN_LONG0(w) & (BNcFlag_Hilite | BNcFlag_Toggle)) != 0;
-		short x = WIN_X(w), y = WIN_Y(w);
-		scaled_parts_draw(w, *(void **)(ctx + (on ? UI_BUTTON_ON : UI_BUTTON_OFF)), (float)WIN_H(w) / BUTTON_H);
-		/* Oni centers the title on the whole rectangle; the art's body (inside the left bracket, under
-		 * the top tab, and the pressed art's green bar too) is right of and under that. Measured on the
-		 * 92x25 toggles (user, 2026-11-22; 100% and 200% screenshots): the body's middle is 1.5 px right
-		 * (3.5 pressed) of the title's ink, its middle 2.5 to 2.75 px under the capitals' middle. Whole
-		 * menu pixels: 2 (4) right, 3 down, half a pixel at most from the middle at both scales. */
-		WIN_X(w) = (short)(x + (on ? MINI_TITLE_DX_ON : MINI_TITLE_DX));
+		short y = WIN_Y(w);
+		cut_parts_draw(w, *(void **)(ctx + (on ? UI_BUTTON_ON : UI_BUTTON_OFF)));
 		WIN_Y(w) = (short)(y + MINI_TITLE_DY);
 		WIN_STYLE(w) &= ~BNcStyle_HasBackground;
 		r = g_buttonProc(w, msg, p1, p2);
 		WIN_STYLE(w) |= BNcStyle_HasBackground;
-		WIN_X(w) = x;
 		WIN_Y(w) = y;
 		return r;
 	}
@@ -597,7 +616,7 @@ static WMtWindow *box_button_add(WMtWindow *dialog, WMtWindow *anchor, WMtWindow
 	return b;
 }
 
-/* A button w x h (h under 40) with the button art scaled down whole (see scaled_parts_draw) */
+/* A MINI_W x MINI_H button: the button art with bands cut out (see cut_parts_draw) */
 static WMtWindow *mini_button_add(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *src, u32 style, const char *text, u32 id,
                                   int x, int y, int w, int h)
 {
@@ -1379,11 +1398,13 @@ static void *g_hostHookOld;
 static int g_hostMapOk, g_hostShown;   /* the download line: 1 says the final value */
 static u32 g_hostMapBytes;
 
-/* A row of a mods list: the Host page's (a mod, bold), or the Join page's Contents and Players
+/* A row of a mods list: the Host page's (a mod, bold), or the Join page's Contents and Status
  * (ROW_ITEM and ROW_TEXT plain orange, ROW_HEAD bold blue, ROW_PAIR a bold blue label and a plain
- * orange value; items indented) */
-enum { ROW_MOD, ROW_HEAD, ROW_PAIR, ROW_ITEM, ROW_TEXT };
-typedef struct { char name[64], size[64]; int kind; } ModRow;
+ * orange value; items indented; ROW_COLS and ROW_PLAYER three columns, bold blue and plain orange:
+ * name, score, ping; ROW_PICTURE a row of the map's picture, or its place with name in it;
+ * ROW_RULE a line across) */
+enum { ROW_MOD, ROW_HEAD, ROW_PAIR, ROW_ITEM, ROW_TEXT, ROW_COLS, ROW_PLAYER, ROW_PICTURE, ROW_RULE };
+typedef struct { char name[64], size[64], third[16]; int kind, arg; } ModRow;
 static ModRow g_mods[MAX_MODS + 1];
 static int g_nmods;
 
@@ -1719,21 +1740,56 @@ static void mods_rows_begin(void)
 	if (g_modsList) WMrMessage_Send(g_modsList, LBcMessage_Reset, 0, 0);
 }
 
-static void mods_row_kind(int kind, const char *name, const char *size)
+/* Rows made every frame (the Join page's Status: its uptime and time left change by the second)
+ * are staged here: the list is only reset when their number or kinds differ (another server,
+ * the other tab), else their texts change in place and the list keeps its scroll */
+static ModRow g_stage[MAX_MODS + 1];
+static int g_nstage, g_staging;
+static void list_scroll_fit(WMtWindow *l, int rows);
+
+static void mods_row_full(int kind, const char *name, const char *size, const char *third, int arg)
 {
 	ModRow *m;
 	u32 index;
 
-	if (g_nmods >= MAX_MODS + 1) return;
-	m = &g_mods[g_nmods];
+	if (g_staging) {
+		if (g_nstage >= MAX_MODS + 1) return;
+		m = &g_stage[g_nstage++];
+	} else {
+		if (g_nmods >= MAX_MODS + 1) return;
+		m = &g_mods[g_nmods];
+	}
 	m->kind = kind;
+	m->arg = arg;
 	str_cpy(m->name, sizeof m->name, name);
 	str_cpy(m->size, sizeof m->size, size);
+	str_cpy(m->third, sizeof m->third, third);
+	if (g_staging) return;
 	if (g_modsList) {
 		index = WMrMessage_Send(g_modsList, LBcMessage_AddString, (u32)m->name, 0);
 		WMrMessage_Send(g_modsList, LBcMessage_SetItemData, (u32)g_nmods, index);
 	}
 	g_nmods++;
+}
+
+static void mods_row_kind(int kind, const char *name, const char *size)
+{
+	mods_row_full(kind, name, size, "", 0);
+}
+
+/* The staged rows into the list (fresh: reset it, its scroll back to the top) */
+static void mods_rows_commit(int fresh)
+{
+	int same = !fresh && g_nstage == g_nmods;
+	for (int i = 0; same && i < g_nstage; i++) same = g_stage[i].kind == g_mods[i].kind;
+	g_staging = 0;
+	if (same) {
+		memcpy(g_mods, g_stage, (u32)g_nstage * sizeof *g_stage);
+		return;
+	}
+	mods_rows_begin();
+	for (int i = 0; i < g_nstage; i++) mods_row_full(g_stage[i].kind, g_stage[i].name, g_stage[i].size, g_stage[i].third, g_stage[i].arg);
+	list_scroll_fit(g_modsList, g_nmods);
 }
 
 static void mods_row(const char *name, const char *size)
@@ -1782,6 +1838,71 @@ static void list_scroll_fit(WMtWindow *l, int rows)
 }
 
 #define ROW_INDENT 10
+#define COL_PING_R   8      /* the Status players' columns: Ping's right edge from the row's */
+#define COL_SCORE_R  52     /* ...Score's */
+#define PIC_BOX_W    160    /* the picture's place when there's none (a question mark, "No preview available") */
+#define RULE_COLOR   0xff3a5a8c   /* the separator: the frames' blue, darker */
+
+/* the row's top left in menu pixels (the list's place summed up its parents) */
+static void row_origin(u32 p2, int *x, int *y)
+{
+	const u8 *d = (const u8 *)p2;
+	*x = *(const short *)(d + 0x10);
+	*y = *(const short *)(d + 0x12);
+	for (WMtWindow *w = *(WMtWindow *const *)(d + 4); w; w = WIN_PARENT(w)) *x += WIN_X(w), *y += WIN_Y(w);
+}
+
+static void white_rect(int x, int y, int w, int h, u32 shade)
+{
+	if (!g_symWhite && !(g_symWhite = hud_solid(0xffff, "arklite_menu_white"))) return;
+	hud_rect_shade(g_symWhite, x, y, w, h, shade, 0xff);
+}
+
+/* text right-aligned at right (from the row's left, as list_draw_text_font's x) */
+static void draw_right(u32 p2, int right, const char *text, u32 color, const UiFont *font)
+{
+	int w = ui_text_width_style(text, font->style == 1);
+	list_draw_text_font(p2, right - w, w + 2, text, color, font);
+}
+
+/* The Status tab's own rows: the players' columns, the map's picture, the separator */
+static int status_draw_row(u32 p2, const ModRow *m, int width)
+{
+	int x, y, rh = *(const short *)(((const u8 *)p2) + 0x16) - *(const short *)(((const u8 *)p2) + 0x12);
+
+	if (m->kind == ROW_COLS || m->kind == ROW_PLAYER) {
+		const UiFont *f = m->kind == ROW_COLS ? &g_rowBold : &g_rowPlain;
+		u32 color = m->kind == ROW_COLS ? UI_BLUE : UI_ORANGE;
+		list_draw_text_font(p2, 0, width - COL_SCORE_R - ui_text_width_style("Score", 1) - 10, m->name, color, f);
+		draw_right(p2, width - COL_SCORE_R, m->size, color, f);
+		draw_right(p2, width - COL_PING_R, m->third, color, f);
+		return 1;
+	}
+	row_origin(p2, &x, &y);
+	if (m->kind == ROW_RULE) {
+		white_rect(x + 3, y + rh / 2, width - 6, 1, RULE_COLOR);
+		return 1;
+	}
+	{	/* ROW_PICTURE: arg = slice | state << 4 | picture width << 8 */
+		int slice = m->arg & 15, state = m->arg >> 4 & 15, pw = m->arg >> 8;
+		if (state == MAPPIC_READY) {
+			map_preview_draw(slice, x + 3 + (width - 6 - pw) / 2, y);
+			return 1;
+		}
+		x += 3 + (width - 6 - PIC_BOX_W) / 2;   /* the empty place: its outline, the name in the middle row */
+		white_rect(x, y, 1, rh, RULE_COLOR);
+		white_rect(x + PIC_BOX_W - 1, y, 1, rh, RULE_COLOR);
+		if (slice == 0) white_rect(x, y, PIC_BOX_W, 1, RULE_COLOR);
+		if (slice == MAPPIC_ROWS - 1) white_rect(x, y + rh - 1, PIC_BOX_W, 1, RULE_COLOR);
+		if (m->name[0]) {
+			const UiFont *f = m->name[0] == '?' ? &g_rowBold : &g_rowPlain;
+			int w = ui_text_width_style(m->name, f->style == 1);
+			list_draw_text_font(p2, (width - 6 - w) / 2, w + 2, m->name, UI_ORANGE, f);
+		}
+	}
+	return 1;
+}
+
 /* A mods row: the name, the size at the right */
 static int mods_draw_row(u32 p2)
 {
@@ -1796,6 +1917,7 @@ static int mods_draw_row(u32 p2)
 		WMtWindow *list = *(WMtWindow *const *)(d + 4), *bar = list ? WIN_FIRSTCHILD(list) : 0;
 		if (bar && (WIN_STYLE(list) & LBcStyle_HasScrollbar) && !WIN_VISIBLE(bar)) width += WIN_W(bar) - 1;
 	}
+	if (g_mods[i].kind >= ROW_COLS) return status_draw_row(p2, &g_mods[i], width);
 	if (g_mods[i].kind != ROW_MOD) {
 		const ModRow *m = &g_mods[i];
 		int x = m->kind == ROW_ITEM ? ROW_INDENT : 0;
@@ -2285,7 +2407,7 @@ int mp_menu_host(const char *const *maps, int nmaps, int start, int (*map_dir)(i
 /* ---- Join ----------------------------------------------------------------------------------- */
 
 enum { ID_JOIN_PLAY = 1, ID_JOIN_BACK = 2, ID_JOIN_ADD = 3, ID_JOIN_REMOVE = 4, ID_JOIN_REFRESH = 5, ID_JOIN_SPECTATE = 6, ID_JOIN_LIST = 100,
-       ID_JOIN_ADDRESS = 120, ID_JOIN_MODS = 130, ID_JOIN_CONTENTS = 140, ID_JOIN_PLAYERS = 141 };
+       ID_JOIN_ADDRESS = 120, ID_JOIN_MODS = 130, ID_JOIN_CONTENTS = 140, ID_JOIN_STATUS = 141 };
 #define JOIN_COLUMNS    4      /* Server, Ping, Players, Version: drawn into each row of the one list */
 #define MAX_BOOKMARKS   64
 #define ADDRESS_MAX     64
@@ -2360,8 +2482,8 @@ static void list_select(int row)
 }
 static WMtWindow *g_jdialog, *g_address, *g_infoName, *g_infoVersion, *g_jstatus, *g_jtotal;
 static char g_shown[5][TEXT_MAX];
-static u32 g_jmodsKey = 1;         /* what the Contents or Players list shows (join_panel_key), 1: nothing yet */
-static int g_jpanel;               /* the right column shows 0 Contents, 1 Players (kept while Oni runs) */
+static u32 g_jmodsKey = 1;         /* whose Contents or Status the list shows (join_panel_key), 1: nothing yet */
+static int g_jpanel;               /* the right column shows 0 Contents, 1 Status (kept while Oni runs) */
 static void *g_joinHookOld;
 static char *g_joinFolder;
 static u32 g_joinFolderSize, *g_joinLevel;
@@ -2876,7 +2998,7 @@ static void join_frame(void)
 	}
 }
 
-/* ---- The right column: the selected server's Contents (map, mutators, mods) or Players, and this
+/* ---- The right column: the selected server's Contents (map, mutators, mods) or Status, and this
  * PC's download to join it ---- */
 
 static u32 join_panel_key(const Bookmark *b)
@@ -2940,21 +3062,68 @@ static void join_contents_rows(const Bookmark *b)
 	}
 }
 
-/* The Players rows: everyone in the level, spectators after the players */
-static void join_players_rows(const Bookmark *b)
+/* Server Uptime: "seconds ago", "1m", "1h 12m", "2d 16h 59m" (the user's, 2026-11-22) */
+static void uptime_text(char *out, u32 sec)
 {
-	char line[64];
+	if (sec < 60) str_cpy(out, 32, "seconds ago");
+	else if (sec < 3600) fmt(out, "%um", sec / 60);
+	else if (sec < 86400) fmt(out, "%uh %um", sec / 3600, sec / 60 % 60);
+	else fmt(out, "%ud %uh %um", sec / 86400, sec / 3600 % 24, sec / 60 % 60);
+}
 
-	if (!b->info.has_contents) {
+/* The Status rows (made every frame, see mods_rows_commit): the server's settings and state, the
+ * map's picture, then the players with their scores and pings, spectators after them. The uptime
+ * and the time left go on from the last answer (the selected server answers every second). */
+static void join_status_rows(const Bookmark *b, u32 now)
+{
+	const NetServerInfo *s = &b->info;
+	u32 since = b->have_info ? (now - b->last_reply) / 1000 : 0;
+	int st = s->has_status, pw = 0, ph = 0, state;
+	char v[48], score[16], ping[16];
+
+	mods_row_kind(ROW_PAIR, "Admin name:", st && s->admin[0] ? s->admin : "-");
+	mods_row_kind(ROW_PAIR, "Type:", st ? (s->type == NET_TYPE_DEATHMATCH ? "Deathmatch" : "?") : "-");
+	if (st) uptime_text(v, s->uptime_s + since);
+	mods_row_kind(ROW_PAIR, "Server Uptime:", st ? v : "-");
+	if (st && s->score_limit) fmt(v, "%d", s->score_limit);
+	mods_row_kind(ROW_PAIR, "Score limit:", !st ? "-" : s->score_limit ? v : "None");
+	if (st && s->time_limit) fmt(v, "%u", s->time_limit);
+	mods_row_kind(ROW_PAIR, "Time limit:", !st ? "-" : s->time_limit ? v : "None");
+	if (st && s->time_left_s >= 0) {
+		int left = s->time_left_s - (int)since;
+		if (left < 0) left = 0;
+		if (left >= 3600) fmt(v, "%d:%02d:%02d", left / 3600, left / 60 % 60, left % 60);
+		else fmt(v, "%d:%02d", left / 60, left % 60);
+	}
+	mods_row_kind(ROW_PAIR, "Remaining Time:", st && s->time_left_s >= 0 ? v : "-");
+	mods_row_kind(ROW_PAIR, "Server Mode:", !st ? "-" : s->dedicated ? "Dedicated" : "Hosted");
+
+	/* the map's picture (map_preview.c, on its thread): MAPPIC_ROWS rows, the middle one naming
+	 * what's there instead of it */
+	state = map_preview(s->folder, s->map, &pw, &ph);
+	for (int k = 0; k < MAPPIC_ROWS; k++) {
+		const char *say = k != MAPPIC_ROWS / 2 ? "" : state == MAPPIC_MISSING ? "?" : state == MAPPIC_NONE ? "No preview available" : "";
+		mods_row_full(ROW_PICTURE, say, "", "", k | state << 4 | (state == MAPPIC_READY ? pw : 0) << 8);
+	}
+	mods_row_kind(ROW_RULE, "", "");
+
+	mods_row_full(ROW_COLS, "Players", "Score", "Ping", 0);
+	if (!s->has_contents) {
 		mods_row_kind(ROW_TEXT, "-", "");
 		return;
 	}
-	for (u32 i = 0; i < b->info.nnames && i < NET_SLOTS; i++) {
-		if (b->info.watching >> i & 1) fmt(line, "%s (spectating)", b->info.names[i]);
-		else str_cpy(line, sizeof line, b->info.names[i]);
-		mods_row_kind(ROW_TEXT, line, "");
+	for (u32 i = 0; i < s->nnames && i < NET_SLOTS; i++) {
+		int watching = s->watching >> i & 1;
+		char line[64];
+		if (watching) fmt(line, "%s (spectating)", s->names[i]);
+		else str_cpy(line, sizeof line, s->names[i]);
+		score[0] = 0;
+		if (st && !watching) fmt(score, "%d", s->scores[i]);
+		if (st && s->pings[i] >= 0) fmt(ping, "%d", s->pings[i]);
+		else str_cpy(ping, sizeof ping, "-");
+		mods_row_full(ROW_PLAYER, line, score, ping, 0);
 	}
-	if (!b->info.nnames) mods_row_kind(ROW_TEXT, "Nobody yet", "");
+	if (!s->nnames) mods_row_kind(ROW_TEXT, "Nobody yet", "");
 }
 
 /* The right column's rows (rebuilt only when they change) and the Total download line in text */
@@ -2963,11 +3132,17 @@ static void join_panel_show(const Bookmark *b, char *text)
 	u32 key = join_panel_key(b), bytes;
 	char size[24];
 
-	if (key != g_jmodsKey) {
+	if (b && g_jpanel) {   /* Status: made every frame; the scroll goes back to the top for another server */
+		key = (b->token * 0x9e3779b1u ^ 0x5a17u) | 3;
+		g_staging = 1;
+		g_nstage = 0;
+		join_status_rows(b, GetTickCount());
+		mods_rows_commit(key != g_jmodsKey);
+		g_jmodsKey = key;
+	} else if (key != g_jmodsKey) {
 		g_jmodsKey = key;
 		mods_rows_begin();
-		if (b && g_jpanel) join_players_rows(b);
-		else if (b) join_contents_rows(b);
+		if (b) join_contents_rows(b);
 		list_scroll_fit(g_modsList, g_nmods);
 	}
 	if (!b || !b->info.has_download) {
@@ -3005,14 +3180,16 @@ static void join_panel_show(const Bookmark *b, char *text)
 	}
 }
 
-/* Contents or Players: its toggle checked (white), the other's not */
+/* Contents or Status: its toggle checked (white), the other's not; Total download only on Contents
+ * (the user, 2026-11-22) */
 static void join_panel_tabs(void)
 {
 	WMtWindow *t[2];
 	if (!g_jdialog) return;
-	WMrDialog_CheckRadio(g_jdialog, ID_JOIN_CONTENTS, ID_JOIN_PLAYERS, ID_JOIN_CONTENTS + (u32)g_jpanel);
+	if (g_jtotal) WMrWindow_SetVisible(g_jtotal, g_jpanel == 0);
+	WMrDialog_CheckRadio(g_jdialog, ID_JOIN_CONTENTS, ID_JOIN_STATUS, ID_JOIN_CONTENTS + (u32)g_jpanel);
 	t[0] = WMrDialog_GetItemByID(g_jdialog, ID_JOIN_CONTENTS);
-	t[1] = WMrDialog_GetItemByID(g_jdialog, ID_JOIN_PLAYERS);
+	t[1] = WMrDialog_GetItemByID(g_jdialog, ID_JOIN_STATUS);
 	for (int i = 0; i < 2; i++) if (t[i]) WIN_TEXTCOLOR(t[i]) = i == g_jpanel ? TEXT_WHITE : UI_ORANGE;
 }
 
@@ -3041,9 +3218,10 @@ static void join_refresh(void)
  * (2026-11-21): the page tabs on top (Join checked); on the left the servers' frame (the column
  * names and the rows in Tahoma plain, the status line under them, then Play, Spectate and Refresh)
  * and the selected server's frame under it (Name, Version, Address, with - and + at its right); on
- * the right the Contents and Players toggles over a frame listing the selected server's map,
+ * the right the Contents and Status toggles over a frame listing the selected server's map,
  * mutators and mods (named from this PC's packages or AE's depot list, each with its package's
- * size on the host's disk), or the players in its level, ending with "Total download:"
+ * size on the host's disk), or its settings, map picture and players (the user's picture and list
+ * of 2026-11-22), ending with "Total download:"
  * (net_join_download); Back under it. Frames are at least 89x93, their nine-slice corners. */
 #define JOIN_L_X   8      /* the left frames */
 #define JOIN_L_W   356
@@ -3051,8 +3229,7 @@ static void join_refresh(void)
 #define JOIN_LIST_W 326
 #define JOIN_R_X   370    /* the right frame */
 #define JOIN_R_W   266
-#define MINI_W     92     /* Contents and Players (the collage's size) */
-#define MINI_H     25
+#define JOIN_R_Y   87     /* its top (the user's picture: 11 px under where it was, the bottom kept) */
 
 static void join_init(WMtWindow *dialog)
 {
@@ -3075,6 +3252,7 @@ static void join_init(WMtWindow *dialog)
 	g_resolving = g_lastBroadcast = g_lastList = 0;
 	g_nignored = 0;
 	net_join_download_forget();   /* maps may have changed on disk since */
+	map_preview_forget();
 	if (!lb || !play || !back || !outline) {
 		log_msg("join: the Load Game dialog's list, frame or buttons are missing");
 		return;
@@ -3099,7 +3277,7 @@ static void join_init(WMtWindow *dialog)
 	 * the controls */
 	inspector = ui_add(dialog, 0, outline, 0, ~0u, "", 0, JOIN_L_X, 378, JOIN_L_W, 96);
 	if (inspector) win_insert_after(inspector, outline);
-	panel = ui_add(dialog, 0, outline, 0, ~0u, "", 0, JOIN_R_X, 76, JOIN_R_W, 344);
+	panel = ui_add(dialog, 0, outline, 0, ~0u, "", 0, JOIN_R_X, JOIN_R_Y, JOIN_R_W, 420 - JOIN_R_Y);
 	if (panel) win_insert_after(panel, outline);
 	for (int i = 0; i < 3; i++) {
 		int y = 392 + i * 21;
@@ -3120,15 +3298,15 @@ static void join_init(WMtWindow *dialog)
 		        WIN_H(lb), bar ? WIN_W(bar) : -1, right - 2 * SMALL_BUTTON - 4, y, right - SMALL_BUTTON, y);
 	}
 
-	/* Contents and Players over the right frame, the button art scaled down to 25 px tall (the
-	 * user's collage); its list (a label for its flags too: a button's give it a box) and Total
-	 * download at its bottom */
+	/* Contents and Status over the right frame, 110x34 cut from the button art (cut_parts_draw), where
+	 * the user's picture of 2026-11-22 has them; its list (a label for its flags too: a button's give
+	 * it a box) and Total download at its bottom */
 	mini_button_add(dialog, lb, back, (WIN_STYLE(back) & ~0x100000u) | BNcStyle_Toggle, "Contents", ID_JOIN_CONTENTS,
-	                JOIN_R_X + JOIN_R_W / 2 - 4 - MINI_W, 52, MINI_W, MINI_H);
-	mini_button_add(dialog, lb, back, (WIN_STYLE(back) & ~0x100000u) | BNcStyle_Toggle, "Players", ID_JOIN_PLAYERS,
-	                JOIN_R_X + JOIN_R_W / 2 + 4, 52, MINI_W, MINI_H);
-	mods_list_add(dialog, lb, ui_label(dialog, lb, play, "", JOIN_R_X + 16, 94, 10, 20, UI_LEFT), ID_JOIN_MODS,
-	              JOIN_R_X + 16, 96, JOIN_R_W - 32, 280, 1);
+	                408, 59, MINI_W, MINI_H);
+	mini_button_add(dialog, lb, back, (WIN_STYLE(back) & ~0x100000u) | BNcStyle_Toggle, "Status", ID_JOIN_STATUS,
+	                523, 59, MINI_W, MINI_H);
+	mods_list_add(dialog, lb, ui_label(dialog, lb, play, "", JOIN_R_X + 16, JOIN_R_Y + 18, 10, 20, UI_LEFT), ID_JOIN_MODS,
+	              JOIN_R_X + 16, JOIN_R_Y + 20, JOIN_R_W - 32, 377 - JOIN_R_Y - 20, 1);
 	list_row_height(g_modsList, 15);   /* compact: there can be many mutators and mods (it scrolls past them) */
 	list_scroll_fit(g_modsList, 0);
 	g_jtotal = ui_label(dialog, lb, play, "Total download: -", JOIN_R_X + 19, 384, JOIN_R_W - 38, 20, UI_LEFT);
@@ -3187,8 +3365,8 @@ static u8 ONI_FC join_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 		}
 		if (id >= ID_PAGE_TAB && id < ID_PAGE_TAB + CG_PAGES) return 1;   /* (Join's own) */
 	}
-	if (id == ID_JOIN_CONTENTS || id == ID_JOIN_PLAYERS) {
-		g_jpanel = id == ID_JOIN_PLAYERS;
+	if (id == ID_JOIN_CONTENTS || id == ID_JOIN_STATUS) {
+		g_jpanel = id == ID_JOIN_STATUS;
 		join_panel_tabs();
 		return 1;
 	}

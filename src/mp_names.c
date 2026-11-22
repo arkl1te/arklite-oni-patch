@@ -38,7 +38,10 @@
  * (0x41f4a0) draws a texture one texel per pixel and repeats it past its size (u = width /
  * texture width), so only a one-color texture can be drawn at any size: the ends are drawn a row
  * of pixels at a time with the solid one, the edge pixel of each row at the share of it the
- * circle covers, so they're smooth and no pixel is covered twice. */
+ * circle covers, so they're smooth and no pixel is covered twice.
+ *
+ * Status icons (status_icon.c): what a player is doing (chat, command, F2, F1 or menu) pops up over
+ * all that, or over the head alone, under the same rules as what they said. */
 #include "arklite.h"
 
 void *memcpy(void *, const void *, unsigned);
@@ -345,14 +348,14 @@ static int say_lines(const char *text, char lines[SAY_LINES][CHAT_MAX + 4], int 
 	return n;
 }
 
-/* Centered on x, its bottom half a line over the name line at y */
-static void draw_say(const char *text, int x, int y)
+/* Centered on x, its bottom half a line over the name line at y; returns its top (y if not drawn) */
+static int draw_say(const char *text, int x, int y)
 {
 	char lines[SAY_LINES][CHAT_MAX + 4];
 	int lh = mp_hud_line_height(), max_w = mp_hud_text_width(SAY_WIDTH_TEXT, -1), w = 0;
 	int n = say_lines(text, lines, max_w);
 
-	if (!n || lh <= 0) return;
+	if (!n || lh <= 0) return y;
 	for (int l = 0; l < n; l++) {
 		int lw = mp_hud_text_width(lines[l], -1);
 		if (lw > w) w = lw;
@@ -361,9 +364,10 @@ static void draw_say(const char *text, int x, int y)
 	int bottom = y - lh / 2, top = bottom - h;   /* half a line between it and the name */
 	int mid_w = w + lh - 2 * r > 0 ? w + lh - 2 * r : 0;   /* the text and a little room fit between the ends' centers */
 	int left = x - mid_w / 2 - r;
-	if (top < 0) return;
+	if (top < 0) return y;
 	draw_pill(left, top, mid_w + 2 * r, h, SAY_SHADE);
 	for (int l = 0; l < n; l++) mp_hud_text(lines[l], x, top + pad_y + l * step, MP_CENTER, SAY_COLOR);
+	return top;
 }
 
 /* Where the name line over c's head goes (its top center); 0 if off screen */
@@ -387,6 +391,7 @@ void mp_names_draw(int width, int height)
 	u32 now = GetTickCount();
 	View v;
 
+	status_icons_frame();
 	if (!gs || !cam || !(me = GS_PLAYER(gs)) || char_menu_open() || live_menu_open()) {
 		g_target = 0;
 		return;
@@ -419,16 +424,23 @@ void mp_names_draw(int width, int height)
 
 	if (!g_pill) g_pill = hud_solid(0x8000, "arklite_say_pill");
 
-	/* the name of the one faced, and of anyone talking, with what they said over it */
+	/* the name of the one faced, and of anyone talking, with what they said over it; over all
+	 * that (or over the head alone) what they're doing (status_icon.c), seen as talk is */
 	for (int i = 0; i < PLAYERS_MAX; i++) {
 		u8 *c = players_char(i);
-		int who = other_player(c, me), x, y, talking;
+		int who = other_player(c, me), x, y, talking, named, icon, top;
 		if (who < 0) continue;
 		talking = g_say_at[who] && now - g_say_at[who] < SAY_MS && seen(&v, c, 1.0f, -1.0f, SAY_RANGE);
-		if ((c != g_target && !talking) || !name_point(&v, c, width, height, &x, &y)) continue;
-		mp_hud_text(mp_name(who), x, y, MP_CENTER, 0xffffffffu);
-		if (!talking) continue;
-		draw_say(g_say[who], x, y);
+		named = c == g_target || talking;
+		icon = status_icon_shown(who) && (talking || seen(&v, c, 1.0f, -1.0f, SAY_RANGE));
+		if ((!named && !icon) || !name_point(&v, c, width, height, &x, &y)) continue;
+		top = y + mp_hud_line_height();   /* the bottom of the name's line */
+		if (named) {
+			mp_hud_text(mp_name(who), x, y, MP_CENTER, 0xffffffffu);
+			top = y;
+		}
+		if (talking) top = draw_say(g_say[who], x, y);
+		if (icon) status_icon_draw(who, x, top - mp_hud_px(4));
 	}
 }
 

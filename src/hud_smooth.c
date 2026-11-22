@@ -934,6 +934,26 @@ int  smooth_gl_ready(void) { return load_gl(); }   /* (menu_text.c binds through
 void smooth_store_default(void) { pixel_store_default(); }
 void smooth_store_restore(void) { pixel_store_restore(); }
 
+/* status_icon.c: an uploaded texture's level 0 as RGBA bytes (at most max_texels); 0 if it can't */
+int smooth_read_rgba(u8 *texture, u8 *rgba, int max_texels, int *w, int *h)
+{
+	int gw = 0, gh = 0, ok;
+
+	if (!load_gl() || !TXMP_GLNAME(texture) || TXMP_DIRTY(texture)) return 0;
+	for (int i = 0; i < 32 && gl.GetError() != GL_NO_ERROR; i++) {}
+	bind_unit0(TXMP_GLNAME(texture));
+	gl.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &gw);
+	gl.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &gh);
+	if (gw < 1 || gh < 1 || gw * gh > max_texels) return 0;
+	pixel_store_default();
+	gl.GetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+	ok = gl.GetError() == GL_NO_ERROR;
+	pixel_store_restore();
+	*w = gw;
+	*h = gh;
+	return ok;
+}
+
 void hud_smooth_frame(void)
 {
 	void *context;

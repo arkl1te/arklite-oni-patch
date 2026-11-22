@@ -425,6 +425,13 @@ static u8 ONI_FC tracked_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	return 0;
 }
 
+/* status_icon.c: the pause menu (and what it opens) or the F1 screen, not a level's text console
+ * page (also a live dialog) */
+int live_menu_screen(void)
+{
+	return g_open && !(g_ndialogs > 0 && g_dialogs[0].id == WMcDialog_TextConsole);
+}
+
 static u16 tracked_modal(u32 id, WMtWindow *parent, WMtDialogProc proc, u32 param, u32 *result)
 {
 	u16 r;

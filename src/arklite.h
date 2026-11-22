@@ -484,7 +484,15 @@ typedef struct {
 	u32 rules;                 /* NET_CHARS_* and NET_MUT_*: its mutators */
 	u32 nnames, watching;      /* the players' names in the level, and a bit per name for a spectator */
 	char names[NET_SLOTS][24]; /* MP_NAME_MAX */
+	/* ...and the Status tab (protocol 25's longest answer) */
+	int has_status;
+	char admin[24];            /* the hosting PC's player name */
+	u32 type;                  /* NET_TYPE_* */
+	u32 uptime_s, time_limit, dedicated;
+	int score_limit, time_left_s;   /* time_left_s -1: no match on or no time limit */
+	int scores[NET_SLOTS], pings[NET_SLOTS];   /* by names[]; ping -1: not known */
 } NetServerInfo;
+enum { NET_TYPE_DEATHMATCH };
 /* What this PC downloads to join that server: *bytes and how it's known */
 enum { NETDL_EXACT, NETDL_ABOUT, NETDL_MEASURING, NETDL_UNKNOWN, NETDL_IMPOSSIBLE };
 int  net_join_download(const NetServerInfo *s, u32 *bytes);
@@ -759,6 +767,21 @@ const char *mp_name_edit_text(void);      /* what's typed so far (the name when 
 void mp_names_draw(int width, int height);   /* from the HUD: the name of the player faced */
 void mp_names_say(int who, const char *text);   /* chat.c: a message over that player's head for a while */
 
+/* ---- status_icon.c ------------------------------------------------------------------------ */
+
+/* What a player is doing, as an animated icon over their head (network games) */
+enum { STATUS_NONE, STATUS_CHAT, STATUS_COMMAND, STATUS_CHARACTER, STATUS_STATS, STATUS_KINDS };
+int  status_local(void);                  /* this PC's player's now (STATUS_*) */
+void status_set(int who, int status);     /* net.c: a player's, as their PC said */
+int  status_of(int who);                  /* STATUS_NONE once nothing was heard of it for a while */
+void status_icons_prepare(void);          /* hud_textures_prepare: before rollback starts */
+void status_icons_frame(void);            /* mp_names.c, each frame: icons come and go */
+int  status_icon_shown(int who);
+int  status_icon_draw(int who, int x, int bottom);   /* centred on x over bottom; returns its top */
+int  chat_typing_command(void);           /* chat.c: the chat is open on a line that starts with / */
+int  live_menu_screen(void);              /* live_menu.c: the pause menu or the F1 screen is up (not a console page) */
+int  smooth_read_rgba(u8 *texture, u8 *rgba, int max_texels, int *w, int *h);   /* hud_smooth.c: a texture back from GL */
+
 /* ---- chat.c ------------------------------------------------------------------------------- */
 
 /* Chat in network games: Enter opens it, Enter sends, Esc closes (see chat.c) */
@@ -856,6 +879,15 @@ void hud_textures_prepare(void);   /* net.c, before rollback starts: the HUD's t
 u8  *hud_solid(u16 argb1555, const char *name);   /* an 8x8 texture of one color (kept until Oni exits) */
 void hud_rect(u8 *texture, int x, int y, int w, int h, u32 alpha);   /* stretched over the rectangle, from the HUD */
 void hud_rect_shade(u8 *texture, int x, int y, int w, int h, u32 shade, u32 alpha);   /* ...tinted (0xAARRGGBB), screen pixels */
+u8  *hud_texture(int w, int h, const char *name);   /* a w x h ARGB1555 texture (rounded up to powers of two; kept until Oni exits) */
+/* map_preview.c: the Join page's Status picture of a server's map, looked for and decoded on a thread */
+enum { MAPPIC_LOOKING, MAPPIC_MISSING, MAPPIC_NONE, MAPPIC_READY };   /* MISSING: not on this PC; NONE: no picture */
+#define MAPPIC_W      200     /* the picture fits in MAPPIC_W x MAPPIC_ROWS * MAPPIC_ROW_H, its shape kept */
+#define MAPPIC_ROWS   5       /* drawn a list row at a time */
+#define MAPPIC_ROW_H  15
+int  map_preview(const char *folder, const char *name, int *w, int *h);   /* MAPPIC_*; asked every frame it's shown */
+void map_preview_draw(int slice, int x, int y);   /* that row of the ready picture, its top left at x, y (menu pixels) */
+void map_preview_forget(void);                    /* the Join page opened: maps may have come or gone */
 void char_menu_frame(void);    /* every frame, after the update: keys and mouse */
 void char_menu_draw(int width, int height);   /* from the HUD */
 u32  char_menu_record_word(void);             /* this PC's choice, for word 11 of its records */

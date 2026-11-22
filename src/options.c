@@ -7,7 +7,7 @@
  *   holding that tab's settings; a status line under it; Back, Close and Reset All under the big
  *   frame. The tab last open opens first again, for as long as Oni runs.
  *
- *   Display   Resolution, Quality, Gamma (Oni's), HUD Scaling, HUD Centering, Pause Background,
+ *   Display   Resolution, Quality, Gamma (Oni's); UI/HUD: HUD Scaling, HUD Centering, Pause Background,
  *             Cursor Scale, Menu UI Scale (menu_scale.c), Show FPS (more_options.c); Apply (the resolution).
  *   Audio     Sound, Music and Voice Volume (volume.c), Subtitles (Oni's), When Game Pauses.
  *   Gameplay  Difficulty (Oni's); Multiplayer: the Lag-o-meter, the original invisibility shader on
@@ -807,23 +807,29 @@ static void build_display(void)
 	label("Gamma:", LABEL_X, ROW_Y(2), LABEL_W);
 	stock(ID_GAMMA, CONTROL_X, ROW_Y(2), SLIDER_W, ROW_H);
 	g_value[V_GAMMA] = label("", VALUE_X, ROW_Y(2), VALUE_W);
-	label("HUD Scaling:", LABEL_X, ROW_Y(3) + 5, LABEL_W);
-	slider(ID_HUD, ROW_Y(3) + 5, 0, (MO_HUD_SCALE_MAX - MO_HUD_SCALE_MIN) / MO_HUD_SCALE_STEP, V_HUD);
-	label("HUD Centering:", LABEL_X, ROW_Y(4) + 5, LABEL_W);
-	slider(ID_CENTER, ROW_Y(4) + 5, 0, 100 / MO_CENTER_STEP, V_CENTER);
-	label("Pause Background:", LABEL_X, ROW_Y(5) + 5, LABEL_W);
-	slider(ID_PAUSE_BG, ROW_Y(5) + 5, 0, 100, V_PAUSE_BG);
-	label("Cursor Scale:", LABEL_X, ROW_Y(6) + 5, LABEL_W);
-	slider(ID_CURSOR, ROW_Y(6) + 5, 0, (MO_CURSOR_MAX - MO_CURSOR_MIN) / MO_CURSOR_STEP, V_CURSOR);
+	/* UI/HUD: a blue header a little under Gamma (like Audio's "When Game Pauses"), its rows under it */
+#define UI_Y(n) (ROW_Y(n) + 10)
+	header("UI/HUD", UI_Y(3));
+	label("HUD Scaling:", LABEL_X, UI_Y(4), LABEL_W);
+	slider(ID_HUD, UI_Y(4), 0, (MO_HUD_SCALE_MAX - MO_HUD_SCALE_MIN) / MO_HUD_SCALE_STEP, V_HUD);
+	label("HUD Centering:", LABEL_X, UI_Y(5), LABEL_W);
+	slider(ID_CENTER, UI_Y(5), 0, 100 / MO_CENTER_STEP, V_CENTER);
+	label("Pause Background:", LABEL_X, UI_Y(6), LABEL_W);
+	slider(ID_PAUSE_BG, UI_Y(6), 0, 100, V_PAUSE_BG);
+	label("Cursor Scale:", LABEL_X, UI_Y(7), LABEL_W);
+	slider(ID_CURSOR, UI_Y(7), 0, (MO_CURSOR_MAX - MO_CURSOR_MIN) / MO_CURSOR_STEP, V_CURSOR);
 	/* Menu UI Scale: 100% up to what fits this resolution (menu_scale.c); greyed out when 100% is all */
-	label("Menu UI Scale:", LABEL_X, ROW_Y(7) + 5, LABEL_W);
-	slider(ID_MENU_SCALE, ROW_Y(7) + 5, 0, (menu_scale_fit() - 100) / MO_MENU_SCALE_STEP, V_MENU_SCALE);
+	label("Menu UI Scale:", LABEL_X, UI_Y(8), LABEL_W);
+	slider(ID_MENU_SCALE, UI_Y(8), 0, (menu_scale_fit() - 100) / MO_MENU_SCALE_STEP, V_MENU_SCALE);
 	if (item(ID_MENU_SCALE)) WMrWindow_SetEnabled(item(ID_MENU_SCALE), menu_scale_fit() > 100);
-	checkbox("Show FPS", ID_FPS, LABEL_X, ROW_Y(8) + 5, CHECK_W);
-	/* Apply: only the resolution waits for it; full size, at the frame's bottom right, just above
-	 * its bottom line (FRAME_Y + FRAME_H - 7) and inside its right one */
-	page_add(ui_add(g_dialog, g_row, g_close, 0, ~0u, "Apply", ID_APPLY, VALUE_X + VALUE_W - BUTTON_W,
-	                FRAME_Y + FRAME_H - 7 - 3 - BUTTON_H, BUTTON_W, BUTTON_H));
+	/* (narrow: its row sits level with Apply, which starts at x VALUE_X + VALUE_W - 25 - BUTTON_W) */
+	checkbox("Show FPS", ID_FPS, LABEL_X, UI_Y(9), VALUE_X + VALUE_W - 25 - BUTTON_W - 10 - LABEL_X);
+#undef UI_Y
+	/* Apply: only the resolution waits for it; full size, at the frame's bottom right (where the
+	 * user placed it, 2026-11-22: its right edge 25 left of the value column's end, 3 higher than
+	 * just above the frame's bottom line) */
+	page_add(ui_add(g_dialog, g_row, g_close, 0, ~0u, "Apply", ID_APPLY, VALUE_X + VALUE_W - 25 - BUTTON_W,
+	                FRAME_Y + FRAME_H - 7 - 6 - BUTTON_H, BUTTON_W, BUTTON_H));
 }
 
 static void build_input(void)
