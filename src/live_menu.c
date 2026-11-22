@@ -146,7 +146,7 @@ __declspec(dllimport) void * WINAPI GetForegroundWindow(void);
 __declspec(dllimport) u32  WINAPI GetWindowThreadProcessId(void *, u32 *);
 __declspec(dllimport) u32  WINAPI GetCurrentProcessId(void);
 
-static int g_open, g_pending, g_help_pending;
+static int g_open, g_pending, g_help_pending, g_notice_pending;
 static struct { int pending; WMtDialogProc proc; u32 param[2]; u8 *who; } g_console;   /* text console page after the tick */
 static u8 *g_event_char;   /* the character whose console or trigger events are firing, or 0 */
 static u32 g_menu_level;
@@ -276,6 +276,12 @@ void live_menu_help_request(void)
 	if (!g_open) g_help_pending = 1;
 }
 
+/* net.c: the joining notice ("Joining stops when the host goes"), after this frame's update */
+void live_menu_notice_request(void)
+{
+	g_notice_pending = 1;
+}
+
 /* The F1 screen as the main loop opens it (0x4d4899): the cheat-code hook on while it's up */
 static void run_help(void)
 {
@@ -374,7 +380,14 @@ static void main_loop_sound(void)
 	spin_particle_frame();
 	weapon_check_frame();
 	bench_frame();
-	if (net_dedicated_host()) g_pending = g_console.pending = g_help_pending = 0;   /* a dedicated server shows no dialog: nobody would close it */
+	if (net_dedicated_host()) g_pending = g_console.pending = g_help_pending = g_notice_pending = 0;   /* a dedicated server shows no dialog: nobody would close it */
+	else net_join_trouble_frame();   /* (a joiner whose host went: the notice) */
+	if (g_notice_pending) {   /* before the pause menu: OK opens it (and the Join page) */
+		g_notice_pending = 0;
+		g_menu_level = ONrLevel_GetCurrent();   /* (level_running compares with it) */
+		if (level_running() && !g_open && !char_menu_open()) net_join_notice_run();
+		else net_join_notice_skip();   /* (asked again next frame) */
+	}
 	if (g_pending) {
 		g_pending = g_help_pending = 0;   /* (Esc and F1 in one frame: the pause menu) */
 		g_menu_level = ONrLevel_GetCurrent();

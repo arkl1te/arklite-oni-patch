@@ -62,7 +62,8 @@ To uninstall by hand: close Oni, delete `AE/Arklite.dll` and `AE/realbink.dll`, 
 
 Options > More... (as soon as a value changes) writes `[options]`, `[volume]`, `[keys]`, `[screenshots]`, `[players]`
 (every `p2_` key but `p2` and `p2_name`: the Controller page), `[hud] lagometer` and `[multiplayer] original_cloak_shader`, and
-Oni's own key bindings to `key_config.txt` (only the lines that changed). The rest is only in the file. Edit
+Oni's own key bindings to `key_config.txt` (only the lines that changed). A new resolution waits for **Apply** on the
+Display tab; **Reset All** puts every default back. The rest is only in the file. Edit
 `AE/Arklite.ini` with Oni closed:
 
 | Section | Key | Default | What |
@@ -164,8 +165,9 @@ as a network game others can join. A map needs two or more spawn points to be ho
 says so under it when the selected one hasn't. **Dedicate** starts the map as a dedicated server
 (see below). **Double-clicking** a map hosts it if it's blue (the host settings open) and plays it alone otherwise. In the text fields, **Enter** or **Esc** confirms what you typed and leaves the field (Esc doesn't close the screen while you're in a field), and **Tab** goes to the next field. Text is selected as in Windows: **Shift** with the arrows, **Home** and **End** (and **Ctrl** for whole words), a double click selects a word, a triple click everything, **Ctrl+A** too.
 
-**Join** lists your saved servers with their ping, name and players, and adds the games hosted on
-this PC or your local network by itself (those aren't saved unless you edit their address). Select one to see what it
+**Join** lists your saved servers with their ping, name, Arklite version and players, and adds the games hosted on
+this PC or your local network by itself (those aren't saved unless you edit their address). Games on the server
+list that run another version of Arklite show in gray: you can see them, but only players on that version can join. Select one to see what it
 says about itself (name, map, players connected and how many are spectating) and **Play** to join it; if you don't
 have its map, Play downloads it. **Spectate** joins it to watch, in one of 3 spectators' places past the players'
 (a full server takes spectators too): you fly the camera or follow a player, and no one's game ever waits for your PC.
@@ -173,7 +175,9 @@ have its map, Play downloads it. **Spectate** joins it to watch, in one of 3 spe
 name, and `:port` if it isn't 27777) in **Address**. **-** deletes the selected one. **Refresh** asks every server again at once: games that ended drop off the list.
 
 **Chat**: in a network game (the lobby, the warm-up and the match), press **Enter** to chat; a
-gray "Press ENTER to chat" says so whenever the match isn't running. A text field
+gray "Press ENTER to chat" says so whenever the match isn't running. Names and chat can be in Spanish, Russian,
+Japanese or Chinese, typed with any keyboard layout or input method. Multiplayer text (chat, score, kill feed) grows
+with the resolution: as it was at 1050 pixels tall, bigger above, smaller below. A text field
 opens in the lower left, under the messages, both on a light dark background; type and press
 **Enter** to send (you hear a locked door) and close it, or **Shift+Enter** to send and keep
 typing. **Esc** closes it without sending what you typed, and so does **Enter** with nothing
@@ -730,7 +734,8 @@ usually does, and the **Arklite helper** does it for you:
 
 - While you host, your game tells the helper (a small public server, `[net] helper`) what it is,
   every 15 seconds, and your chat says "Your game is on the server list". Players find it in
-  **Join**, next to the games on their own network.
+  **Join**, next to the games on their own network. The list holds every version's games, the
+  others in gray (Arklite 0.6.0 and older still see only their own version's).
 - When a player's game can't reach yours, it asks the helper, which tells your game the player's
   address, and your game knocks toward it: the same as `/punch`, without anyone typing it. A player
   who typed only your IP is also told your real port (behind a shared address it changes every
@@ -882,7 +887,9 @@ AE's Bink and put Arklite's loader in as `install.bat` does. It lives in `AE/ark
   recordings included, and in the window title.
 - **Online**: it uses the dev helper, `51.20.130.46:27781`, so testers' games only appear to each
   other. Its problem reports are filed by commit there, and it's the only helper with relays for
-  strict NATs (see "Strict NATs" under Network test).
+  strict NATs (see "Strict NATs" under Network test). To find what goes wrong there, it logs each
+  introduction and relay (addresses only as tags that can't be turned back into them) and keeps a copy
+  of what each relay passed, chat included, for 30 days (`tools/relay_capture.py` reads one).
 
 `ARKLITE_TEST=1 ./build.sh` builds one into `build/test/` without packaging it.
 

@@ -6,6 +6,11 @@
  *     host's NAT open toward the helper, and the helper lists the game under the address and port
  *     the packets came from: the host's internet mapping, the one players send to.
  *   - The Join list asks LIST (from its own socket, which becomes the game's on Play) and shows them.
+ *     Every version's games (2026-11-21): BEAT ends with the host's Arklite version, LIST_REQ with
+ *     want bit 0, and a helper that knows them answers LIST_ALL, its entries with the version: the
+ *     Join list shows another version's games in gray (they can't be joined). An older helper reads
+ *     neither tail and answers LIST, this protocol's games only; an older Arklite asks without want
+ *     and gets LIST as before.
  *   - A player asks INTRO_REQ with the host's address; the helper sends the host INTRO with the
  *     player's, and the host knocks toward it (net.c), opening its NAT for that player: /punch
  *     without anyone typing. INTRO_ACK gives the player the host's real port (a CGNAT host's public
@@ -66,7 +71,9 @@ void *memset(void *, int, unsigned);
 
 #define HMAGIC          0x50484b41u   /* "AKHP" */
 #define HVERSION        1
-enum { H_COOKIE = 1, H_BEAT, H_BEAT_ACK, H_LIST_REQ, H_LIST, H_INTRO_REQ, H_INTRO_ACK, H_INTRO, H_RELAY_REQ, H_RELAY_ACK, H_RELAY };
+enum { H_COOKIE = 1, H_BEAT, H_BEAT_ACK, H_LIST_REQ, H_LIST, H_INTRO_REQ, H_INTRO_ACK, H_INTRO, H_RELAY_REQ, H_RELAY_ACK, H_RELAY,
+       H_LIST_ALL };
+#define LIST_WANT_ALL   1   /* LIST_REQ want: every version's games (LIST_ALL) */
 #define RMAGIC          0x4c524b41u  /* "AKRL": a relay port's own packets (R_BIND), never passed on */
 enum { R_BIND = 1, R_BIND_ACK };
 enum { NAT_UNKNOWN, NAT_OPEN, NAT_STRICT };
@@ -100,12 +107,15 @@ typedef struct { u32 server_id, flags, level, players, max_players, spectators, 
 typedef struct { u32 addr; u16 port, pad; } HAddr;
 typedef struct { u32 addr; u16 port, proto; u32 server_id, level, players, max_players, spectators, max_spectators, in_match;
                  char name[48], folder[64], map[48]; } HEntry;
+typedef struct { HEntry e; char version[16]; } HEntryAll;   /* version: the host's ("0.7.0"; "": an older Arklite) */
 /* Fields after an older helper's end (stun, want, caps...) are read only when they came: an older
  * helper sends the short packets and ignores the longer ones' tails */
-typedef struct { HHead h; HGame g; HAddr stun; } PktBeat;   /* stun: this socket as the STUN server saw it (0: not known) */
+typedef struct { HHead h; HGame g; HAddr stun; char version[16]; } PktBeat;   /* stun: this socket as the STUN server saw it (0: not known) */
 typedef struct { HHead h; u32 listed; HAddr a; } PktBeatAck;
-typedef struct { HHead h; u32 page; } PktListReq;
+typedef struct { HHead h; u32 page, want; } PktListReq;   /* want: LIST_WANT_ALL */
+
 typedef struct { HHead h; u32 total, page, count; HEntry e[LIST_PAGE]; } PktList;
+typedef struct { HHead h; u32 total, page, count; HEntryAll e[LIST_PAGE]; } PktListAll;
 typedef struct { HHead h; HAddr a; HAddr stun; u32 want; } PktIntroReq;   /* want: guess (this player is trying to reach it) */
 typedef struct { HHead h; u32 status; HAddr asked, a; } PktIntroAck;
 typedef struct { PktIntroAck o; u32 caps, host_nat, my_nat; } PktIntroAck2;
@@ -117,9 +127,9 @@ typedef struct { HHead h; HAddr a; u16 port, pad; u32 token[2]; } PktRelay;   /*
 typedef struct { u32 magic; u8 version, type; u16 pad; u32 token[2]; } PktBind;   /* to/from a relay port */
 #pragma pack(pop)
 
-typedef char check_entry[sizeof(HEntry) == 196 ? 1 : -1];
+typedef char check_entry[sizeof(HEntry) == 196 && sizeof(HEntryAll) == 212 && sizeof(PktListReq) == 12 + 8 ? 1 : -1];
 typedef char check_game[sizeof(HGame) == 192 ? 1 : -1];
-typedef char check_sizes[sizeof(PktBeat) == 12 + 200 && sizeof(PktIntroReq) == 12 + 20 && sizeof(PktIntroAck2) == 12 + 32 &&
+typedef char check_sizes[sizeof(PktBeat) == 12 + 216 && sizeof(PktIntroReq) == 12 + 20 && sizeof(PktIntroAck2) == 12 + 32 &&
                          sizeof(PktIntro2) == 12 + 20 && sizeof(PktRelayAck) == 12 + 24 && sizeof(PktRelay) == 12 + 20 &&
                          sizeof(PktBind) == 16 ? 1 : -1];
 
@@ -243,6 +253,21 @@ static Conn *conn(u32 sock, int make)
 }
 
 void helper_set_proto(u16 proto) { g_proto = proto; }
+
+/* This Arklite's version as the server list carries it: ARKLITE_VERSION up to its "+commit" */
+void helper_version(char *out, u32 size)
+{
+	u32 n = 0;
+	for (const char *c = ARKLITE_VERSION; *c && *c != '+' && n + 1 < size; c++) out[n++] = *c;
+	out[n] = 0;
+}
+
+int helper_version_is_mine(const char *v)
+{
+	char mine[16];
+	helper_version(mine, sizeof mine);
+	return str_len(v) == str_len(mine) && str_ieq_n(v, mine, sizeof mine);
+}
 
 static void send_h(Conn *c, void *p, u32 n, u8 type)
 {
@@ -483,6 +508,7 @@ static void send_list_req(Conn *c)
 	PktListReq q;
 	memset(&q, 0, sizeof q);
 	q.page = c->list_page;
+	q.want = LIST_WANT_ALL;
 	send_h(c, &q, sizeof q, H_LIST_REQ);
 	c->list_wanted = 0;
 }
@@ -532,6 +558,7 @@ void helper_beat(u32 sock, const NetServerInfo *g)
 	str_cpy(p.g.folder, sizeof p.g.folder, g->folder);
 	str_cpy(p.g.map, sizeof p.g.map, g->map);
 	stun_mapping(sock, &p.stun.addr, &p.stun.port);   /* (the helper tells strict NATs from open ones) */
+	helper_version(p.version, sizeof p.version);
 	send_h(c, &p, sizeof p, H_BEAT);
 	c->beat_at = GetTickCount();
 	if (!c->beat_at) c->beat_at = 1;
@@ -659,16 +686,27 @@ int helper_packet(u32 sock, const u8 *p, u32 n, const void *from_)
 			g_listed_news = c->listed;
 		}
 		c->told_silent = 0;
-	} else if (h->type == H_LIST && n >= 12 + sizeof(HHead)) {
+	} else if ((h->type == H_LIST || h->type == H_LIST_ALL) && n >= 12 + sizeof(HHead)) {
+		/* LIST: this protocol's games (an older helper); LIST_ALL: every version's, each with its own */
 		const PktList *l = (const PktList *)p;
-		u32 count = l->count;
+		int all = h->type == H_LIST_ALL;
+		u32 count = l->count, size = all ? sizeof(HEntryAll) : sizeof(HEntry);
 		if (l->page != c->list_page) return 1;   /* an old answer */
-		if (count > LIST_PAGE || n < sizeof(HHead) + 12 + count * sizeof(HEntry)) return 1;
+		if (count > LIST_PAGE || n < sizeof(HHead) + 12 + count * size) return 1;
 		for (u32 i = 0; i < count && g_list_n < LIST_MAX; i++) {
-			const HEntry *e = &l->e[i];
+			const HEntry *e = all ? &((const PktListAll *)p)->e[i].e : &l->e[i];
 			NetServerInfo *o = &g_list[g_list_n++];
 			memset(o, 0, sizeof *o);
-			o->same_version = 1;
+			o->proto = all ? e->proto : g_proto;
+			if (all) {
+				memcpy(o->version, ((const PktListAll *)p)->e[i].version, sizeof o->version);
+				o->version[sizeof o->version - 1] = 0;
+				for (char *s = o->version; *s; s++)
+					if ((u8)*s < 0x20 || (u8)*s >= 0x7f) *s = '?';
+			} else
+				helper_version(o->version, sizeof o->version);
+			/* (the same protocol and version string: joinable, unless the handshake finds another build) */
+			o->same_version = o->proto == g_proto && (!o->version[0] || helper_version_is_mine(o->version));
 			o->from_addr = e->addr;
 			o->from_port = e->port;
 			o->server_id = e->server_id;
@@ -685,9 +723,11 @@ int helper_packet(u32 sock, const u8 *p, u32 n, const void *from_)
 			for (char *s = o->name; *s; s++)
 				if ((u8)*s < 0x20 || *s == 0x7f) *s = ' ';
 			text_clean(o->name, sizeof o->name, o->name);   /* whole characters beyond ASCII only (text.c) */
+			for (char *s = o->map; *s; s++)
+				if ((u8)*s < 0x20 || *s == 0x7f) *s = ' ';
 		}
 		if (!l->page && (int)l->total != c->list_logged) {
-			log_msg("helper: the server list has %d game%s of this version", l->total, l->total == 1 ? "" : "s");
+			log_msg("helper: the server list has %d game%s%s", l->total, l->total == 1 ? "" : "s", all ? " (every version)" : " of this version");
 			c->list_logged = (int)l->total;
 		}
 		c->list_total = l->total;

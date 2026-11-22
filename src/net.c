@@ -1957,7 +1957,7 @@ const char *net_punch(const char *address)
 	return msg;
 }
 
-int net_my_address(char *out) { return stun_text(out); }
+int net_my_address(char *out) { return stun_text(g_sock != INVALID_SOCKET ? g_sock : g_qsock, out); }
 
 /* Text another PC sent (a name, a chat line): no control characters, and only whole characters
  * beyond ASCII (text.c: a broken one could make Oni's text drawing read past the end) */
@@ -2494,10 +2494,55 @@ static void send_bye_to(int l)
 	for (int i = 0; i < 3; i++) send_link(l, &h, sizeof h);   /* UDP: one may be lost, and there's no next time */
 }
 
+/* host: addresses that asked for map or level0 data lately, players or not yet ("Joining stops when the
+ * host goes"): they hear the goodbye too */
+#define VISITORS        8
+#define VISITOR_KEEP_MS 60000
+static struct { SOCKADDR_IN a; u32 at; } g_visitor[VISITORS];
+
+static void visitor_seen(const SOCKADDR_IN *a)
+{
+	u32 now = GetTickCount() | 1;
+	int k = 0;
+	for (int i = 0; i < VISITORS; i++) {
+		if (g_visitor[i].at && g_visitor[i].a.addr == a->addr && g_visitor[i].a.port == a->port) {
+			g_visitor[i].at = now;
+			return;
+		}
+		if (!g_visitor[i].at || (g_visitor[k].at && (int)(g_visitor[i].at - g_visitor[k].at) < 0)) k = i;
+	}
+	g_visitor[k].a = *a;
+	g_visitor[k].at = now;
+}
+
+/* host: goodbye to the visitors that aren't players (those get send_bye_to); forgets them */
+static void visitors_bye(void)
+{
+	u32 now = GetTickCount(), n = 0;
+	PktHead h;
+	for (int i = 0; i < VISITORS; i++) {
+		int l;
+		if (!g_visitor[i].at) continue;
+		/* (signed: at is the time | 1, so in the same even millisecond it's 1 ahead of now; 2026-11-21 lab test: unsigned,
+		 * that read as 49 days old and the goodbye went nowhere about one time in three) */
+		if (g_mode == NET_HOST && g_sock != INVALID_SOCKET && (int)(now - g_visitor[i].at) < VISITOR_KEEP_MS &&
+		    ((l = link_of(&g_visitor[i].a)) < 0 || !live(l))) {
+			head(&h, PKT_BYE);
+			for (int k = 0; k < 3; k++) send_addr(&h, sizeof h, &g_visitor[i].a);
+			n++;
+		}
+		g_visitor[i].at = 0;
+	}
+	if (n) log_msg("net: goodbye to %u PC(s) downloading from this host", n);
+}
+
 static void send_bye(void)
 {
+	int n = 0;
 	for (int l = 0; l < NPL; l++)
-		if (live(l)) send_bye_to(l);
+		if (live(l)) send_bye_to(l), n++;
+	if (n) log_msg("net: goodbye to %d %s", n, g_mode == NET_HOST ? "player(s)" : "host");
+	visitors_bye();
 }
 
 /* Logs what differs on the peer; returns it (NETBAD_*) */
@@ -3402,6 +3447,44 @@ static int find_file(const MapFile *list, u32 n, const char *path)
 }
 
 /* One packet from the host, or 0 */
+/* ---- Joining stops when the host goes ---------------------------------------------------- *
+ * 2026-11-21 (test build a8e213c): a joiner was downloading the host's level0 through the relay when the
+ * host left its own server to join another. The host's goodbye went only to its players (a downloading
+ * joiner isn't one yet), so the joiner waited: 10 s for the level0 sync, 10 s for a whole level0, a
+ * reload with its own level0, then 15 s of the lobby under the loading popup, 51 s in all, and then sat
+ * in a lobby whose host was gone. Now:
+ *   - the host also says goodbye to every address that asked it for map or level0 data in the last
+ *     VISITOR_KEEP_MS (visitors_bye);
+ *   - a joiner takes the host's goodbye (in the downloads too, dl_receive) or LOST_MS without a word
+ *     from it while the loading popup is up (a level load's own time not counted) as the host gone
+ *     (g_join_gone): the downloads stop at once (dl_cancelled), this PC leaves the network game, and a
+ *     notice says "The host shut down the server." or "The host stopped answering." with OK, which
+ *     opens Custom Game's Join page (custom_game_rejoin: the pause menu clicks Custom Game itself);
+ *   - joining that doesn't move on for COVER_WAIT_MS while the host still talks shows the notice with
+ *     Cancel, which leaves the same way; it closes itself when joining moves on. A host that never
+ *     answered in this join keeps the old way: the popup ends, the lobby screen says what to do (/punch).
+ * The notice runs after a frame's update (live_menu.c), never from the drawing. The downloads run in
+ * the level load's own loop (no notice there): Esc cancels them, as before. */
+enum { GONE_NONE, GONE_BYE, GONE_SILENT };
+static int g_join_gone;                /* joiner: the host left (GONE_BYE) or went silent while joining */
+static u32 g_join_heard_at;            /* joiner: the host's last word in this join (0: none yet) */
+static u32 g_join_silent_ms;           /* joiner: frames' time since it, a level load's not counted (join_watch) */
+static int g_join_notice;              /* the notice asked for or up */
+static const char *g_join_shown;       /* a join given up: the game isn't drawn under the notice */
+
+static void join_heard(void)
+{
+	g_join_heard_at = GetTickCount() | 1;
+	g_join_silent_ms = 0;
+}
+
+static void join_gone(int why, const char *where)
+{
+	if (g_join_gone || g_mode != NET_JOIN) return;
+	g_join_gone = why;
+	log_msg("net: joining: %s (%s)", why == GONE_BYE ? "the host shut down the server" : "the host stopped answering", where);
+}
+
 static u32 dl_receive(u8 *buf, u32 size)
 {
 	SOCKADDR_IN from;
@@ -3431,6 +3514,11 @@ static u32 dl_receive(u8 *buf, u32 size)
 			stranger(&from, "the host's address without this PC's key");
 			continue;
 		}
+		join_heard();
+		if (h->type == PKT_BYE) {   /* the host closed its server ("Joining stops when the host goes") */
+			join_gone(GONE_BYE, "downloading");
+			continue;
+		}
 		return (u32)n;
 	}
 }
@@ -3444,6 +3532,7 @@ static int dl_cancelled(void)
 	u32 pid = 0;
 	void *w;
 
+	if (g_join_gone) return 1;   /* the host is gone: no download goes on ("Joining stops when the host goes") */
 	while (PeekMessageW(&m, 0, 0, 0, 1 /* PM_REMOVE */)) {   /* W, as Oni's own loop now (text.c) */
 		if (m.msg == 0x12 /* WM_QUIT */) {
 			g_dl_quit = (int)m.wp | 0x10000;
@@ -3602,7 +3691,7 @@ static int map_download_to(u32 level, const char *dir, const char *folder)
 		u32 n;
 		now = GetTickCount();
 		if (dl_cancelled()) { why = "cancelled"; goto done; }
-		if (now - last_heard > (patch ? L0P_WAIT_MS : LOST_MS)) { why = "the host stopped answering"; goto done; }
+		if (now - last_heard > (patch ? L0P_WAIT_MS : LOST_MS)) { why = "the host stopped answering"; join_gone(GONE_SILENT, "its file list"); goto done; }
 		if (!last_req || now - last_req >= DL_RTO_MS) {
 			PktMapListReq q;
 			head(&q.h, PKT_MAP_LIST_REQ);
@@ -3686,7 +3775,7 @@ static int map_download_to(u32 level, const char *dir, const char *folder)
 			int lost = 0, heard = 0;
 			now = GetTickCount();
 			if (dl_cancelled()) { why = "cancelled"; goto done; }
-			if (now - last_heard > LOST_MS) { why = "the host stopped answering"; goto done; }
+			if (now - last_heard > LOST_MS) { why = "the host stopped answering"; join_gone(GONE_SILENT, "its files"); goto done; }
 			while ((n = dl_receive(buf, sizeof buf))) {
 				const PktMapData *p = (const PktMapData *)buf;
 				u32 w;
@@ -4070,7 +4159,12 @@ static int level0_sync(const char *dir)
 				u32 now = GetTickCount(), n;
 				int heard = 0, lost = 0;
 				if (dl_cancelled()) { VirtualFree(asked, 0, 0x8000); result = -1; goto done; }
-				if (now - last_heard > LOST_MS) { VirtualFree(asked, 0, 0x8000); log_msg("net: level0 sync: the host stopped answering"); goto done; }
+				if (now - last_heard > LOST_MS) {
+					VirtualFree(asked, 0, 0x8000);
+					log_msg("net: level0 sync: the host stopped answering");
+					join_gone(GONE_SILENT, "the level0 sync");
+					goto done;
+				}
 				while ((n = dl_receive(rbuf, sizeof rbuf))) {
 					const PktL0Data *d = (const PktL0Data *)rbuf;
 					u32 lo2 = 0, hi = npiece, w;
@@ -5086,6 +5180,7 @@ int net_map_fetch(char *folder, u32 size, u32 level)
 		WMrDialog_Create(ONcLoadingDialogID, 0, ONrLoadingDialog_Proc, 0xffffffffu, &ONgLoadingDialog);
 	}
 	ok = map_fetch_into(level, folder, size);   /* (a half-made folder isn't a map: what arrived stays in CustomLevels.download) */
+	if (!ok && g_join_gone == GONE_BYE) g_dl_why = "the host shut down the server";
 	g_dl_lines_of = 0;
 	if (ONgLoadingDialog) {
 		WMrWindow_Delete(ONgLoadingDialog);
@@ -5150,10 +5245,8 @@ static void cover_begin(void)
 	volume_hush(1);
 }
 
-static void cover_end(const char *why)
+static void cover_dialog_close(void)
 {
-	if (!g_cover) return;
-	g_cover = 0;
 	if (g_cover_dialog && ONgLoadingDialog == g_cover_dialog) {   /* between loads: closed as ONrLevel_Load closes it */
 		WMrWindow_Delete(g_cover_dialog);
 		ONgLoadingDialog = 0;
@@ -5162,6 +5255,13 @@ static void cover_end(const char *why)
 		g_dl_lines_of = 0;
 	}
 	g_cover_dialog = 0;
+}
+
+static void cover_end(const char *why)
+{
+	if (!g_cover) return;
+	g_cover = 0;
+	cover_dialog_close();
 	volume_hush(0);
 	log_msg("net: joining: one loading popup for %u ms over %u level loads, until %s", GetTickCount() - g_cover_began,
 	        g_cover_loads - g_cover_first_load, why);
@@ -5177,7 +5277,9 @@ static const char *cover_done(u32 now)
 	if (g_state == S_LOST || g_state == S_OVER) return "the session ended";
 	if (g_problem && !g_problem_hidden) return "a refusal to show";
 	if (g_state == S_LOBBY && g_cover_heard_at && now - g_cover_heard_at >= COVER_LOBBY_MS) return "it was in the host's lobby";
-	if (g_state != S_CATCHUP && now - g_cover_step_at >= COVER_WAIT_MS) return "nothing happened for a while";
+	/* the host never answered in this join: the lobby screen's lines (/punch) say what to do; once it has, the
+	 * joining notice offers Cancel instead ("Joining stops when the host goes") */
+	if (!g_join_heard_at && g_state != S_CATCHUP && now - g_cover_step_at >= COVER_WAIT_MS) return "nothing happened for a while";
 	return 0;
 }
 
@@ -5243,6 +5345,7 @@ static int cover_frame(void)
 	u32 now = GetTickCount();
 	const char *why;
 
+	if (g_join_shown) return 1;   /* a join given up: nothing under the notice (not the level left, nor the popup: it showed through) */
 	if (!g_cover) return 0;
 	if (g_cover_state != (int)g_state || g_cover_seen_loads != g_cover_loads) {   /* a new step */
 		g_cover_state = (int)g_state;
@@ -5257,6 +5360,82 @@ static int cover_frame(void)
 	}
 	return cover_popup();
 }
+
+/* joiner, each frame: the host's silence while the loading popup is up ("Joining stops when the host goes"),
+ * counted in running frames only: a level load (no frames, the host's packets wait in the socket) isn't
+ * silence. 2026-11-21 lab test: by the clock, a level load of over 10 s after the host's last word was
+ * taken for a host gone in the middle of a join that went on fine. */
+static void join_watch(u32 now)
+{
+	static u32 last;
+	u32 d = last ? now - last : 0;
+	last = now;
+	if (!g_join_heard_at) return;
+	if (d < 1000) g_join_silent_ms += d;   /* (a longer gap is a load or a stall of this PC's own) */
+	if (g_mode == NET_JOIN && g_cover && g_join_silent_ms > LOST_MS) join_gone(GONE_SILENT, "joining");
+}
+
+static void net_leave(void);
+
+static void join_leave(const char *why, const char *shown)
+{
+	if (g_mode != NET_JOIN) return;
+	log_msg("net: joining given up: %s", why);
+	cover_end(why);
+	net_leave();
+	if (shown) g_join_shown = shown;   /* (the notice says it, on black: cover_frame) */
+}
+
+/* What the notice says (mp_menu_notice asks each frame): 0 nothing (it closes) */
+static int join_notice_state(const char **text, const char **button)
+{
+	if (g_join_gone) {   /* this PC leaves at once: the loading stops */
+		*text = g_join_gone == GONE_BYE ? "The host shut down the server." : "The host stopped answering.";
+		join_leave(g_join_gone == GONE_BYE ? "the host shut down the server" : "the host stopped answering", *text);
+		*button = "OK";
+		return 1;
+	}
+	if (g_mode != NET_JOIN || !g_cover || !g_join_heard_at || g_state == S_CATCHUP || GetTickCount() - g_cover_step_at < COVER_WAIT_MS)
+		return 0;
+	*text = g_state == S_WAIT ? "Still waiting for the other players to load." : "Joining doesn't move on.";
+	*button = "Cancel";
+	return 1;
+}
+
+void net_join_trouble_frame(void)
+{
+	if (g_join_notice || g_state == S_IDLE) return;
+	if ((g_join_gone && g_mode == NET_JOIN) ||
+	    (g_mode == NET_JOIN && g_cover && g_join_heard_at && g_state != S_CATCHUP && GetTickCount() - g_cover_step_at >= COVER_WAIT_MS)) {
+		g_join_notice = 1;
+		live_menu_notice_request();
+	}
+}
+
+void net_join_notice_run(void)
+{
+	const char *t, *b;
+	if (!join_notice_state(&t, &b)) {
+		g_join_notice = 0;
+		return;
+	}
+	log_msg("net: joining notice: \"%s\" (%s)", t, b);
+	if (mp_menu_notice(join_notice_state)) {   /* OK or Cancel: the Join page */
+		log_msg("net: joining notice: %s pressed: the Join page", g_join_gone ? "OK" : "Cancel");
+		join_leave("Cancel on the joining notice", 0);
+		custom_game_rejoin();
+		live_menu_request();
+	} else {
+		log_msg("net: joining notice: closed, joining moved on");
+	}
+	if (g_join_shown) {   /* the popup that said why goes with it */
+		g_join_shown = 0;
+		cover_dialog_close();
+	}
+	g_join_notice = 0;
+}
+
+void net_join_notice_skip(void) { g_join_notice = 0; }
 
 /* The level's start (0x4f4d40, which ONrLevel_Load calls at 0x5068be just after closing its popup)
  * draws one frame black, the fade it then lifts (0x4f515e: 0x4f5220 with alpha 1). Between a
@@ -6353,6 +6532,7 @@ static void receive(void)
 		}
 		if (g_mode == NET_JOIN) {
 			if (h->type == PKT_COOKIE) {
+				join_heard();
 				joiner_cookie(h->key);
 				continue;
 			}
@@ -6360,12 +6540,15 @@ static void receive(void)
 				stranger(&from, "the host's address without this PC's key");
 				continue;
 			}
+			join_heard();
 		}
 		if (g_mode == NET_HOST && h->type == PKT_L0_REQ && (u32)n >= sizeof(PktL0Req)) {   /* see "level0 sync" */
+			visitor_seen(&from);
 			zs_serve_ranges((const PktL0Req *)buf, &from);
 			continue;
 		}
 		if (g_mode == NET_HOST && (h->type == PKT_MAP_LIST_REQ || h->type == PKT_MAP_REQ)) {
+			visitor_seen(&from);
 			map_serve(buf, n, &from);
 			continue;
 		}
@@ -6442,6 +6625,8 @@ static void receive(void)
 			} else {
 				mark_gone(l, 1, g_state == S_OVER ? "left after the match" : "left", 1);
 			}
+		} else if (h->type == PKT_BYE && g_mode == NET_JOIN && g_cover) {   /* still joining: "Joining stops when the host goes" */
+			join_gone(GONE_BYE, "joining");
 		} else if (h->type == PKT_BYE && g_state == S_RUN) {
 			log_msg("net: the host left; the other players stand still");
 			if (g_ded_host) chat_server("The server closed.");
@@ -7383,7 +7568,7 @@ static int ready_frame(u32 now)
 		int reaching = helper_reach_state(g_sock, g_link[0].addr.addr, g_link[0].addr.port, now);
 		reaching = reaching == REACH_DIRECT || reaching == REACH_GUESS || reaching == REACH_RELAY;   /* (still trying: no hint yet) */
 		if (g_state == S_LOBBY && !g_host_heard && !g_key && !g_problem && !reaching &&
-		    now - g_opened_at >= (g_helper_knows > 0 ? HINT_HELPED_MS : HINT_AFTER_MS) && stun_text(a) &&
+		    now - g_opened_at >= (g_helper_knows > 0 ? HINT_HELPED_MS : HINT_AFTER_MS) && stun_text(g_sock, a) &&
 		    !str_ieq_n(a, g_hint_addr, sizeof g_hint_addr)) {
 			str_cpy(g_hint_addr, sizeof g_hint_addr, a);
 			str_cpy(t, sizeof t, "The host doesn't answer. If it's outside your network, it can let you in with /punch and your /ip");
@@ -7530,7 +7715,7 @@ void net_hud(NetHud *h)
 	if (g_ded_host) h->present &= ~1u;   /* the dedicated server's own player isn't one */
 	/* the host never answered: this PC's address for its /punch (see "Hole punching") */
 	if (g_mode == NET_JOIN && g_state == S_LOBBY && !g_host_heard && !g_problem && now - g_opened_at >= HINT_AFTER_MS)
-		stun_text(h->punch_me);
+		stun_text(g_sock, h->punch_me);
 	if (g_mode == NET_HOST) {
 		h->connected = 1;
 		h->players = ready_players();
@@ -8122,6 +8307,7 @@ static u32 net_update_frame(u32 count, void *actions, u32 *ticks_run)
 		if (g_mode == NET_HOST) helper_frame_host(now);
 		else helper_frame_join(now);
 		punch_frame(now);
+		join_watch(now);
 	}
 	if (g_reload) {   /* the session has ended: the game stands until the dialogs are gone */
 		if (!live_menu_open()) {
@@ -8146,7 +8332,7 @@ static u32 net_update_frame(u32 count, void *actions, u32 *ticks_run)
 		if (m) chat_server(m);
 		/* No address on screen unless asked (/ip): players stream their games. With the helper its
 		 * own line says how players get in; without it, how /punch helps. */
-		if (stun_take_change() && stun_text(a) && !helper_on() && !g_punch_said) {   /* see "Hole punching" */
+		if (stun_take_change(g_sock) && stun_text(g_sock, a) && !helper_on() && !g_punch_said) {   /* see "Hole punching" */
 			g_punch_said = 1;
 			str_cpy(t, sizeof t, "Players outside your network may need /punch to get in (see /help)");
 			chat_server(t);
@@ -9862,7 +10048,7 @@ static int net_open(void)
 			log_msg("net: no UDP socket (error %d), networking off", WSAGetLastError());
 			return 0;
 		}
-		stun_reset();
+		stun_reset(g_sock);
 		memset(&local, 0, sizeof local);
 		local.family = 2;
 		local.port = g_mode == NET_HOST ? htons(g_port) : 0;   /* the joiner: any free port */
@@ -9947,6 +10133,7 @@ static void join_install(void)
 static void lobby_goodbye(void)
 {
 	if (g_state == S_LOBBY && g_sock != INVALID_SOCKET) send_bye();
+	else visitors_bye();   /* (downloading joiners, whatever this PC's state: "Joining stops when the host goes") */
 }
 
 /* Out of the network game this PC was in (the main menu's Custom Game picks the next mode) */
@@ -10049,6 +10236,8 @@ void net_menu_join_as(const char *address, int watch)
 	net_leave();
 	g_startup_mode = 0;
 	g_mode = NET_JOIN;
+	g_join_gone = 0;          /* ("Joining stops when the host goes") */
+	g_join_heard_at = g_join_silent_ms = 0;
 	g_watch_want = watch != 0;
 	g_move_asked = 0;
 	players_spectate_want(g_watch_want);
@@ -10237,6 +10426,8 @@ int net_query_poll(NetServerInfo *out)
 		out->from_addr = from.addr;
 		out->from_port = from.port;
 		out->same_version = p->h.proto == PROTO && (u32)n >= sizeof *p;
+		out->proto = p->h.proto;
+		if (out->same_version) helper_version(out->version, sizeof out->version);
 		if (out->same_version) {
 			out->level = p->level;
 			out->players = p->players;
@@ -10439,6 +10630,7 @@ void net_install(void)
  * and the goodbye at process exit came after Winsock was gone. The mode stays for the next level. */
 void net_main_menu(void)
 {
+	g_join_gone = 0;   /* (a join given up is over: "Joining stops when the host goes") */
 	cover_end("this PC left to the main menu");
 	g_cover_pending = g_mode == NET_JOIN;   /* (the mode stays: the next level joins again) */
 	lobby_goodbye();

@@ -46,13 +46,21 @@ static char g_names[2][128];
 static SOCKADDR_IN g_server[2];
 static volatile int g_resolved;        /* 0 not yet, 1 looking up, 2 done */
 static HANDLE g_thread;
-static u8 g_tid[12];                   /* the question waiting for its answer */
-static u32 g_asked_at, g_tries, g_answer_at;
-static u32 g_addr;                     /* network order, 0: not known */
-static u16 g_port;                     /* network order */
-static int g_changed;                  /* a new address: stun_take_change reports it once */
 static int g_on = -1;
-static u32 g_sock = 0xffffffffu;       /* the socket asked about: another one has its own mapping */
+/* One mapping per socket asked about: the game's and the Join list's are open at once when the Join
+ * list is opened during a game (2026-11-21, test build a8e213c: with one shared state each frame's
+ * other socket reset the question, no answer ever matched, and the helper heard neither socket's
+ * STUN address: a host's NAT went from strict to "unknown" and port guessing was skipped) */
+#define STUN_SLOTS 2
+typedef struct {
+	u32 sock;                          /* INVALID (~0): free */
+	u8 tid[12];                        /* the question waiting for its answer */
+	u32 asked_at, tries, answer_at, seen_at;
+	u32 addr;                          /* network order, 0: not known */
+	u16 port;                          /* network order */
+	int changed;                       /* a new address: stun_take_change reports it once */
+} Mapping;
+static Mapping g_map[STUN_SLOTS] = { { 0xffffffffu }, { 0xffffffffu } };
 
 static int same(const u8 *a, const u8 *b, u32 n)
 {
@@ -109,41 +117,56 @@ static int enabled(void)
 	return g_on;
 }
 
-/* A new socket (or the same handle reused): its mapping is a new one, ask at once */
-void stun_reset(void)
+static Mapping *slot_of(u32 sock)
 {
-	g_addr = 0;
-	g_port = 0;
-	g_asked_at = g_tries = g_answer_at = 0;
-	g_changed = 0;
+	for (int i = 0; i < STUN_SLOTS; i++)
+		if (g_map[i].sock == sock) return &g_map[i];
+	return 0;
 }
 
-static void ask(u32 sock, u32 now)
+static void clear(Mapping *m, u32 sock)
+{
+	memset(m, 0, sizeof *m);
+	m->sock = sock;
+}
+
+/* A new socket (or the same handle reused): its mapping is a new one, ask at once */
+void stun_reset(u32 sock)
+{
+	Mapping *m = slot_of(sock);
+	if (m) clear(m, sock);
+}
+
+static void ask(Mapping *m, u32 now)
 {
 	u8 q[20];
 	unsigned long long r = 0;
-	int i = g_tries % 2;
+	int i = m->tries % 2;
 	if (!g_server[i].addr) i ^= 1;
 	if (!g_server[i].addr) return;
 	QueryPerformanceCounter(&r);
-	for (int k = 0; k < 12; k++) g_tid[k] = (u8)(r >> (k % 8 * 8)) ^ (u8)(now >> (k % 4 * 8)) ^ (u8)(k * 0x9d);
+	for (int k = 0; k < 12; k++) m->tid[k] = (u8)(r >> (k % 8 * 8)) ^ (u8)(now >> (k % 4 * 8)) ^ (u8)(k * 0x9d) ^ (u8)(m->sock >> (k % 4 * 8));
 	q[0] = 0, q[1] = 1;                       /* Binding Request */
 	q[2] = 0, q[3] = 0;                       /* no attributes */
 	q[4] = 0x21, q[5] = 0x12, q[6] = 0xa4, q[7] = 0x42;
-	memcpy(q + 8, g_tid, 12);
-	sendto(sock, q, sizeof q, 0, &g_server[i], sizeof g_server[i]);
-	g_asked_at = now ? now : 1;
-	g_tries++;
+	memcpy(q + 8, m->tid, 12);
+	sendto(m->sock, q, sizeof q, 0, &g_server[i], sizeof g_server[i]);
+	m->asked_at = now ? now : 1;
+	m->tries++;
 }
 
 /* Each frame the socket is open (the game's, or the Join list's that becomes the game's) */
 void stun_frame(u32 sock, u32 now)
 {
+	Mapping *m;
 	if (!enabled()) return;
-	if (sock != g_sock) {   /* another socket: another mapping */
-		stun_reset();
-		g_sock = sock;
+	if (!(m = slot_of(sock))) {   /* another socket: another mapping, in the slot asked about longest ago */
+		m = &g_map[0];
+		for (int i = 1; i < STUN_SLOTS; i++)
+			if (g_map[i].sock == 0xffffffffu || (m->sock != 0xffffffffu && (int)(g_map[i].seen_at - m->seen_at) < 0)) m = &g_map[i];
+		clear(m, sock);
 	}
+	m->seen_at = now;
 	if (!g_resolved) {
 		g_resolved = 1;
 		if (!(g_thread = CreateThread(0, 0, resolver, 0, 0, 0))) g_resolved = 2;
@@ -151,23 +174,27 @@ void stun_frame(u32 sock, u32 now)
 	}
 	if (g_resolved != 2) return;
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	u32 wait = g_answer_at ? STUN_EVERY_MS : g_tries < STUN_GIVE_UP ? STUN_RETRY_MS : STUN_EVERY_MS;
-	if (g_asked_at && now - g_asked_at < wait) return;
-	if (g_answer_at && now - g_answer_at < STUN_EVERY_MS) return;
-	if (g_tries == STUN_GIVE_UP && !g_answer_at) log_msg("stun: no STUN server answers: this PC's internet address isn't known");
-	ask(sock, now);
+	u32 wait = m->answer_at ? STUN_EVERY_MS : m->tries < STUN_GIVE_UP ? STUN_RETRY_MS : STUN_EVERY_MS;
+	if (m->asked_at && now - m->asked_at < wait) return;
+	if (m->answer_at && now - m->answer_at < STUN_EVERY_MS) return;
+	if (m->tries == STUN_GIVE_UP && !m->answer_at) log_msg("stun: no STUN server answers: this PC's internet address isn't known");
+	ask(m, now);
 }
 
-/* A packet on the game's socket: 1 if it was a STUN server's answer (taken here) */
+/* A packet on the game's or the Join list's socket: 1 if it was a STUN server's answer (taken here,
+ * by the socket whose question it answers) */
 int stun_packet(const u8 *p, u32 n, const void *from_)
 {
 	const SOCKADDR_IN *from = from_;
 	u32 len, i;
 	int ours = 0;
+	Mapping *m = 0;
 	for (int k = 0; k < 2; k++)
 		if (g_server[k].addr && from->addr == g_server[k].addr && from->port == g_server[k].port) ours = 1;
 	if (!ours || n < 20 || p[4] != 0x21 || p[5] != 0x12 || p[6] != 0xa4 || p[7] != 0x42) return 0;
-	if (p[0] != 0x01 || p[1] != 0x01 || !same(p + 8, g_tid, 12)) return 1;   /* not the answer to our question */
+	for (int k = 0; k < STUN_SLOTS && !m; k++)
+		if (g_map[k].sock != 0xffffffffu && same(p + 8, g_map[k].tid, 12)) m = &g_map[k];
+	if (p[0] != 0x01 || p[1] != 0x01 || !m) return 1;   /* not the answer to a question of ours */
 	len = (u32)p[2] << 8 | p[3];
 	if (20 + len > n) return 1;
 	for (i = 20; i + 4 <= 20 + len;) {
@@ -186,17 +213,17 @@ int stun_packet(const u8 *p, u32 n, const void *from_)
 			u16 port;
 			memcpy(&addr, a, 4);
 			memcpy(&port, pt, 2);
-			if (addr != g_addr || port != g_port) {
+			if (addr != m->addr || port != m->port) {
 				char t[32];
-				g_addr = addr;
-				g_port = port;
-				g_changed = 1;
-				stun_text(t);
+				m->addr = addr;
+				m->port = port;
+				m->changed = 1;
+				stun_text(m->sock, t);
 				log_msg("stun: the internet sees this PC's game socket as %s", t);
 			}
-			g_answer_at = GetTickCount();
-			if (!g_answer_at) g_answer_at = 1;
-			g_tries = 0;
+			m->answer_at = GetTickCount();
+			if (!m->answer_at) m->answer_at = 1;
+			m->tries = 0;
 			return 1;
 		}
 		i += 4 + ((alen + 3) & ~3u);
@@ -204,15 +231,16 @@ int stun_packet(const u8 *p, u32 n, const void *from_)
 	return 1;
 }
 
-/* "a.b.c.d:port", or "" if not known */
-int stun_text(char *out)
+/* sock's "a.b.c.d:port", or "" if not known */
+int stun_text(u32 sock, char *out)
 {
-	const u8 *ip = (const u8 *)&g_addr;
-	if (!g_addr) {
+	Mapping *m = slot_of(sock);
+	const u8 *ip = m ? (const u8 *)&m->addr : 0;
+	if (!m || !m->addr) {
 		out[0] = 0;
 		return 0;
 	}
-	fmt(out, "%d.%d.%d.%d:%d", ip[0], ip[1], ip[2], ip[3], ntohs(g_port));
+	fmt(out, "%d.%d.%d.%d:%d", ip[0], ip[1], ip[2], ip[3], ntohs(m->port));
 	return 1;
 }
 
@@ -220,16 +248,18 @@ int stun_text(char *out)
  * known for that socket (helper.c sends it to the helper, which tells strict NATs from open ones) */
 int stun_mapping(u32 sock, u32 *addr, u16 *port)
 {
-	if (sock != g_sock || !g_addr) return 0;
-	*addr = g_addr;
-	*port = g_port;
+	Mapping *m = slot_of(sock);
+	if (!m || !m->addr) return 0;
+	*addr = m->addr;
+	*port = m->port;
 	return 1;
 }
 
-/* 1 once after the address became known or changed */
-int stun_take_change(void)
+/* 1 once after sock's address became known or changed */
+int stun_take_change(u32 sock)
 {
-	int c = g_changed;
-	g_changed = 0;
+	Mapping *m = slot_of(sock);
+	int c = m ? m->changed : 0;
+	if (m) m->changed = 0;
 	return c;
 }

@@ -58,7 +58,8 @@ __declspec(dllimport) void * WINAPI AddVectoredExceptionHandler(u32, void *);
 /* Logs and dumps go to AE\logs\<name>_<date>_<time>.<ext> (a test build's to AE\arklite-test\logs),
  * the newest LOG_KEEP of each name kept */
 #define LOG_DIR  OWN_DIR "logs"
-#define LOG_KEEP 3
+#define LOG_KEEP     50   /* logs and the other text files: about 0.1-1 MB each */
+#define LOG_KEEP_BIN 10   /* the desync dumps (.bin): about 16 MB each (the tick file) */
 HANDLE log_file_create(const char *name, char *path);   /* path: MAX_PATH, gets the file's name */
 void log_open(const char *name);
 const char *log_path(void);                   /* this session's log, e.g. logs\Arklite_2026-10-29_01-00-27.log */
@@ -122,6 +123,7 @@ void text_ime_spot(int x, int y, int h, int screen_w, int screen_h);   /* the IM
 /* ---- custom_game.c ----------------------------------------------------------------------- */
 
 void custom_game_install(void);
+void custom_game_rejoin(void);   /* the next main menu (the pause menu) opens Custom Game's Join page at once */
 const char *custom_game_level_ini(u32 level);   /* level.ini of the custom level in that slot, or 0 */
 const char *custom_game_level_dir(u32 level);   /* that level's folder (ends with '\'), or 0 */
 const char *custom_game_level_folder(u32 level); /* that folder's name in CustomLevels, or 0 */
@@ -365,6 +367,9 @@ void lockstep_net_record_end(const char *why);
 void net_install(void);        /* ARKLITE_HOST / ARKLITE_JOIN: two PCs in lockstep over UDP */
 void net_exit(void);
 void net_main_menu(void);      /* the main menu opened: the network game this PC was in is over */
+void net_join_trouble_frame(void);   /* after each frame's update: a notice due while joining? (live_menu.c) */
+void net_join_notice_run(void);      /* the notice, modal; then the Join page if its button was pressed */
+void net_join_notice_skip(void);     /* it couldn't run this frame (a menu up): asked again */
 int  net_active(void);
 void net_aim_tick(int slot, const u8 *chr, u32 *rec);   /* in the tick: the aim slot's record applies (net.c) */
 int  net_synced(void);   /* in a session every PC runs the same (warm-up or match): multiplayer rules, players or not */
@@ -457,7 +462,9 @@ void net_join_level0(const u32 *l0);   /* Join's Play, after net_menu_join: the 
 #define NET_INFO_UNKNOWN    0xffffffffu
 typedef struct {
 	u32 token, ping_ms;
-	int same_version;          /* it runs this Arklite's protocol (else nothing below is known) */
+	int same_version;          /* it runs this Arklite's protocol (else nothing below is known, but what the server list says) */
+	u32 proto;                 /* its protocol (net.c PROTO) */
+	char version[16];          /* its Arklite version from the server list ("0.7.0"; "": not known) */
 	u32 level, players, max_players, spectators, max_spectators, in_match, server_id;
 	u32 from_addr;             /* where the reply came from (network order) */
 	u16 from_port;
@@ -559,17 +566,19 @@ const char *upnp_take_message(void);    /* the outcome, once, for the host's cha
 
 /* ---- stun.c ------------------------------------------------------------------------------ */
 
-void stun_reset(void);                  /* a new socket: ask again at once */
+void stun_reset(u32 sock);              /* a new socket (or a reused handle): ask about it again at once */
 void stun_frame(u32 sock, u32 now);     /* each frame the socket is open: asks every 25 s ([net] stun, stun2) */
 int  stun_packet(const u8 *p, u32 n, const void *from);   /* 1: a STUN server's answer, taken */
-int  stun_text(char *out);              /* this socket's internet address "a.b.c.d:port" (0, "": not known) */
-int  stun_take_change(void);            /* 1 once after it became known or changed */
+int  stun_text(u32 sock, char *out);    /* that socket's internet address "a.b.c.d:port" (0, "": not known) */
+int  stun_take_change(u32 sock);        /* 1 once after that socket's became known or changed */
 int  stun_mapping(u32 sock, u32 *addr, u16 *port);   /* sock's address as the STUN server saw it (network order); 0: not known */
 
 /* Hole punching (net.c): /ip and /punch */
 int  net_my_address(char *out);         /* this PC's game (or Join list) socket's internet address; 0 if not known */
 /* helper.c: the server list and introductions ([net] helper) */
 void helper_set_proto(u16 proto);
+void helper_version(char *out, u32 size);    /* this Arklite's version as the server list carries it ("0.7.0") */
+int  helper_version_is_mine(const char *v);
 int  helper_on(void);                  /* [net] helper names one */
 void helper_frame(u32 sock, u32 now);   /* each frame the socket is open: its key */
 int  helper_packet(u32 sock, const u8 *p, u32 n, const void *from);   /* 1: the helper's, taken */
@@ -614,6 +623,7 @@ int  mp_menu_host(const char *const *maps, int nmaps, int start, int (*map_dir)(
 /* 1: Join (net.c is set up); the host's map: its CustomLevels folder ("" for a numbered level) and level */
 int  mp_menu_join(char *folder, u32 folder_size, u32 *level);
 void mp_menu_join_failed(const char *folder, const char *why);   /* the map download stopped: the Join list says why */
+int  mp_menu_notice(int (*state)(const char **text, const char **button));   /* "Join Game" notice, one button: 1 pressed, 0 closed by state() */
 
 /* Building dialogs from code, shared with custom_game.c's level list */
 #define WMcClass_EditField 7
@@ -656,6 +666,7 @@ enum { UI_LEFT, UI_CENTER, UI_RIGHT };
 #define UI_LABEL_STYLE 0x110000   /* the Options dialog's labels: vertically centered */
 #define UI_ORANGE      0xffff7f00   /* the menus' text */
 #define UI_BLUE        0xff689be4   /* the Options dialog's frame headers */
+#define UI_GRAY        0xff808080   /* what can't be chosen (the Join list's other versions) */
 #define LBcStyle_OwnerDraw 0x100000 /* the list asks its dialog to draw each row's text (msg 0x36) */
 #define LBcMessage_DrawRow 0x36
 int  ui_list_draw_row(u32 p2, u32 color);   /* from the dialog proc on msg 0x36: that row's text in color */
@@ -938,6 +949,7 @@ void live_menu_install(void);
 int  live_menu_open(void);     /* the pause menu is open and the game runs behind it */
 void live_menu_request(void);  /* open it after this frame's update */
 void live_menu_help_request(void);   /* the F1 screen after this frame's update (net.c, network games) */
+void live_menu_notice_request(void);   /* net_join_notice_run after this frame's update (net.c "Joining stops when the host goes") */
 void live_menu_close(void);    /* end every live dialog (as Esc does), before a level reload */
 /* WMrDialog_ModalBegin for every dialog (lockstep.c wraps the calls): in a multiplayer game a
  * dialog outside a tick runs with the game going on behind it, one inside a tick isn't shown */

@@ -22,7 +22,7 @@ Look in each place, and say which ones you read:
   figure.
 - **Archived matches**: `mp-logs/<date>_<opponent>/<host-…|joiner-…>/`, described in `mp-logs/README.md`.
 - **The user's own game**: `~/Games/oni-x/drive_c/Program Files (x86)/Oni/AE/logs/`. Arklite keeps
-  only the newest three logs of each kind there. Before reading them or running any test, copy
+  only the newest 50 logs of each kind there (10 desync dumps; until 2026-11-21: 3). Before reading them or running any test, copy
   them into `mp-logs/<date>_<opponent>/host-…/` (or `joiner-…/`) and add a row to `mp-logs/README.md`.
 - **The Windows PC**: `/srv/oni-windows/AE/`, when it's mounted.
 - **Files the user hands over** (zip, rar): extract each into its own new, empty folder in `tmp/`.

@@ -1198,13 +1198,21 @@ static void start_selection(WMtWindow *main_menu, u32 selection)
 
 /* Custom Game: the New/Join popup until a level is picked or it's cancelled. Returns the item
  * data of the level to start (0: none), with net.c set to play alone, host or join */
+static int g_rejoinPending, g_rejoinJoin;   /* custom_game_rejoin: click Custom Game, then straight to Join */
+
+void custom_game_rejoin(void)
+{
+	g_rejoinPending = 1;
+}
+
 static u32 custom_game_menu(void)
 {
 	char folder[64];
 	u32 level, selection;
 
 	if (g_autostart[0]) return run_level_list();   /* the test path: networking as the environment says */
-	int choice = MPMENU_CANCEL;
+	int choice = g_rejoinJoin ? MPMENU_JOIN : MPMENU_CANCEL;   /* (a join given up: the Join page again) */
+	g_rejoinJoin = 0;
 
 	for (;;) {
 		if (choice != MPMENU_JOIN) choice = mp_menu_choose();   /* a failed download: the Join list again */
@@ -1248,6 +1256,13 @@ static u8 ONI_FC main_menu_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	if (g_autostartPending && msg != WMcMessage_InitDialog && msg != WMcMessage_Command &&
 	    WMrDialog_GetItemByID(dialog, ID_CUSTOM_GAME)) {
 		g_autostartPending = 0;
+		return main_menu_proc(dialog, WMcMessage_Command, ID_CUSTOM_GAME | (WMcNotify_Click << 16), 0);
+	}
+
+	if (g_rejoinPending && msg != WMcMessage_InitDialog && msg != WMcMessage_Command &&
+	    WMrDialog_GetItemByID(dialog, ID_CUSTOM_GAME)) {   /* (net.c "Joining stops when the host goes") */
+		g_rejoinPending = 0;
+		g_rejoinJoin = 1;
 		return main_menu_proc(dialog, WMcMessage_Command, ID_CUSTOM_GAME | (WMcNotify_Click << 16), 0);
 	}
 

@@ -1504,6 +1504,8 @@ void lockstep_glass_rewound(void)
 	g_glass_seen_n = kept;
 }
 
+static void ai_rules(int on);   /* ("AIs in network games", below) */
+
 /* In place of the level load's call to ONrParticle3_LevelBegin */
 static u32 glass_level_begin(void)
 {
@@ -1514,6 +1516,7 @@ static u32 glass_level_begin(void)
 	g_glass_n = g_glass_seen_n = g_glass_breaks = g_glass_mended = g_glass_full = 0;
 	g_glass_arr = glass_array();
 	if (net_active()) ONgGlassDetailLevel = ONcGlass_MaxDetail;   /* the same shards on every PC, whatever its graphics quality */
+	ai_rules(net_active());   /* (before any frame of the level is drawn: "AIs in network games") */
 	return r;
 }
 
@@ -1536,6 +1539,55 @@ static void glass_install(void)
 	patch_call(ONcParticle3_LevelBeginCall, ONrParticle3_LevelBegin, (u32)glass_level_begin);
 	g_glass_on = 1;
 	log_msg("glass: in network games a rollback mends the panes it takes back, and every PC breaks a pane into as many shards");
+}
+
+/* ---- AIs in network games ---------------------------------------------------------------- *
+ * Oni wakes and puts to sleep its AI characters by what this PC draws. The draw pass (Oni_Character.c
+ * ONiGameState_FindVisibleCharacters) makes every character it's about to draw active
+ * (ONrForceActiveCharacter: an active slot, physics, the AI running) and zeroes its inactive timer
+ * (+0x1640); the tick (ONrGameState_UpdateCharacters, 0x4dccf0) adds 1 to it and makes an AI
+ * inactive after 90 ticks. Each PC draws from its own camera, so in a network game each PC woke and
+ * slept a different set of AIs. 2026-11-21, test build a8e213c, a Catwalk map with 40 non-combatant
+ * AIs round a ring (FightRing), two Onis on one PC, then three players: DESYNC at tick 660, every
+ * player equal, only the game RNG apart from tick 659; at the desync the joiner had 3 AIs active
+ * (fallen to the floor, an active slot in chr+0x0) that the host had standing inactive where they
+ * were placed. The 3-player session desynced at tick 6060 the same way (17 AIs). Hidden test
+ * (tmp/nat map-sync, FightRing, host and joiner idle): a8e213c desynced while the joiner caught up
+ * (tick 60); with this, in sync for 60 s, and in sync with every AI killed by script 10 s in.
+ *
+ * In network games (and their playback) every PC now runs Oni's own debug rules: every present
+ * character is made active by the tick and never made inactive (chr_all_active,
+ * ONgCharactersAllActive), and drawing never activates one (chr_disable_visactive). Set from the
+ * level's load (glass_level_begin, before any frame of it is drawn: a character the draw woke on
+ * one PC only would take a different active slot there) and every frame (a level script may set
+ * chr_all_active); put back as they were when networking stops. Single player is as stock.
+ * Players were never deactivated and are always made active at their creation.
+ *
+ * Still drawn-dependent, not seen to matter: a dead AI's body at Dead_3 becomes "gone" (0x4dc480)
+ * once its body isn't drawn or drawn at the lowest detail (0x4dcee4, active +0x221c). In the test
+ * the killed AIs were deleted by their class's death delay on both PCs alike. */
+#define ONgCharactersAllActive  (*(volatile u8 *)0x5ecbac)   /* chr_all_active (registered at 0x4d89ff) */
+#define ONgDisableVisActive     (*(volatile u8 *)0x5ecbad)   /* chr_disable_visactive (0x4d89de) */
+static int g_ai_on;
+static u8 g_ai_was[2];
+
+static void ai_rules(int on)
+{
+	if (on) {
+		if (!g_ai_on) {
+			g_ai_was[0] = ONgCharactersAllActive;
+			g_ai_was[1] = ONgDisableVisActive;
+			g_ai_on = 1;
+			log_msg("AIs: network rules on: every character active, none woken by drawing");
+		}
+		ONgCharactersAllActive = 1;
+		ONgDisableVisActive = 1;
+	} else if (g_ai_on) {
+		ONgCharactersAllActive = g_ai_was[0];
+		ONgDisableVisActive = g_ai_was[1];
+		g_ai_on = 0;
+		log_msg("AIs: network rules off (single player as stock)");
+	}
 }
 
 /* Logged once a level: how many classes were worked out so far (in a network game: since the
@@ -2168,6 +2220,7 @@ static u32 ONI_FC update_hook(u32 count, void *actions, u32 *ticks_run)
 	bug_frame();       /* a /bug report waiting for its screenshot (bug.c) */
 	char_menu_tag(count, actions);   /* this PC's F2 choice, in every record (a replay uses its own) */
 	if (photo_update(count, actions, ticks_run, &err)) return err;   /* single player only */
+	ai_rules(net_active());   /* "AIs in network games" */
 	if (net_active()) return net_update(count, actions, ticks_run);
 	if (g_mode != MODE_OFF) {
 		if (g_session == SESSION_RUN && (level != g_level || GS_TICK(gs) < g_last_tick))

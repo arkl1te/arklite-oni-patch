@@ -38,8 +38,11 @@ static HANDLE g_log = INVALID_HANDLE_VALUE;
 static char g_log_path[MAX_PATH] = "Arklite.log";
 
 /* "Arklite.log" -> logs\Arklite_2026-10-29_00-45-12.log. A crash or freeze used to be lost to
- * the next start rewriting the file; now the newest LOG_KEEP of each name are kept (the oldest
- * deleted to make room for this one). path gets the file's name, for the log. */
+ * the next start rewriting the file; now the newest LOG_KEEP of each name are kept (LOG_KEEP_BIN of
+ * the desync dumps), the oldest deleted to make room for this one. A log's own files go with it:
+ * everything named after it (<log>.*: the session recordings .akn, the setup dump .profile.txt,
+ * /bug's files). Until 2026-11-21 only 3 of each were kept and those files never went (a player's
+ * folder held 15 recordings and 3 logs): the ones left from then stay. path gets the file's name. */
 static int name_before(const char *a, const char *b)
 {
 	while (*a && *a == *b) a++, b++;
@@ -68,9 +71,24 @@ HANDLE log_file_create(const char *name, char *path)
 			if (!count++ || name_before(fd.cFileName, oldest)) str_cpy(oldest, sizeof oldest, fd.cFileName);
 		} while (FindNextFileA(h, &fd));
 		FindClose(h);
-		if (count < LOG_KEEP) break;
+		if (count < (str_ieq_n(ext, ".bin", 5) ? LOG_KEEP_BIN : LOG_KEEP)) break;
 		fmt(path, LOG_DIR "\\%s", oldest);
 		if (!DeleteFileA(path)) break;
+		if (str_ieq_n(ext, ".log", 5)) {   /* its own files: <log>.* */
+			u32 k = str_len(oldest);
+			if (k > 4) {
+				oldest[k - 4] = 0;
+				fmt(pattern, LOG_DIR "\\%s.*", oldest);
+				if ((h = FindFirstFileA(pattern, &fd)) != INVALID_HANDLE_VALUE) {
+					do {
+						fmt(path, LOG_DIR "\\%s", fd.cFileName);
+						DeleteFileA(path);
+					} while (FindNextFileA(h, &fd));
+					FindClose(h);
+				}
+				fmt(pattern, LOG_DIR "\\%s_\?\?\?\?-\?\?-\?\?_\?\?-\?\?-\?\?%s", stem, ext);   /* (back to the logs) */
+			}
+		}
 	}
 	GetLocalTime(&t);
 	fmt(path, LOG_DIR "\\%s_%04d-%02d-%02d_%02d-%02d-%02d%s", stem, t.year, t.month, t.day, t.hour, t.minute, t.second, ext);

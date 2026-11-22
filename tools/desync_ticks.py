@@ -7,7 +7,9 @@ Each file holds the last 256 ticks up to the tick whose state hash differed: per
 state after it (both RNG seeds, Konoko's input state gs+0xb8, each character in use and its
 active data) and the inputs it ran with. Prints the first tick where anything differs and what:
 the inputs of that tick and the one before, the seeds, and every 4-byte value of the characters
-(as desync_diff.py, without the fields each PC's drawing writes and pairs of pointers)."""
+(as desync_diff.py, without the fields each PC's drawing writes and pairs of pointers). Inputs that
+differ alone don't count (a guess a rollback corrects, a joiner's input before it's in the game). Only the first TRING_CHARS (4)
+characters are in these files: on a map with AIs, compare the Arklite-desync-*.bin pair too."""
 import struct
 import sys
 
@@ -102,8 +104,9 @@ def main():
     for t in common:
         x, y = a[t], b[t]
         problems = []
-        if x["inputs"] != y["inputs"]:
-            problems.append("inputs")
+        # inputs alone aren't where the games split (they're shown for the tick that is): one PC's guess
+        # that a rollback corrected later, and around a join the host's zeros for a player not yet in
+        # against the joiner's own input (2026-11-21: both came 70 and 250 ticks before the real split)
         if x["seeds"] != y["seeds"]:
             problems.append("seeds")
         diffs = {}

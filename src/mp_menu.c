@@ -11,8 +11,9 @@
  *                 and Dedicate; Cancel under it. The values are the last ones used (Arklite.ini
  *                 [host] name, max_players, time_limit, score_limit and [net] port). Dedicate
  *                 starts a dedicated server (net.c, server.c): no window, a console instead.
- *   Join Game     the Load Game dialog (151): its frame holds the bookmarked servers in three
- *                 columns (Ping, Name, Players) with + (add) and - (remove) under the list's lower
+ *   Join Game     the Load Game dialog (151): its frame holds the bookmarked servers in four
+ *                 columns (Ping, Name, Version, Players; another version's games, from the server
+ *                 list, in gray: they can't be joined) with + (add) and - (remove) under the list's lower
  *                 left (small buttons, see below); a second frame under it what the selected server
  *                 says (Name, Map, Connected with "(N spectating)" when any) and its Address (typed),
  *                 then a status line. Play, Refresh, Back. Bookmarks are Arklite.ini [servers] count, 1, 2, ...
@@ -52,7 +53,7 @@
  * The Join dialog asks every listed server for its info about every 2 s (net.c PKT_INFO_REQ, from
  * a socket of its own) in the dialog's frame hook (0x5e96cc, called by the modal loop 0x4689d0
  * every frame before drawing). Its list is the dialog's own, owner-drawn (style 0x100000, msg 0x36)
- * in three columns, so one selection bar spans the row. */
+ * in four columns, so one selection bar spans the row. */
 #include "arklite.h"
 
 __declspec(dllimport) u32 WINAPI GetTickCount(void);
@@ -946,6 +947,99 @@ int mp_menu_choose(void)
 	u32 choice = MPMENU_CANCEL;
 	if (WMrDialog_ModalBegin(WMcDialogID_NewGame, 0, popup_proc, 0, &choice)) return MPMENU_CANCEL;
 	return (int)choice;
+}
+
+/* ---- A notice while joining (net.c "Joining stops when the host goes") ------------------------ *
+ * The Custom Game popup again (the New Game dialog, 0x9a): "Join Game", one line of text and one
+ * button (OK when the host is gone, Cancel while joining doesn't move on). state() says each frame
+ * what it shows; 0 closes it by itself (joining moved on, or it's over). Returns 1 when the button
+ * (or Esc) was pressed, 0 when it closed by itself. */
+static int (*g_noticeState)(const char **, const char **);
+static WMtWindow *g_noticeDialog, *g_noticeText, *g_noticeButton;
+static char g_noticeShown[160], g_noticeBtn[16];
+
+static int same_text(const char *a, const char *b)
+{
+	while (*a && *a == *b) a++, b++;
+	return *a == *b;
+}
+
+static void notice_update(void)
+{
+	const char *t, *b;
+	if (!g_noticeDialog || !g_noticeText || !g_noticeButton) return;
+	if (!g_noticeState(&t, &b)) {
+		WMtWindow *d = g_noticeDialog;
+		g_noticeDialog = 0;
+		WMrDialog_ModalEnd(d, 0);
+		return;
+	}
+	if (!same_text(t, g_noticeShown)) {
+		str_cpy(g_noticeShown, sizeof g_noticeShown, t);
+		ui_set_text_fit(g_noticeText, t);
+	}
+	if (!same_text(b, g_noticeBtn)) {
+		str_cpy(g_noticeBtn, sizeof g_noticeBtn, b);
+		ui_set_text(g_noticeButton, b);
+	}
+}
+
+static u8 ONI_FC notice_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
+{
+	u32 id = p1 & 0xffff, code = p1 >> 16;
+
+	if (msg == WMcMessage_InitDialog) {
+		/* as popup_proc: 350x150 grown to POPUP_W x POPUP_H, one button in the middle */
+		WMtWindow *label = find_child(dialog, 35, 30);
+		WMtWindow *button = WMrDialog_GetItemByID(dialog, ID_POPUP_NEW);
+		WMtWindow *cancel = WMrDialog_GetItemByID(dialog, ID_POPUP_CANCEL);
+		WMtWindow *outline = find_child(dialog, 0, 0);
+
+		if (!label || !button || !cancel || !outline) {
+			log_msg("join: the notice popup's controls are missing");
+			WMrDialog_ModalEnd(dialog, 1);
+			return 1;
+		}
+		ui_set_frame(dialog, WIN_X(dialog) - (POPUP_W - WIN_W(dialog)) / 2, WIN_Y(dialog) - (POPUP_H - WIN_H(dialog)) / 2,
+		             POPUP_W, POPUP_H);
+		ui_set_frame(outline, 0, 0, POPUP_W, POPUP_H);
+		ui_label(dialog, label, label, "Join Game", 20, 12, 200, 20, UI_LEFT);
+		WIN_STYLE(label) = (WIN_STYLE(label) & ~0x60000u) | 0x20000;   /* centered */
+		ui_set_frame(label, 20, 48, POPUP_W - 40, 20);
+		ui_set_frame(button, (POPUP_W - BUTTON_W) / 2, 92, BUTTON_W, BUTTON_H);
+		WMrWindow_SetVisible(cancel, 0);
+		g_noticeDialog = dialog;
+		g_noticeText = label;
+		g_noticeButton = button;
+		g_noticeShown[0] = g_noticeBtn[0] = 0;
+		notice_update();
+		WMrWindow_SetFocus(button);
+		return 1;
+	}
+	if (msg != WMcMessage_Command || code != WMcNotify_Click) return msg == WMcMessage_Command;
+	if (id == ID_POPUP_NEW || id == ID_POPUP_CANCEL) {   /* (Esc clicks Cancel, hidden) */
+		g_noticeDialog = 0;
+		WMrDialog_ModalEnd(dialog, 1);
+	}
+	return 1;
+}
+
+static void *g_noticeHookOld;
+static void notice_frame(void)
+{
+	notice_update();
+	ui_frame_hook_call(g_noticeHookOld);
+}
+
+int mp_menu_notice(int (*state)(const char **text, const char **button))
+{
+	u32 pressed = 0;
+	g_noticeState = state;
+	g_noticeHookOld = ui_frame_hook(notice_frame);
+	if (WMrDialog_ModalBegin(WMcDialogID_NewGame, 0, notice_proc, 0, &pressed)) pressed = 1;
+	ui_frame_hook(g_noticeHookOld);
+	g_noticeDialog = g_noticeText = g_noticeButton = 0;
+	return pressed == 1;
 }
 
 /* ---- Host ----------------------------------------------------------------------------------- *
@@ -1885,7 +1979,7 @@ int mp_menu_host(const char *const *maps, int nmaps, int start, int (*map_dir)(i
 
 enum { ID_JOIN_PLAY = 1, ID_JOIN_BACK = 2, ID_JOIN_ADD = 3, ID_JOIN_REMOVE = 4, ID_JOIN_REFRESH = 5, ID_JOIN_SPECTATE = 6, ID_JOIN_LIST = 100,
        ID_JOIN_ADDRESS = 120, ID_JOIN_MODS = 130 };
-#define JOIN_COLUMNS    3      /* Ping, Name, Players: drawn into each row of the one list */
+#define JOIN_COLUMNS    4      /* Ping, Name, Version, Players: drawn into each row of the one list */
 #define MAX_BOOKMARKS   64
 #define ADDRESS_MAX     64
 #define ASK_MS          2000   /* every server in the list */
@@ -1921,7 +2015,7 @@ static u32 g_token;
 /* The list (the dialog's own, owner-drawn) and its selection as last seen */
 static WMtWindow *g_jlist;
 static int g_jsel = -1;
-static const int g_colX[JOIN_COLUMNS] = { 0, 59, 246 }, g_colW[JOIN_COLUMNS] = { 50, 180, 52 };
+static const int g_colX[JOIN_COLUMNS] = { 0, 40, 186, 248 }, g_colW[JOIN_COLUMNS] = { 34, 140, 52, 50 };   /* ("Version" is 52) */
 
 static int list_selected(void)
 {
@@ -1988,9 +2082,39 @@ static void bookmarks_save(void)
 	WritePrivateProfileStringA("servers", "count", key, ini_path());
 }
 
+/* b answered, or the server list told of it, as another version of Arklite (gray, can't be joined) */
+static int other_version(const Bookmark *b)
+{
+	return (b->have_info || b->listed) && !b->info.same_version;
+}
+
+/* The Version column: the server list's, else the releases' protocols (net.c PROTO) */
+static const char *version_text(const Bookmark *b)
+{
+	static const struct { u32 proto; const char *v; } released[] = {
+		{ 12, "0.1.0" }, { 13, "0.2.0" }, { 18, "0.3.0" }, { 19, "0.4" }, { 22, "0.5.0" }, { 24, "0.6.0" } };
+	if (!b->have_info && !b->listed) return "";
+	if (b->info.version[0]) return b->info.version;
+	for (u32 i = 0; i < sizeof released / sizeof *released; i++)
+		if (released[i].proto == b->info.proto) return released[i].v;
+	return "?";
+}
+
+/* The status line for another version's server */
+static void version_status(const Bookmark *b, char *text)
+{
+	const char *v = version_text(b);
+	char mine[16];
+	helper_version(mine, sizeof mine);
+	if (v[0] && v[0] != '?' && !helper_version_is_mine(v)) fmt(text, "It runs Arklite %s, this is %s.", v, mine);
+	else str_cpy(text, TEXT_MAX, "It runs another version of Arklite.");
+}
+
 /* What the columns say for b */
 static void bookmark_cells(const Bookmark *b, u32 now, char (*cells)[128])
 {
+	int named = (b->have_info || b->listed) && (b->info.same_version || b->info.name[0]);
+
 	int waiting = b->resolved == 1 && (!b->first_ask || now - b->first_ask < NO_ANSWER_MS);
 
 	if (!b->address[0]) cells[0][0] = 0;
@@ -1998,12 +2122,14 @@ static void bookmark_cells(const Bookmark *b, u32 now, char (*cells)[128])
 	else if (b->have_info && now - b->last_reply < NO_ANSWER_MS + ASK_MS) fmt(cells[0], "%d", b->info.ping_ms);
 	else str_cpy(cells[0], 128, (waiting || !b->resolved) ? "..." : "-");
 
-	if ((b->have_info || b->listed) && b->info.same_version && b->info.name[0]) str_cpy(cells[1], 128, b->info.name);
+	if (named && b->info.name[0]) str_cpy(cells[1], 128, b->info.name);
 	else if (b->address[0]) str_cpy(cells[1], 128, b->address);
 	else str_cpy(cells[1], 128, "(new server)");
 
-	if ((b->have_info || b->listed) && b->info.same_version) fmt(cells[2], "%d/%d", b->info.players, b->info.max_players);
-	else cells[2][0] = 0;
+	str_cpy(cells[2], 128, version_text(b));
+
+	if (named) fmt(cells[3], "%d/%d", b->info.players, b->info.max_players);
+	else cells[3][0] = 0;
 }
 
 static void join_add_row(int i)
@@ -2045,6 +2171,10 @@ static int join_status(const Bookmark *b, u32 now, char *text, int spectate)
 		str_cpy(text, TEXT_MAX, "Can't find that address.");
 		return 0;
 	}
+	if (b->listed && !b->info.same_version) {   /* (the server list says so: no question needed) */
+		version_status(b, text);
+		return 0;
+	}
 	if (!b->have_info && b->helper_knows > 0) {   /* the helper told the host: it knocks back (helper.c) */
 		int r = net_helper_reach_state(b->addr, b->port);   /* a strict NAT on the way: guessing, then the relay */
 		str_cpy(text, TEXT_MAX, r == REACH_GUESS ? "Reaching the host: guessing its port..." :
@@ -2066,7 +2196,7 @@ static int join_status(const Bookmark *b, u32 now, char *text, int spectate)
 		return 0;
 	}
 	if (!b->info.same_version) {
-		str_cpy(text, TEXT_MAX, "It runs another version of Arklite.");
+		version_status(b, text);
 		return 0;
 	}
 	if (spectate && b->info.spectators >= b->info.max_spectators) {   /* (before a map download it would be for nothing) */
@@ -2229,7 +2359,12 @@ static void join_frame(void)
 		for (i = 0; i < g_nmarks && !b; i++)
 			if (g_marks[i].resolved == 1 && g_marks[i].addr == info.from_addr && g_marks[i].port == info.from_port) b = &g_marks[i];
 		if (b) {   /* listed already, or answering itself: only what the list knows better */
-			if (!b->have_info) b->info = info, b->listed = 1;
+			if (!b->have_info || (b->listed && !info.same_version)) {   /* (another version's answer says nothing more) */
+				u32 ping = b->info.ping_ms;
+				b->info = info;
+				b->info.ping_ms = ping;
+				b->listed = 1;
+			}
 			continue;
 		}
 		if (g_nmarks >= MAX_BOOKMARKS) continue;
@@ -2259,6 +2394,7 @@ static void join_frame(void)
 		Bookmark *b = &g_marks[i];
 		int quiet = !b->have_info || now - b->last_reply >= NO_ANSWER_MS;
 		if (b->resolved != 1 || !quiet || (!b->listed && (!b->first_ask || now - b->first_ask < 500))) continue;
+		if (other_version(b)) continue;   /* (the helper introduces only to games of this protocol) */
 		if (b->last_intro && now - b->last_intro < INTRO_MS) continue;
 		net_helper_intro(b->addr, b->port);
 		b->last_intro = now ? now : 1;
@@ -2285,7 +2421,7 @@ static void join_frame(void)
 
 	/* the selected server still silent though the helper knows it: guess its port, then the relay
 	 * (helper.c "Strict NATs"; only the selected one: a relay is a port on the helper) */
-	if (sel && sel->resolved == 1 && sel->helper_knows > 0 && (!sel->have_info || now - sel->last_reply >= NO_ANSWER_MS))
+	if (sel && sel->resolved == 1 && sel->helper_knows > 0 && !other_version(sel) && (!sel->have_info || now - sel->last_reply >= NO_ANSWER_MS))
 		net_helper_reach(sel->addr, sel->port);
 
 	while (net_query_poll(&info)) {
@@ -2330,10 +2466,14 @@ static void join_frame(void)
 			}
 		}
 		if (!b) continue;
-		/* the map is looked for when it changes, not every reply */
-		if (!b->have_info || !str_ieq_n(b->info.folder, info.folder, sizeof info.folder) || b->info.level != info.level)
-			b->have_map = info.folder[0] ? custom_game_has_folder(info.folder) : info.level < 127 && TMgLevelValid[info.level];
-		b->info = info;
+		if (b->listed && !b->info.same_version)   /* another version on the server list: what the list said stays */
+			b->info.ping_ms = info.ping_ms;
+		else {
+			/* the map is looked for when it changes, not every reply */
+			if (!b->have_info || !str_ieq_n(b->info.folder, info.folder, sizeof info.folder) || b->info.level != info.level)
+				b->have_map = info.folder[0] ? custom_game_has_folder(info.folder) : info.level < 127 && TMgLevelValid[info.level];
+			b->info = info;
+		}
 		b->have_info = 1;
 		b->last_reply = now;
 		/* a saved server that a broadcast found first: the found row goes */
@@ -2365,13 +2505,14 @@ static void join_frame(void)
 	/* The selected server */
 	{
 		int known = sel && sel->have_info && sel->info.same_version;
-		if (known) str_cpy(text, sizeof text, sel->info.name);
-		show_once(0, g_infoName, known ? text : "-");
-		if (known) str_cpy(text, sizeof text, sel->info.map[0] ? sel->info.map : sel->info.folder);
-		show_once(1, g_infoMap, known && text[0] ? text : "-");
-		if (known && sel->info.spectators) fmt(text, "%d/%d (%d spectating)", sel->info.players, sel->info.max_players, sel->info.spectators);
-		else if (known) fmt(text, "%d/%d", sel->info.players, sel->info.max_players);
-		show_once(2, g_infoConnected, known ? text : "-");
+		int shown = known || (sel && sel->listed && sel->info.name[0]);   /* (another version's: what the list says) */
+		if (shown) str_cpy(text, sizeof text, sel->info.name);
+		show_once(0, g_infoName, shown ? text : "-");
+		if (shown) str_cpy(text, sizeof text, sel->info.map[0] ? sel->info.map : sel->info.folder);
+		show_once(1, g_infoMap, shown && text[0] ? text : "-");
+		if (shown && sel->info.spectators) fmt(text, "%d/%d (%d spectating)", sel->info.players, sel->info.max_players, sel->info.spectators);
+		else if (shown) fmt(text, "%d/%d", sel->info.players, sel->info.max_players);
+		show_once(2, g_infoConnected, shown ? text : "-");
 		join_status(sel, now, text, 0);
 		show_once(3, g_jstatus, text);
 		join_mods_show(known ? sel : 0, text);
@@ -2482,7 +2623,7 @@ static void join_refresh(void)
  * (net_join_download), and Play, Refresh, Back centered under them. */
 static void join_init(WMtWindow *dialog)
 {
-	static const char *const headers[JOIN_COLUMNS] = { "Ping", "Name", "Players" };
+	static const char *const headers[JOIN_COLUMNS] = { "Ping", "Name", "Version", "Players" };
 	static const char *const rows[4] = { "Name:", "Map:", "Connected:", "Address:" };
 	WMtWindow *lb = WMrDialog_GetItemByID(dialog, 100);
 	WMtWindow *play = WMrDialog_GetItemByID(dialog, ID_JOIN_PLAY);
@@ -2509,7 +2650,7 @@ static void join_init(WMtWindow *dialog)
 
 	/* The servers: the stock frame (120,10 420x400) */
 	ui_set_frame(outline, 10, 18, 362, 270);
-	/* one list, its rows drawn in three columns: one selection bar across them; + and - under it */
+	/* one list, its rows drawn in four columns: one selection bar across them; + and - under it */
 	ui_list_set_frame(lb, 30, 50, 320, 203);
 	WIN_STYLE(lb) |= LBcStyle_OwnerDraw;
 	g_jlist = lb;
@@ -2570,7 +2711,8 @@ static u8 ONI_FC join_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	if (msg == LBcMessage_DrawRow && id == ID_JOIN_LIST && p2) {
 		u32 row = *(u32 *)(p2 + 0xc);
 		if (row < (u32)g_nmarks)
-			for (int c = 0; c < JOIN_COLUMNS; c++) ui_list_draw_text(p2, g_colX[c], g_colW[c], g_marks[row].cells[c], UI_ORANGE);
+			for (int c = 0; c < JOIN_COLUMNS; c++)
+				ui_list_draw_text(p2, g_colX[c], g_colW[c], g_marks[row].cells[c], other_version(&g_marks[row]) ? UI_GRAY : UI_ORANGE);
 		return 1;
 	}
 	if (msg == LBcMessage_DrawRow && id == ID_JOIN_MODS) return (u8)mods_draw_row(p2);
