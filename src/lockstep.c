@@ -1505,6 +1505,7 @@ void lockstep_glass_rewound(void)
 }
 
 static void ai_rules(int on);   /* ("AIs in network games", below) */
+static void phys_check_level(void);   /* ("Physics contexts in network games", below) */
 
 /* In place of the level load's call to ONrParticle3_LevelBegin */
 static u32 glass_level_begin(void)
@@ -1517,6 +1518,7 @@ static u32 glass_level_begin(void)
 	g_glass_arr = glass_array();
 	if (net_active()) ONgGlassDetailLevel = ONcGlass_MaxDetail;   /* the same shards on every PC, whatever its graphics quality */
 	ai_rules(net_active());   /* (before any frame of the level is drawn: "AIs in network games") */
+	phys_check_level();       /* ("Physics contexts in network games") */
 	return r;
 }
 
@@ -2162,12 +2164,178 @@ static void session_begin(u32 level)
 	g_session = SESSION_RUN;
 }
 
+/* ---- Physics contexts in network games -------------------------------------------------- *
+ * 2026-11-21, test build a8e213c (crash report 2-crash-231222-9): a joiner crashed in a tick at
+ * 0x441ceb, in Oni's sphere-against-environment collision (0x441cb0) called by a character's physics
+ * callback (0x4ebd70: the findEnvCollisions that ONrCharacter_EnablePhysics stores at 0x4dc425) for a
+ * physics context in use, with the character's callbacks, but no sphere tree (+0 = 0). Oni never
+ * makes that state: PHrPhysicsContext_Add (0x43adf0) clears a context and EnablePhysics sets its tree
+ * right after; PHrPhysicsContext_Remove (0x43aef0) fills it with 0xff and clears In Use. A context's
+ * 0x150 bytes can lie across two pages, and a rollback that puts one of them back without the other
+ * makes it; that PC's drawing had been waking AIs between ticks ("AIs in network games"). Not shown.
+ *
+ * So in network games, at the start of every tick run (first runs and re-runs), every character's
+ * physics context is checked against its character both ways, and every character's active slot
+ * against the end of the tick just before (only when this tick follows it: not after a rollback):
+ * a change there was made outside the game's ticks. Reads only. The first PHYS_LOGGED of each
+ * kind in a level go to the log with the character's last change; counts when the next network
+ * level loads and at exit. */
+#define PH_FLAGS        0x128     /* u32, PHcFlags_Physics_InUse 2 (0x43ae15) */
+#define PH_INUSE        2
+#define PH_CALLBACKS    0x148     /* the PHtPhysicsCallbacks (character: ONcCharacterCallbacks) */
+#define PH_OWNER        0x14c     /* callbackData: the character */
+#define AC_PHYSICS      0x4       /* the active character's context (0x4dc383) */
+#define AC_TREE         0x8       /* its sphere tree, the context's +0 (0x4dc3a0) */
+#define GS_ACTIVE_COUNT 0x157068  /* u16: active slots in use (0x4dc4b4) */
+#define GS_CHAR_COUNT   0xb6260   /* u16: characters made this level, in use or not (numCharacters) */
+#define PHYS_LOGGED     8
+
+enum { PC_NONE, PC_WOKE_TICK, PC_SLEPT_TICK, PC_WOKE_OUT, PC_SLEPT_OUT, PC_MOVED_OUT };
+static const char *const g_pc_how[] = { "none seen", "woken in tick", "put to sleep in tick", "woken between ticks",
+                                        "put to sleep between ticks", "given another active slot between ticks" };
+static u16 g_pc_start[MAX_CHARS], g_pc_end[MAX_CHARS];   /* active words at the start and end of the last tick run */
+static struct { u32 tick; u8 how; } g_pc_last[MAX_CHARS];
+static u32 g_pc_tick;          /* the tick running (GS_TICK at its start) */
+static u32 g_pc_end_tick;      /* the tick the last tick run was (its end is in g_pc_end) */
+static int g_pc_have_end;
+static u32 g_pc_done;          /* this level: the highest tick ended + 1; a tick below it is a re-run */
+static u32 g_pc_out[3], g_pc_bad, g_pc_bad_ticks, g_pc_out_logged, g_pc_bad_logged;
+
+/* The character slots to look at: up to the level's character count */
+static u32 pc_slots(void)
+{
+	u32 n = *(u16 *)(ONgGameState + char_limit_gs_offset(GS_CHAR_COUNT)), slots = ONgCharacterSlots;
+	if (n > slots) n = slots;
+	return n > MAX_CHARS ? MAX_CHARS : n;
+}
+
+static u16 pc_active_word(u32 i)
+{
+	u8 *c = character(i);
+	return (*(u32 *)(c + 4) & CHR_INUSE) ? CHR_ACTIVE_INDEX(c) : 0;
+}
+
+static u8 *pc_active_data(u16 a)
+{
+	u8 *gs = ONgGameState;
+	u32 n = *(u16 *)(gs + char_limit_gs_offset(GS_ACTIVE_COUNT));
+	if (!a || (a & 0xff) >= n || (a & 0xff) >= MAX_CHARS) return 0;
+	return gs + char_limit_gs_offset(GS_ACTIVE_STOCK) + (a & 0xff) * ACTIVE_SIZE;
+}
+
+static void pc_bad(int *bad, u32 tick, u32 ctx_i, const u8 *ctx, const char *what, int chr)
+{
+	if (!*bad) g_pc_bad_ticks++;
+	*bad = 1;
+	g_pc_bad++;
+	if (g_pc_bad_logged >= PHYS_LOGGED) return;
+	if (++g_pc_bad_logged == PHYS_LOGGED) log_msg("physics check: the last bad context logged this level (counts when it ends)");
+	char split[48] = "";
+	u32 a0 = (u32)ctx >> 12, a1 = ((u32)ctx + PH_CONTEXT_SIZE - 1) >> 12;
+	if (ctx && a0 != a1) fmt(split, ", its bytes cross a page at +0x%x", 0x1000 - ((u32)ctx & 0xfff));
+	if (chr >= 0)
+		log_msg("physics check: tick %u (%s): context %u at %08x (tree %08x, flags %08x%s): %s; character %d \"%.32s\", active %04x, "
+		        "last change %s at tick %u", tick, tick < g_pc_done ? "a re-run" : "first run", ctx_i, (u32)ctx,
+		        ctx ? *(u32 *)ctx : 0, ctx ? *(u32 *)(ctx + PH_FLAGS) : 0, split, what, chr, char_name((u32)chr),
+		        CHR_ACTIVE_INDEX(character((u32)chr)), g_pc_how[g_pc_last[chr].how], g_pc_last[chr].tick);
+	else
+		log_msg("physics check: tick %u (%s): context %u at %08x (tree %08x, flags %08x, owner %08x%s): %s", tick,
+		        tick < g_pc_done ? "a re-run" : "first run", ctx_i, (u32)ctx, *(u32 *)ctx, *(u32 *)(ctx + PH_FLAGS),
+		        *(u32 *)(ctx + PH_OWNER), split, what);
+}
+
+/* tick_body, before the tick */
+static void phys_check_begin(void)
+{
+	u8 *gs = ONgGameState, *arr = PHgContexts;
+	if (!gs || !net_active()) return;
+	u32 tick = g_pc_tick = GS_TICK(gs), slots = pc_slots();
+	int follows = g_pc_have_end && tick == g_pc_end_tick + 1, bad = 0;
+	for (u32 i = 0; i < slots; i++) {
+		u16 a = pc_active_word(i);
+		g_pc_start[i] = a;
+		if (!follows || a == g_pc_end[i]) continue;
+		int how = !g_pc_end[i] ? PC_WOKE_OUT : !a ? PC_SLEPT_OUT : PC_MOVED_OUT;
+		g_pc_out[how - PC_WOKE_OUT]++;
+		g_pc_last[i].tick = tick;
+		g_pc_last[i].how = (u8)how;
+		if (g_pc_out_logged < PHYS_LOGGED) {
+			if (++g_pc_out_logged == PHYS_LOGGED) log_msg("physics check: the last change between ticks logged this level (counts when it ends)");
+			log_msg("physics check: character %u \"%.32s\" %s %u and %u (active %04x, was %04x)", i, char_name(i), g_pc_how[how],
+			        g_pc_end_tick, tick, a, g_pc_end[i]);
+		}
+	}
+	if (!arr) return;
+	u32 n = *(u32 *)arr, max = *(u32 *)(arr + 4);
+	u8 *first = arr + 8, *chars = GS_CHARACTERS(gs);
+	if (n > max) n = max;
+	for (u32 k = 0; k < n; k++) {   /* every character context in use: its character's own, with its tree */
+		u8 *ctx = first + k * PH_CONTEXT_SIZE, *chr = *(u8 **)(ctx + PH_OWNER);
+		if (!(*(u32 *)(ctx + PH_FLAGS) & PH_INUSE) || *(u32 *)(ctx + PH_CALLBACKS) != ONcCharacterCallbacks) continue;
+		if (chr < chars || chr >= chars + slots * CHR_SIZE || (u32)(chr - chars) % CHR_SIZE) {
+			pc_bad(&bad, tick, k, ctx, "a character's context whose owner isn't a character", -1);
+			continue;
+		}
+		int ci = (int)((u32)(chr - chars) / CHR_SIZE);
+		u8 *ac = pc_active_data(pc_active_word((u32)ci));
+		if (!*(u32 *)ctx) pc_bad(&bad, tick, k, ctx, "in use with no sphere tree", ci);
+		else if (!ac) pc_bad(&bad, tick, k, ctx, "its character isn't active", ci);
+		else if (*(u8 **)(ac + AC_PHYSICS) != ctx) pc_bad(&bad, tick, k, ctx, "its character's physics is another context", ci);
+		else if (*(u8 **)ctx != ac + AC_TREE) pc_bad(&bad, tick, k, ctx, "its sphere tree isn't its character's", ci);
+	}
+	for (u32 i = 0; i < slots; i++) {   /* every active character's context: in use, and its own */
+		u8 *ac = pc_active_data(g_pc_start[i]), *ctx = ac ? *(u8 **)(ac + AC_PHYSICS) : 0;
+		if (!ctx) continue;
+		u32 off = (u32)(ctx - first);
+		if (ctx < first || off % PH_CONTEXT_SIZE || off / PH_CONTEXT_SIZE >= max)
+			pc_bad(&bad, tick, 0xffffffffu, 0, "its character's context isn't one of Oni's", (int)i);
+		else if (!(*(u32 *)(ctx + PH_FLAGS) & PH_INUSE) || *(u32 *)(ctx + PH_CALLBACKS) != ONcCharacterCallbacks ||
+		         *(u8 **)(ctx + PH_OWNER) != character(i))
+			pc_bad(&bad, tick, off / PH_CONTEXT_SIZE, ctx, "its character's context is free or another's", (int)i);
+	}
+}
+
+/* tick_body, after the tick */
+static void phys_check_end(void)
+{
+	u8 *gs = ONgGameState;
+	if (!gs || !net_active()) return;
+	u32 tick = g_pc_tick, slots = pc_slots();
+	for (u32 i = 0; i < slots; i++) {
+		u16 a = pc_active_word(i);
+		if (a != g_pc_start[i] && (!a || !g_pc_start[i])) {
+			g_pc_last[i].tick = tick;
+			g_pc_last[i].how = a ? PC_WOKE_TICK : PC_SLEPT_TICK;
+		}
+		g_pc_end[i] = a;
+	}
+	g_pc_end_tick = tick;
+	g_pc_have_end = 1;
+	if (tick >= g_pc_done) g_pc_done = tick + 1;
+}
+
+/* The level's counts (at the next level's load and at exit), then a fresh start */
+static void phys_check_level(void)
+{
+	if (g_pc_done)
+		log_msg("physics check: the last network level, to tick %u: %u character(s) woken, %u put to sleep, %u given another slot "
+		        "between ticks; %u bad context(s) in %u tick run(s)", g_pc_done - 1, g_pc_out[0], g_pc_out[1], g_pc_out[2], g_pc_bad,
+		        g_pc_bad_ticks);
+	memset(g_pc_out, 0, sizeof g_pc_out);
+	memset(g_pc_last, 0, sizeof g_pc_last);
+	memset(g_pc_start, 0, sizeof g_pc_start);
+	memset(g_pc_end, 0, sizeof g_pc_end);
+	g_pc_have_end = 0;
+	g_pc_done = g_pc_bad = g_pc_bad_ticks = g_pc_out_logged = g_pc_bad_logged = 0;
+}
+
 /* ---- Hooks ------------------------------------------------------------------------------ */
 
 /* One tick of the game, with its input record (rollback.c may run it twice) */
 static void tick_body(void *action)
 {
 	/* Konoko's aim (net.c "Aim held back while unarmed"): here, after the tick's snapshot (rollback_test_tick) */
+	phys_check_begin();            /* (before anything of the tick: "Physics contexts in network games") */
 	if (action && ONgGameState) net_aim_tick(0, *(u8 **)(ONgGameState + 0xac), action);
 	visited_wipe();                /* the same empty visited marks on every PC (see visited_wipe) */
 	players_tick_record(action);   /* Konoko's F2 choice */
@@ -2178,6 +2346,7 @@ static void tick_body(void *action)
 	ONrGameState_Tick(action);
 	mutators_tick();   /* bombs going off: the scorch, the body (mutators.c) */
 	if (g_frame_particles) P3rUpdate(GS_TICK(ONgGameState) + 1, 0);   /* as the tick's own (0x4fa9bd) */
+	phys_check_end();
 }
 
 static void ONI_FC tick_hook(void *action)
@@ -2444,5 +2613,6 @@ void lockstep_set_seeds(u32 game, u32 tick_local)
 
 void lockstep_exit(void)
 {
+	phys_check_level();
 	session_end("game closed");
 }

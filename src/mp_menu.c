@@ -91,6 +91,9 @@ void *memcpy(void *, const void *, unsigned);
 /* [DCrDraw_PartSpec]-like: ECX draw context, EDX part, flags (0xffff: all nine), &{x, y}, width,
  * height, alpha */
 #define DCrDrawPart         ((void (ONI_FC *)(void *, void *, u32, short *, int, int, u32))0x4698b0)
+#define DCrDraw_Begin             ((void *(ONI_FC *)(WMtWindow *))0x4694b0)
+#define DCrDraw_End               ((void (ONI_FC *)(void *, WMtWindow *))0x469650)   /* ECX context, EDX window */
+#define PS_MIDDLE_MIDDLE          0x10       /* drawn alone, the middle part fills the whole rectangle */
 #define WIN_PARENT(w)       (*(WMtWindow **)((u8 *)(w) + 8))
 #define WIN_TEXTCOLOR(w)    (*(u32 *)((u8 *)WIN_FONTINFO(w) + 8))
 #define VK_SHIFT            0x10
@@ -120,51 +123,98 @@ static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; 
 
 /* ---- Text width ----------------------------------------------------------------------------- */
 
-/* Tahoma Bold 10's advances for ' '..'~' (level0 TSFT 10/bold, its TSGA glyphs +2) */
+/* Tahoma 10's advances for ' '..'~' (level0 TSFT 10/bold and 10/plain, their TSGA glyphs +2) */
 static const u8 g_bold10[95] = {
 	4, 5, 7, 11, 9, 16, 11, 4, 6, 6, 9, 11, 5, 6, 5, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 5, 5, 11, 11, 11, 8,
 	13, 9, 9, 9, 10, 9, 8, 10, 11, 7, 7, 10, 8, 12, 11, 11, 9, 11, 10, 9, 8, 10, 9, 14, 9, 9, 9, 6, 8, 6,
 	11, 9, 8, 8, 9, 7, 9, 8, 5, 9, 9, 4, 5, 8, 4, 13, 9, 9, 9, 9, 6, 7, 6, 9, 8, 12, 8, 8, 7, 9, 9, 9, 11,
 };
+static const u8 g_plain10[95] = {
+	5, 5, 6, 10, 8, 13, 9, 3, 5, 5, 8, 10, 4, 5, 4, 5, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 5, 5, 10, 10, 10, 7,
+	12, 8, 8, 8, 9, 8, 7, 9, 9, 5, 6, 8, 7, 11, 9, 10, 8, 10, 9, 8, 8, 9, 8, 12, 8, 8, 8, 5, 5, 5, 10, 8,
+	8, 7, 8, 6, 8, 7, 5, 8, 8, 3, 4, 7, 3, 12, 8, 8, 8, 8, 5, 6, 5, 8, 7, 10, 7, 7, 6, 7, 5, 7, 10,
+};
 
-static int char_width(u8 c) { return c >= 32 && c < 127 ? g_bold10[c - 32] : 16; }
+/* Plain text at 100% is drawn in the version label's Tahoma at 15 px (menu_text.c), 13% wider than
+ * Oni's 10 point: measured with that face's own advances there, asked of GDI once */
+static u8  g_plainLabel[95];
+static int g_plainLabelState;   /* 0 not asked, 1 there, -1 not to be had */
+
+static int plain_is_label(void)
+{
+	if (menu_scale_now() > 1.0f || !menu_text_label_on()) return 0;
+	if (!g_plainLabelState) g_plainLabelState = menu_text_label_widths(g_plainLabel) ? 1 : -1;
+	return g_plainLabelState > 0;
+}
+
+static int char_width(u8 c, int bold)
+{
+	if (c < 32 || c >= 127) return 16;
+	return bold ? g_bold10[c - 32] : plain_is_label() ? g_plainLabel[c - 32] : g_plain10[c - 32];
+}
 
 /* The width of the character at s (ASCII from the table, the rest from the font: text.c gave it
  * the glyphs), its bytes in *n */
-static int glyph_width(const char *s, int *n)
+static int glyph_width(const char *s, int *n, int bold)
 {
 	int w;
 	if ((u8)s[0] < 0x80 || !s[1]) {
 		*n = 1;
-		return char_width((u8)s[0]);
+		return char_width((u8)s[0], bold);
 	}
 	*n = 2;
-	w = text_advance(10, 1, s);
+	w = text_advance(10, bold ? 1 : 0, s);
+	if (w > 0 && !bold && plain_is_label()) w = (w * 15 + 6) / 13;   /* (the label face's size over Oni's) */
 	return w > 0 ? w : 16;
+}
+
+int ui_text_width_style(const char *s, int bold)
+{
+	int w = 0, n;
+	for (; *s; s += n) w += glyph_width(s, &n, bold);
+	return w;
 }
 
 int ui_text_width(const char *s)
 {
-	int w = 0, n;
-	for (; *s; s += n) w += glyph_width(s, &n);
-	return w;
+	return ui_text_width_style(s, 1);
 }
 
-void ui_fit(char *dst, unsigned size, const char *src, int width)
+void ui_fit_style(char *dst, unsigned size, const char *src, int width, int bold)
 {
-	int w = 0, dots = 3 * char_width('.'), k, cw;
+	int w = 0, dots = 3 * char_width('.', bold), k, cw;
 	unsigned n = 0;
 
-	if (ui_text_width(src) <= width) {
+	if (ui_text_width_style(src, bold) <= width) {
 		str_cpy(dst, size, src);
 		return;
 	}
-	while (src[n] && n + 4 < size && w + (cw = glyph_width(src + n, &k)) + dots <= width && n + k + 4 <= size) {
+	while (src[n] && n + 4 < size && w + (cw = glyph_width(src + n, &k, bold)) + dots <= width && n + k + 4 <= size) {
 		w += cw;
 		n += (unsigned)k;
 	}
 	memcpy(dst, src, n);
 	str_cpy(dst + n, size - n, "...");
+}
+
+void ui_fit(char *dst, unsigned size, const char *src, int width)
+{
+	ui_fit_style(dst, size, src, width, 1);
+}
+
+/* A window's font info as the retail build has it (16 bytes, DCrSetFont 0x46a570 reads them; not
+ * OniFoxed's 12): Tahoma, its style (0 plain, 1 bold, 2 italic: italic is as wide as plain), color,
+ * and size at +0xe */
+typedef struct { void *family; u32 style, shade; u16 pad, size; } UiFont;
+#define WIN_BOLD(w) (((const UiFont *)WIN_FONTINFO(w))->style == 1)
+
+void ui_set_plain(WMtWindow *w)
+{
+	UiFont f;
+	if (!w) return;
+	f = *(const UiFont *)WIN_FONTINFO(w);
+	f.style = 0;
+	WMrWindow_SetFontInfo(w, &f);
 }
 
 /* ---- Dialog building ------------------------------------------------------------------------ */
@@ -211,6 +261,11 @@ void ui_list_set_frame(WMtWindow *w, int x, int y, int width, int height)
 		LB_VISIBLE(p) = (u32)((height - chrome) / row);
 	else
 		log_msg("ui: list %d: rows left as they were (row height %d, chrome %d)", WIN_ID(w), row, chrome);
+	{	/* its scroll bar is sized only when the list's font is set (WMiListBox_HandleFontInfoChanged):
+		 * the same font again, or its bottom arrow stays where the old height had it */
+		UiFont f = *(const UiFont *)WIN_FONTINFO(w);
+		WMrWindow_SetFontInfo(w, &f);
+	}
 }
 
 void ui_set_text(WMtWindow *w, const char *text)
@@ -223,7 +278,7 @@ void ui_set_text_fit(WMtWindow *w, const char *text)
 {
 	char fit[256];
 	if (!w) return;
-	ui_fit(fit, sizeof fit, text, WIN_W(w));
+	ui_fit_style(fit, sizeof fit, text, WIN_W(w), WIN_BOLD(w));
 	ui_set_text(w, fit);
 }
 
@@ -239,6 +294,41 @@ void ui_frame_hook_call(void *old)
 	if (old) ((void (*)(void))old)();
 }
 
+/* A window class's proc (its class record +4, shared by every window of the class) wrapped by fn,
+ * which passes on what isn't its own to *orig. *orig is what was there the first time fn went in,
+ * and never changes after: two wrappers that each took "what's there now" whenever they went in
+ * again ended up passing to each other (options.c's frames and the Host page's shade, both on the
+ * Title class: Options, Host Game, Options made a loop of tail jumps, and Oni froze on the laptop,
+ * 2026-11-22). Taken once, a wrapper's original went in before it: no circle can form. */
+void ui_class_wrap(WMtWindow *w, void *fn, void **orig)
+{
+	u32 *proc;
+	if (!w || !fn || !orig) return;
+	proc = (u32 *)(*(u8 **)((u8 *)w + 0x14) + 4);
+	if (*proc == (u32)fn) return;
+	if (!*orig) *orig = (void *)*proc;
+	*proc = (u32)fn;
+}
+
+/* win right before target among its siblings (sibling links: +0 previous, +4 next) */
+static void win_insert_before(WMtWindow *win, WMtWindow *target)
+{
+	WMtWindow *parent = WIN_PARENT(win), **w = (WMtWindow **)win, *prev;
+	if (!parent || win == target || WIN_PARENT(target) != parent) return;
+	if ((prev = *(WMtWindow **)target) && prev != win) {
+		win_insert_after(win, prev);
+		return;
+	}
+	if (prev == win) return;   /* (there already) */
+	if (w[0]) ((WMtWindow **)w[0])[1] = w[1];   /* out of the list... */
+	else WIN_FIRSTCHILD(parent) = w[1];
+	if (w[1]) ((WMtWindow **)w[1])[0] = w[0];
+	w[0] = 0;                                    /* ...and first, target being first */
+	w[1] = WIN_FIRSTCHILD(parent);
+	if (w[1]) ((WMtWindow **)w[1])[0] = win;
+	WIN_FIRSTCHILD(parent) = win;
+}
+
 static WMtWindow *find_child(WMtWindow *dialog, int x, int y)
 {
 	for (WMtWindow *w = WIN_FIRSTCHILD(dialog); w; w = WIN_NEXT(w))
@@ -249,7 +339,8 @@ static WMtWindow *find_child(WMtWindow *dialog, int x, int y)
 WMtWindow *ui_label(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *font, const char *text, int x, int y, int w, int h, int align)
 {
 	char fit[256];
-	ui_fit(fit, sizeof fit, text, w);
+	if (!font) return 0;
+	ui_fit_style(fit, sizeof fit, text, w, WIN_BOLD(font));
 	return ui_add(dialog, anchor, font, WMcClass_Label, UI_LABEL_STYLE | (align == UI_CENTER ? 0x20000 : align == UI_RIGHT ? 0x40000 : 0),
 	              fit, 0, x, y, w, h);
 }
@@ -269,25 +360,197 @@ WMtWindow *ui_label(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *font, const
 
 typedef u32 (ONI_FC *WMtProc)(WMtWindow *, u32, u32, u32);
 static WMtWindow *g_small[MAX_SMALL_BUTTONS];
+static char g_smallSym[MAX_SMALL_BUTTONS];   /* '-' or '+': drawn as strokes (small_symbol), else the title as text */
 static int g_nsmall;
 static WMtProc g_buttonProc;
 static void *g_smallOff, *g_smallOn;
+
+/* A bigger box of the same art (the Join page's Refresh): the checkbox's 18x18 slice cut in nine,
+ * its 3 px corners and edges drawn 1:1 and the dithered middle (a 4 px pattern) tiled, never
+ * stretched, so the box keeps the small buttons' look at any size of 6 + 4n. Pressed, the hilite
+ * nine-slice as the small buttons have it. The slice's UVs are swapped into the part's prepared
+ * data (its middle part, unused: the slice is all top left) for each piece and put back. */
+#define BNcStyle_HasBackground 0x10000
+#define BNcFlag_Hilite         0x10000      /* the button's long 0 (+0x160): pressed */
+#define WIN_LONG0(w)           (*(u32 *)((u8 *)(w) + 0x160))
+#define PSrPartSpec_Prepared   ((u8 *(ONI_FC *)(u32, void *))0x4242c0)   /* +0 the parts' UVs (4 x {u, v} each), +0x80 the middle's */
+#define PSgPreparedTable       (*(u32 *)0x659ae0)
+#define SLICE                  18           /* the checkbox's slice: corners 3, the pattern's period 4 */
+#define MAX_BOX_BUTTONS        2
+static WMtWindow *g_box[MAX_BOX_BUTTONS];
+static int g_nbox;
+
+/* the pieces of one axis: {screen offset, length, slice offset}: a 3 px end, the middle in runs of
+ * the slice's 12 middle pixels, a 3 px end */
+static int box_axis(int len, int (*seg)[3])
+{
+	int n = 0, at = 3, left = len - 6;
+	seg[n][0] = 0, seg[n][1] = 3, seg[n++][2] = 0;
+	while (left > 0 && n < 30) {
+		int run = left < 12 ? left : 12;
+		seg[n][0] = at, seg[n][1] = run, seg[n++][2] = 3;
+		at += run;
+		left -= run;
+	}
+	seg[n][0] = len - 3, seg[n][1] = 3, seg[n++][2] = SLICE - 3;
+	return n;
+}
+
+static void box_draw(WMtWindow *w)
+{
+	int cols[32][3], rows[32][3], nc, nr;
+	float *lt, *mm, saved[8], u0, v0, du, dv;
+	u8 *pd;
+	void *dc;
+
+	if (!g_smallOff || !(pd = PSrPartSpec_Prepared(PSgPreparedTable, g_smallOff)) || !(dc = DCrDraw_Begin(w))) return;
+	lt = (float *)pd;
+	mm = (float *)(pd + 0x80);
+	u0 = lt[0], v0 = lt[1];
+	du = (lt[2] - lt[0]) / SLICE;   /* (top right u - top left u) */
+	dv = (lt[5] - lt[1]) / SLICE;   /* (bottom left v - top left v) */
+	for (int i = 0; i < 8; i++) saved[i] = mm[i];
+	nc = box_axis(WIN_W(w), cols);
+	nr = box_axis(WIN_H(w), rows);
+	for (int c = 0; c < nc; c++)
+		for (int r = 0; r < nr; r++) {
+			short at[2] = { (short)cols[c][0], (short)rows[r][0] };
+			mm[0] = mm[4] = u0 + du * (float)cols[c][2];
+			mm[2] = mm[6] = u0 + du * (float)(cols[c][2] + cols[c][1]);
+			mm[1] = mm[3] = v0 + dv * (float)rows[r][2];
+			mm[5] = mm[7] = v0 + dv * (float)(rows[r][2] + rows[r][1]);
+			DCrDrawPart(dc, g_smallOff, PS_MIDDLE_MIDDLE, at, cols[c][1], rows[r][1], 0xff);
+		}
+	for (int i = 0; i < 8; i++) mm[i] = saved[i];
+	DCrDraw_End(dc, w);
+}
+
+/* A smaller button (the Join page's Contents and Players, user 2026-11-22): the button art scaled
+ * down whole, as a picture would be, never squashed: each of its nine parts drawn on its own with
+ * the corners and edges at `scale` of their size (Oni's own drawer keeps them full size, or squeezes
+ * them unevenly when the button is too small), the middle filling the rest. */
+#define BNcFlag_Toggle   0x20000
+#define MAX_MINI_BUTTONS 2
+#define MINI_TITLE_DX    2      /* the title from Oni's centered place (see small_button_proc), 25 px tall */
+#define MINI_TITLE_DX_ON 4
+#define MINI_TITLE_DY    3
+static WMtWindow *g_mini[MAX_MINI_BUTTONS];
+static int g_nmini;
+
+static void scaled_parts_draw(WMtWindow *w, void *part, float scale)
+{
+	float *uv, saved[8], mid[8];
+	int cw[3], rh[3];
+	u8 *pd;
+	void *dc;
+
+	if (!part || !(pd = PSrPartSpec_Prepared(PSgPreparedTable, part)) || !(dc = DCrDraw_Begin(w))) return;
+	uv = (float *)(pd + 0x80);   /* the middle's UVs: each part's go there in turn */
+	for (int i = 0; i < 8; i++) saved[i] = mid[i] = uv[i];
+	cw[0] = (int)(*(short *)(pd + 0x120) * scale + 0.5f);
+	cw[2] = (int)(*(short *)(pd + 0x122) * scale + 0.5f);
+	rh[0] = (int)(*(short *)(pd + 0x124) * scale + 0.5f);
+	rh[2] = (int)(*(short *)(pd + 0x126) * scale + 0.5f);
+	cw[1] = WIN_W(w) - cw[0] - cw[2];
+	rh[1] = WIN_H(w) - rh[0] - rh[2];
+	for (int c = 0, x = 0; c < 3; x += cw[c++])
+		for (int r = 0, y = 0; r < 3; y += rh[r++]) {
+			const float *from = c == 1 && r == 1 ? mid : (const float *)(pd + (c * 3 + r) * 32);
+			short at[2] = { (short)x, (short)y };
+			if (cw[c] <= 0 || rh[r] <= 0) continue;
+			for (int i = 0; i < 8; i++) uv[i] = from[i];
+			DCrDrawPart(dc, part, PS_MIDDLE_MIDDLE, at, cw[c], rh[r], 0xff);
+		}
+	for (int i = 0; i < 8; i++) uv[i] = saved[i];
+	DCrDraw_End(dc, w);
+}
+
+/* - and + as strokes, not Tahoma's glyphs: a glyph's ink sits where its advance puts it (Bold 10's
+ * + was a pixel left of the box's middle at 100% and 200%), strokes are centered exactly at every
+ * Menu UI Scale. 2 px thick like the bold glyphs, 8 px long, in the button's text color, from an
+ * 8x8 white texture (char_menu.c's, from its pool when a match is on). Screen pixels: the window's
+ * place summed up its parents (the menus' scale is the projection's, menu_scale.c). */
+#define BNcStyle_HasTitle 0x20000
+static u8 *g_symWhite;
+
+static void small_symbol(WMtWindow *w, int sym)
+{
+	int x = 0, y = 0, cx, cy;
+	u32 shade = WIN_TEXTCOLOR(w);
+	if (!g_symWhite && !(g_symWhite = hud_solid(0xffff, "arklite_menu_white"))) return;
+	for (WMtWindow *p = w; p; p = WIN_PARENT(p)) x += WIN_X(p), y += WIN_Y(p);
+	cx = x + WIN_W(w) / 2;   /* 18 px: the middle is between pixels 8 and 9 */
+	cy = y + WIN_H(w) / 2;
+	hud_rect_shade(g_symWhite, cx - 4, cy - 1, 8, 2, shade, 0xff);
+	if (sym == '+') {
+		hud_rect_shade(g_symWhite, cx - 1, cy - 4, 2, 3, shade, 0xff);
+		hud_rect_shade(g_symWhite, cx - 1, cy + 1, 2, 3, shade, 0xff);
+	}
+}
 
 static u32 ONI_FC small_button_proc(WMtWindow *w, u32 msg, u32 p1, u32 p2)
 {
 	u8 *ctx;
 	void *saved[3];
 	u32 r;
-	int ours = 0;
+	int ours = 0, box = 0, sym = 0;
 
-	for (int i = 0; i < g_nsmall && !ours; i++) ours = g_small[i] == w;
+	for (int i = 0; i < g_nsmall && !ours; i++) if (g_small[i] == w) ours = 1, sym = g_smallSym[i];
+	for (int i = 0; i < g_nbox && !ours; i++) ours = box = g_box[i] == w;
+	for (int i = 0; i < g_nmini && !ours; i++) if (g_mini[i] == w) ours = 1, box = 2;
 	if (!ours || msg != WMcMessage_Paint || !(ctx = ONiUI_GetContext())) return g_buttonProc(w, msg, p1, p2);
+	if (box == 2 && (WIN_STYLE(w) & BNcStyle_HasBackground)) {   /* the scaled art, then the title alone */
+		int on = (WIN_LONG0(w) & (BNcFlag_Hilite | BNcFlag_Toggle)) != 0;
+		short x = WIN_X(w), y = WIN_Y(w);
+		scaled_parts_draw(w, *(void **)(ctx + (on ? UI_BUTTON_ON : UI_BUTTON_OFF)), (float)WIN_H(w) / BUTTON_H);
+		/* Oni centers the title on the whole rectangle; the art's body (inside the left bracket, under
+		 * the top tab, and the pressed art's green bar too) is right of and under that. Measured on the
+		 * 92x25 toggles (user, 2026-11-22; 100% and 200% screenshots): the body's middle is 1.5 px right
+		 * (3.5 pressed) of the title's ink, its middle 2.5 to 2.75 px under the capitals' middle. Whole
+		 * menu pixels: 2 (4) right, 3 down, half a pixel at most from the middle at both scales. */
+		WIN_X(w) = (short)(x + (on ? MINI_TITLE_DX_ON : MINI_TITLE_DX));
+		WIN_Y(w) = (short)(y + MINI_TITLE_DY);
+		WIN_STYLE(w) &= ~BNcStyle_HasBackground;
+		r = g_buttonProc(w, msg, p1, p2);
+		WIN_STYLE(w) |= BNcStyle_HasBackground;
+		WIN_X(w) = x;
+		WIN_Y(w) = y;
+		return r;
+	}
+	if (box == 1 && (WIN_STYLE(w) & BNcStyle_HasBackground) && (WIN_STYLE(w) & BNcStyle_HasTitle)) {
+		/* the box (pressed: the hilite nine-slice), then the title alone, lower than Oni's vertical
+		 * centering puts it: measured on Refresh (2026-11-22), its ink's middle sat 2 px over the box's
+		 * at 100% (the 15 px face, its capitals taller than Oni's on the same baseline) and 1 px (2 on
+		 * screen) at 200% */
+		short y = WIN_Y(w);
+		if (!(WIN_LONG0(w) & BNcFlag_Hilite)) box_draw(w);
+		else {
+			saved[0] = *(void **)(ctx + UI_BUTTON_ON);
+			*(void **)(ctx + UI_BUTTON_ON) = g_smallOn;
+			WIN_STYLE(w) &= ~BNcStyle_HasTitle;
+			g_buttonProc(w, msg, p1, p2);
+			WIN_STYLE(w) |= BNcStyle_HasTitle;
+			*(void **)(ctx + UI_BUTTON_ON) = saved[0];
+		}
+		WIN_Y(w) = (short)(y + (plain_is_label() ? 2 : 1));
+		WIN_STYLE(w) &= ~BNcStyle_HasBackground;
+		r = g_buttonProc(w, msg, p1, p2);
+		WIN_STYLE(w) |= BNcStyle_HasBackground;
+		WIN_Y(w) = y;
+		return r;
+	}
 	saved[0] = *(void **)(ctx + UI_BUTTON_OFF);
 	saved[1] = *(void **)(ctx + UI_BUTTON_DEFAULT);
 	saved[2] = *(void **)(ctx + UI_BUTTON_ON);
 	*(void **)(ctx + UI_BUTTON_OFF) = *(void **)(ctx + UI_BUTTON_DEFAULT) = g_smallOff;
 	*(void **)(ctx + UI_BUTTON_ON) = g_smallOn;
-	r = g_buttonProc(w, msg, p1, p2);
+	if (sym && (WIN_STYLE(w) & BNcStyle_HasTitle)) {   /* the box, then the symbol's strokes over it */
+		WIN_STYLE(w) &= ~BNcStyle_HasTitle;
+		r = g_buttonProc(w, msg, p1, p2);
+		WIN_STYLE(w) |= BNcStyle_HasTitle;
+		small_symbol(w, sym);
+	} else
+		r = g_buttonProc(w, msg, p1, p2);
 	*(void **)(ctx + UI_BUTTON_OFF) = saved[0];
 	*(void **)(ctx + UI_BUTTON_DEFAULT) = saved[1];
 	*(void **)(ctx + UI_BUTTON_ON) = saved[2];
@@ -297,14 +560,13 @@ static u32 ONI_FC small_button_proc(WMtWindow *w, u32 msg, u32 p1, u32 p2)
 /* The dialog's small buttons go when it closes */
 static void small_buttons_end(void)
 {
-	g_nsmall = 0;
+	g_nsmall = g_nbox = g_nmini = 0;
 }
 
 /* src: a button of the dialog (its class, style and font) */
 static WMtWindow *small_button_add(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *src, const char *text, u32 id, int x, int y)
 {
 	WMtWindow *b;
-	u32 *proc;
 
 	g_smallOff = g_smallOn = 0;   /* looked up again for every dialog: level0 holds them */
 	if (TMrInstance_GetDataPtr(TAG_PSpc, "ps_oniUI_checkbox_off", &g_smallOff)) g_smallOff = 0;
@@ -315,12 +577,34 @@ static WMtWindow *small_button_add(WMtWindow *dialog, WMtWindow *anchor, WMtWind
 		log_msg("menu: small button art missing, \"%s\" keeps the stock art", text);
 		return b;
 	}
-	proc = (u32 *)(*(u8 **)((u8 *)b + 0x14) + 4);
-	if (*proc != (u32)small_button_proc) {
-		g_buttonProc = (WMtProc)*proc;
-		*proc = (u32)small_button_proc;
+	ui_class_wrap(b, small_button_proc, (void **)&g_buttonProc);
+	if (g_nsmall < MAX_SMALL_BUTTONS) {
+		g_smallSym[g_nsmall] = (text[0] == '-' || text[0] == '+') && !text[1] ? text[0] : 0;
+		g_small[g_nsmall++] = b;
 	}
-	if (g_nsmall < MAX_SMALL_BUTTONS) g_small[g_nsmall++] = b;
+	return b;
+}
+
+/* A box button (see box_draw) w x h, both 6 + 4n; its title in Tahoma plain */
+static WMtWindow *box_button_add(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *src, const char *text, u32 id, int x, int y, int w, int h)
+{
+	WMtWindow *b = small_button_add(dialog, anchor, src, text, id, x, y);
+	if (!b) return 0;
+	if (g_nsmall && g_small[g_nsmall - 1] == b) g_nsmall--;   /* (a box, not a small one) */
+	ui_set_frame(b, x, y, w, h);
+	ui_set_plain(b);
+	if (g_smallOff && g_nbox < MAX_BOX_BUTTONS) g_box[g_nbox++] = b;
+	return b;
+}
+
+/* A button w x h (h under 40) with the button art scaled down whole (see scaled_parts_draw) */
+static WMtWindow *mini_button_add(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *src, u32 style, const char *text, u32 id,
+                                  int x, int y, int w, int h)
+{
+	WMtWindow *b = ui_add(dialog, anchor, src, 0, style, text, id, x, y, w, h);
+	if (!b) return 0;
+	ui_class_wrap(b, small_button_proc, (void **)&g_buttonProc);
+	if (g_nmini < MAX_MINI_BUTTONS) g_mini[g_nmini++] = b;
 	return b;
 }
 
@@ -875,19 +1159,31 @@ void mp_menu_install(void)
 /* Message 0x36 from a list box with style 0x100000 (its paint 0x46d3c0 draws the selection, then
  * asks the dialog for each row's text): p2 points at {draw context, list, id (u16), selected
  * (u16), row, x, y, right, bottom (shorts), text, item data}. The list's font is current. */
-void ui_list_draw_text(u32 p2, int x, int width, const char *text, u32 color)
+/* font: draw in that font (a UiFont), 0: the list's own (current) */
+static void list_draw_text_font(u32 p2, int x, int width, const char *text, u32 color, const UiFont *font)
 {
 	const u8 *d = (const u8 *)p2;
+	WMtWindow *list = d ? *(WMtWindow *const *)(d + 4) : 0;
 	char fit[128];
 	short point[2];
 
 	if (!d || !text[0]) return;
-	ui_fit(fit, sizeof fit, text, width);
+	if (font) DCrSetFont(font);
+	ui_fit_style(fit, sizeof fit, text, width, font ? font->style == 1 : !list || WIN_BOLD(list));
 	point[0] = (short)(*(const short *)(d + 0x10) + 3 + x);
-	point[1] = (short)(*(const short *)(d + 0x12) + (short)(DCrFont_Ascent() & 0xffff));
+	{	/* a row shorter than the font (the Join page's compact Contents) has its text raised by half the difference */
+		int asc = (int)(DCrFont_Ascent() & 0xffff), tall = asc + (int)(DCrFont_Descent() & 0xffff);
+		int row = *(const short *)(d + 0x16) - *(const short *)(d + 0x12);
+		point[1] = (short)(*(const short *)(d + 0x12) + asc - (row > 0 && row < tall ? (tall - row + 1) / 2 : 0));
+	}
 	DCrSetTextColor(color);
 	DCrSetTextAlign(1);
 	DCrDrawText(*(void *const *)d, fit, 0, point);
+}
+
+void ui_list_draw_text(u32 p2, int x, int width, const char *text, u32 color)
+{
+	list_draw_text_font(p2, x, width, text, color, 0);
 }
 
 int ui_list_draw_row(u32 p2, u32 color)
@@ -897,57 +1193,40 @@ int ui_list_draw_row(u32 p2, u32 color)
 	return 1;
 }
 
-/* ---- Custom Game popup ---------------------------------------------------------------------- */
+/* ---- Custom Game's page tabs ---------------------------------------------------------------- *
+ * Join, Host and Solo along the top of each page (the Load Game dialog, 640x480), always in the
+ * same place: toggle buttons as Options' tabs, the page's own checked with white text. */
+static const char *const g_pageNames[CG_PAGES] = { "Join", "Host", "Solo" };
+#define ID_PAGE_TAB   150
+#define PAGE_TAB_Y    6
+#define PAGE_TAB_GAP  26
+#define BNcStyle_Toggle 0x80000   /* drawn pressed while toggled (WM_Button.c) */
+#define WMrDialog_CheckRadio ((void (ONI_FC *)(WMtWindow *, u32, u32, u32))0x468bb0)   /* first, last, checked */
+#define TEXT_WHITE    0xffffffffu
 
-enum { ID_POPUP_NEW = 1, ID_POPUP_CANCEL = 2, ID_POPUP_JOIN = 3 };
+void ui_page_tabs(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *src, int page)
+{
+	int x0 = (640 - CG_PAGES * BUTTON_W - (CG_PAGES - 1) * PAGE_TAB_GAP) / 2;
+	for (int p = 0; p < CG_PAGES; p++) {
+		WMtWindow *t = ui_add(dialog, anchor, src, 0, (WIN_STYLE(src) & ~0x100000u) | BNcStyle_Toggle, g_pageNames[p],
+		                      ID_PAGE_TAB + (u32)p, x0 + p * (BUTTON_W + PAGE_TAB_GAP), PAGE_TAB_Y, BUTTON_W, BUTTON_H);
+		if (t && p == page) WIN_TEXTCOLOR(t) = TEXT_WHITE;
+	}
+	WMrDialog_CheckRadio(dialog, ID_PAGE_TAB, ID_PAGE_TAB + CG_PAGES - 1, ID_PAGE_TAB + (u32)page);
+}
+
+int ui_page_tab(WMtWindow *dialog, u32 id, int page)
+{
+	if (id < ID_PAGE_TAB || id >= ID_PAGE_TAB + CG_PAGES) return -1;
+	WMrDialog_CheckRadio(dialog, ID_PAGE_TAB, ID_PAGE_TAB + CG_PAGES - 1, ID_PAGE_TAB + (u32)page);   /* (a click unchecks) */
+	return (int)(id - ID_PAGE_TAB) == page ? -1 : (int)(id - ID_PAGE_TAB);
+}
+
+/* The New Game popup (dialog 154: 350x150, label at 35,30, two buttons, the outline at 0,0) grown
+ * to this for the notice below */
+enum { ID_POPUP_NEW = 1, ID_POPUP_CANCEL = 2 };
 #define POPUP_W 500
 #define POPUP_H 160
-
-static u8 ONI_FC popup_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
-{
-	u32 id = p1 & 0xffff, code = p1 >> 16;
-
-	if (msg == WMcMessage_InitDialog) {
-		/* 350x150, centered: label (35,30 280x25), Start (35,70), Cancel (185,70), both 130x40,
-		 * the outline frame (0,0 350x150). The frame grows (it's nine-slice); the buttons keep
-		 * their size: three of them and the gaps need 500. */
-		WMtWindow *label = find_child(dialog, 35, 30);
-		WMtWindow *start = WMrDialog_GetItemByID(dialog, ID_POPUP_NEW);
-		WMtWindow *cancel = WMrDialog_GetItemByID(dialog, ID_POPUP_CANCEL);
-		WMtWindow *outline = find_child(dialog, 0, 0);
-		int gap = (POPUP_W - 2 * 35 - 3 * BUTTON_W) / 2, y = 92;
-
-		if (!label || !start || !cancel || !outline) {
-			log_msg("custom game: the New Game popup's controls are missing");
-			return 1;
-		}
-		ui_set_frame(dialog, WIN_X(dialog) - (POPUP_W - WIN_W(dialog)) / 2, WIN_Y(dialog) - (POPUP_H - WIN_H(dialog)) / 2,
-		             POPUP_W, POPUP_H);
-		ui_set_frame(outline, 0, 0, POPUP_W, POPUP_H);
-		ui_label(dialog, label, label, "Custom Game", 20, 12, 200, 20, UI_LEFT);
-		WIN_STYLE(label) = (WIN_STYLE(label) & ~0x60000u) | 0x20000;   /* centered */
-		ui_set_frame(label, 20, 48, POPUP_W - 40, 20);
-		ui_set_text_fit(label, "Start a NEW custom game, or JOIN one through the network!");
-		ui_set_text(start, "New");
-		ui_set_frame(start, 35, y, BUTTON_W, BUTTON_H);
-		ui_add(dialog, start, start, 0, ~0u, "Join", ID_POPUP_JOIN, 35 + BUTTON_W + gap, y, BUTTON_W, BUTTON_H);
-		ui_set_frame(cancel, 35 + 2 * (BUTTON_W + gap), y, BUTTON_W, BUTTON_H);
-		WMrWindow_SetFocus(start);
-		return 1;
-	}
-	if (msg != WMcMessage_Command || code != WMcNotify_Click) return msg == WMcMessage_Command;
-	if (id == ID_POPUP_NEW) WMrDialog_ModalEnd(dialog, MPMENU_NEW);
-	else if (id == ID_POPUP_JOIN) WMrDialog_ModalEnd(dialog, MPMENU_JOIN);
-	else if (id == ID_POPUP_CANCEL) WMrDialog_ModalEnd(dialog, MPMENU_CANCEL);
-	return 1;
-}
-
-int mp_menu_choose(void)
-{
-	u32 choice = MPMENU_CANCEL;
-	if (WMrDialog_ModalBegin(WMcDialogID_NewGame, 0, popup_proc, 0, &choice)) return MPMENU_CANCEL;
-	return (int)choice;
-}
 
 /* ---- A notice while joining (net.c "Joining stops when the host goes") ------------------------ *
  * The Custom Game popup again (the New Game dialog, 0x9a): "Join Game", one line of text and one
@@ -1078,12 +1357,9 @@ enum { ID_HOST_GO = 1, ID_HOST_CANCEL = 2, ID_HOST_DEDICATE = 3,
 #define WMrPopupMenu_SetSelection ((u32 (ONI_FC *)(WMtWindow *, u32))0x470d00)   /* and tells the dialog */
 #define WMcMessage_MenuCommand    0x19       /* to the dialog: p1 the item's id (low word), p2 the popup */
 #define PMcStyle_NoResize         0x10000    /* else the popup takes the menu's width */
-#define DCrDraw_Begin             ((void *(ONI_FC *)(WMtWindow *))0x4694b0)
-#define DCrDraw_End               ((void (ONI_FC *)(void *, WMtWindow *))0x469650)   /* ECX context, EDX window */
 #define PIC_TEXTURE(w)            (*(void **)((u8 *)(w) + 0x160))   /* a picture's long 0: its TXMB, TXMP or PSpc */
 #define TAG_TXMB                  0x54584d42
 #define UI_OUTLINE                0x2c       /* UI context: PSUI Outline (ps_oniUI_outline, the frames) */
-#define PS_MIDDLE_MIDDLE          0x10       /* drawn alone, the middle part fills the whole rectangle */
 #define LBcStyle_HasScrollbar     0x10000
 #define CBcStyle_HasTitle         0x10000    /* the check itself is the long's 0x10000 (msg 0x3b sets, 0x2d reads) */
 #define WMrCheckBox_GetCheck      ((u32 (ONI_FC *)(WMtWindow *))0x46b920)
@@ -1103,7 +1379,11 @@ static void *g_hostHookOld;
 static int g_hostMapOk, g_hostShown;   /* the download line: 1 says the final value */
 static u32 g_hostMapBytes;
 
-typedef struct { char name[64], size[16]; } ModRow;
+/* A row of a mods list: the Host page's (a mod, bold), or the Join page's Contents and Players
+ * (ROW_ITEM and ROW_TEXT plain orange, ROW_HEAD bold blue, ROW_PAIR a bold blue label and a plain
+ * orange value; items indented) */
+enum { ROW_MOD, ROW_HEAD, ROW_PAIR, ROW_ITEM, ROW_TEXT };
+typedef struct { char name[64], size[64]; int kind; } ModRow;
 static ModRow g_mods[MAX_MODS + 1];
 static int g_nmods;
 
@@ -1183,15 +1463,10 @@ static u32 ONI_FC map_menu_proc(WMtWindow *w, u32 msg, u32 p1, u32 p2)
 static void map_menu_backing(WMtWindow *popup)
 {
 	u8 *data = WMrWindow_GetLong(popup, 0);   /* the popup's private data: +8 its menu window */
-	u32 *proc;
 
 	g_mapMenu = data ? *(WMtWindow **)(data + 8) : 0;
 	if (!g_mapMenu) return;
-	proc = (u32 *)(*(u8 **)((u8 *)g_mapMenu + 0x14) + 4);
-	if (*proc != (u32)map_menu_proc) {
-		g_menuProc = (WMtProc)*proc;
-		*proc = (u32)map_menu_proc;
-	}
+	ui_class_wrap(g_mapMenu, map_menu_proc, (void **)&g_menuProc);
 }
 
 /* The same backing for another dialog's dropdown (options.c), up to four at once */
@@ -1199,16 +1474,11 @@ void ui_popup_backing(WMtWindow *popup)
 {
 	u8 *data = popup ? WMrWindow_GetLong(popup, 0) : 0;
 	WMtWindow *menu = data ? *(WMtWindow **)(data + 8) : 0;
-	u32 *proc;
 
 	if (!menu) return;
 	for (int i = 0; i < 3; i++) g_backed[i] = g_backed[i + 1];
 	g_backed[3] = menu;
-	proc = (u32 *)(*(u8 **)((u8 *)menu + 0x14) + 4);
-	if (*proc != (u32)map_menu_proc) {
-		g_menuProc = (WMtProc)*proc;
-		*proc = (u32)map_menu_proc;
-	}
+	ui_class_wrap(menu, map_menu_proc, (void **)&g_menuProc);
 }
 
 /* ---- The mods list: owner-drawn rows (name, size at the right), no outline of its own ---- */
@@ -1216,6 +1486,7 @@ void ui_popup_backing(WMtWindow *popup)
 static WMtProc g_listProc;
 static void *g_noArt;
 static WMtWindow *g_modsList;   /* the mods list on screen (one dialog at a time) */
+static UiFont g_rowBold, g_rowPlain;
 
 static u32 ONI_FC mods_list_proc(WMtWindow *w, u32 msg, u32 p1, u32 p2)
 {
@@ -1448,13 +1719,14 @@ static void mods_rows_begin(void)
 	if (g_modsList) WMrMessage_Send(g_modsList, LBcMessage_Reset, 0, 0);
 }
 
-static void mods_row(const char *name, const char *size)
+static void mods_row_kind(int kind, const char *name, const char *size)
 {
 	ModRow *m;
 	u32 index;
 
 	if (g_nmods >= MAX_MODS + 1) return;
 	m = &g_mods[g_nmods];
+	m->kind = kind;
 	str_cpy(m->name, sizeof m->name, name);
 	str_cpy(m->size, sizeof m->size, size);
 	if (g_modsList) {
@@ -1462,6 +1734,11 @@ static void mods_row(const char *name, const char *size)
 		WMrMessage_Send(g_modsList, LBcMessage_SetItemData, (u32)g_nmods, index);
 	}
 	g_nmods++;
+}
+
+static void mods_row(const char *name, const char *size)
+{
+	mods_row_kind(ROW_MOD, name, size);
 }
 
 /* A mods list (strings, owner-drawn by mods_draw_row), without its box */
@@ -1472,25 +1749,39 @@ static WMtWindow *mods_list_add(WMtWindow *dialog, WMtWindow *anchor, WMtWindow 
 	if (TMrInstance_GetDataPtr(TAG_PSpc, "ps_none_none_none", &g_noArt)) g_noArt = 0;
 	l = ui_add(dialog, anchor, font, WMcClass_ListBox, LBcStyle_HasStrings | LBcStyle_OwnerDraw | (scroll ? LBcStyle_HasScrollbar : 0),
 	           "", id, x, y, w, h);
-	if (l) {
-		u32 *proc = (u32 *)(*(u8 **)((u8 *)l + 0x14) + 4);
-		if (*proc != (u32)mods_list_proc) {
-			g_listProc = (WMtProc)*proc;
-			*proc = (u32)mods_list_proc;
-		}
-	}
+	ui_class_wrap(l, mods_list_proc, (void **)&g_listProc);
 	g_modsList = l;
 	g_nmods = 0;
+	if (l) {   /* the Join page's rows' two fonts: the list's own (bold), and plain */
+		g_rowBold = *(const UiFont *)WIN_FONTINFO(l);
+		g_rowPlain = g_rowBold;
+		g_rowPlain.style = 0;
+	}
 	return l;
 }
 
-/* How many rows the mods list shows at once */
-static int mods_visible(void)
+/* A list's rows h px apart from now on (rows added later take it; a font set again undoes it): its
+ * row count follows. The Join page's Contents: 15, not the font's 18. */
+static void list_row_height(WMtWindow *l, int h)
 {
-	u8 *p = g_modsList ? WMrWindow_GetLong(g_modsList, 0) : 0;
-	return p && LB_VISIBLE(p) > 0 && LB_VISIBLE(p) < 64 ? (int)LB_VISIBLE(p) : MODS_ROWS;
+	u8 *p = l ? WMrWindow_GetLong(l, 0) : 0;
+	int chrome;
+	if (!p || LB_ROW_H(p) <= 0 || h <= 0) return;
+	chrome = WIN_H(l) - (int)LB_VISIBLE(p) * LB_ROW_H(p);
+	if (chrome < 0 || chrome >= LB_ROW_H(p)) chrome = 0;
+	LB_ROW_H(p) = (short)h;
+	LB_VISIBLE(p) = (u32)((WIN_H(l) - chrome) / h);
 }
 
+/* A list's scroll bar only when its rows don't all fit */
+static void list_scroll_fit(WMtWindow *l, int rows)
+{
+	u8 *p = l ? WMrWindow_GetLong(l, 0) : 0;
+	WMtWindow *bar = l ? WIN_FIRSTCHILD(l) : 0;
+	if (p && bar && (WIN_STYLE(l) & LBcStyle_HasScrollbar)) WMrWindow_SetVisible(bar, rows > (int)LB_VISIBLE(p));
+}
+
+#define ROW_INDENT 10
 /* A mods row: the name, the size at the right */
 static int mods_draw_row(u32 p2)
 {
@@ -1501,6 +1792,27 @@ static int mods_draw_row(u32 p2)
 	if (!p2) return 0;
 	if (i >= (u32)g_nmods) return 1;
 	width = *(const short *)(d + 0x14) - *(const short *)(d + 0x10);
+	{	/* a hidden scroll bar (list_scroll_fit) leaves its width to the rows */
+		WMtWindow *list = *(WMtWindow *const *)(d + 4), *bar = list ? WIN_FIRSTCHILD(list) : 0;
+		if (bar && (WIN_STYLE(list) & LBcStyle_HasScrollbar) && !WIN_VISIBLE(bar)) width += WIN_W(bar) - 1;
+	}
+	if (g_mods[i].kind != ROW_MOD) {
+		const ModRow *m = &g_mods[i];
+		int x = m->kind == ROW_ITEM ? ROW_INDENT : 0;
+		if (m->kind == ROW_HEAD || m->kind == ROW_PAIR) {
+			list_draw_text_font(p2, 0, width - 6, m->name, UI_BLUE, &g_rowBold);
+			if (m->kind == ROW_PAIR) x = ui_text_width_style(m->name, 1) + ui_text_width_style(" ", 0);
+			else return 1;
+		}
+		if (!m->size[0] || m->kind == ROW_PAIR) {
+			list_draw_text_font(p2, x, width - 6 - x, m->kind == ROW_PAIR ? m->size : m->name, UI_ORANGE, &g_rowPlain);
+			return 1;
+		}
+		sw = ui_text_width_style(m->size, 0);
+		list_draw_text_font(p2, x, width - sw - 20 - x, m->name, UI_ORANGE, &g_rowPlain);
+		list_draw_text_font(p2, width - sw - 8, sw + 2, m->size, UI_ORANGE, &g_rowPlain);
+		return 1;
+	}
 	if (!g_mods[i].size[0]) {
 		ui_list_draw_text(p2, 0, width - 6, g_mods[i].name, UI_ORANGE);
 		return 1;
@@ -1715,16 +2027,11 @@ static u32 ONI_FC host_shade_proc(WMtWindow *w, u32 msg, u32 p1, u32 p2)
 
 static void host_shade_add(WMtWindow *dialog, WMtWindow *frame)
 {
-	u32 *proc;
 
 	g_hostShade = ui_add(dialog, frame, frame, 0, WIN_STYLE(frame) & ~0x40000u /* no title */, "", 0, WIN_X(frame), WIN_Y(frame),
 	                     WIN_W(frame), WIN_H(frame));
 	if (!g_hostShade) return;
-	proc = (u32 *)(*(u8 **)((u8 *)g_hostShade + 0x14) + 4);
-	if (*proc != (u32)host_shade_proc) {
-		g_boxProc = (WMtProc)*proc;
-		*proc = (u32)host_shade_proc;
-	}
+	ui_class_wrap(g_hostShade, host_shade_proc, (void **)&g_boxProc);
 }
 
 static void host_init(WMtWindow *dialog)
@@ -1978,8 +2285,8 @@ int mp_menu_host(const char *const *maps, int nmaps, int start, int (*map_dir)(i
 /* ---- Join ----------------------------------------------------------------------------------- */
 
 enum { ID_JOIN_PLAY = 1, ID_JOIN_BACK = 2, ID_JOIN_ADD = 3, ID_JOIN_REMOVE = 4, ID_JOIN_REFRESH = 5, ID_JOIN_SPECTATE = 6, ID_JOIN_LIST = 100,
-       ID_JOIN_ADDRESS = 120, ID_JOIN_MODS = 130 };
-#define JOIN_COLUMNS    4      /* Ping, Name, Version, Players: drawn into each row of the one list */
+       ID_JOIN_ADDRESS = 120, ID_JOIN_MODS = 130, ID_JOIN_CONTENTS = 140, ID_JOIN_PLAYERS = 141 };
+#define JOIN_COLUMNS    4      /* Server, Ping, Players, Version: drawn into each row of the one list */
 #define MAX_BOOKMARKS   64
 #define ADDRESS_MAX     64
 #define ASK_MS          2000   /* every server in the list */
@@ -2015,21 +2322,46 @@ static u32 g_token;
 /* The list (the dialog's own, owner-drawn) and its selection as last seen */
 static WMtWindow *g_jlist;
 static int g_jsel = -1;
-static const int g_colX[JOIN_COLUMNS] = { 0, 40, 186, 248 }, g_colW[JOIN_COLUMNS] = { 34, 140, 52, 50 };   /* ("Version" is 52) */
+/* Tahoma plain: "Players" is 44 and "Version" 46 at Oni's 10 point, 48 and 51 in the 15 px face plain
+ * text has at 100% (menu_text.c): 8 to 14 px between the columns there */
+static const int g_colX[JOIN_COLUMNS] = { 0, 146, 186, 248 }, g_colW[JOIN_COLUMNS] = { 138, 34, 48, 56 };
 
 static int list_selected(void)
 {
 	return g_jlist ? (int)WMrMessage_Send(g_jlist, LBcMessage_GetSelection, 0, 0) : -1;
 }
 
+/* A row selected from here (one added with +, the first game found) that the list scrolled onto its
+ * bottom row, under - and +: one row further, the row above them (a row clicked never moves: a
+ * double click's second click would land on another server) */
+static void list_clear_buttons(int row)
+{
+	u8 *p = g_jlist ? WMrWindow_GetLong(g_jlist, 0) : 0;
+	int vis, first, last;
+	float ratio;
+
+	if (!p || row < 0) return;
+	vis = (int)LB_VISIBLE(p);
+	first = *(int *)(p + 0x94);      /* the first row shown */
+	ratio = *(float *)(p + 0xa4);    /* first row = scroll position * this (menu_wheel.c) */
+	last = (int)WMrMessage_Send(g_jlist, LBcMessage_GetNumLines, 0, 0) - vis;
+	if (vis < 2 || last <= 0 || ratio <= 0.0f || row != first + vis - 1) return;
+	first = row - vis + 2 < last ? row - vis + 2 : last;
+	WMrMessage_Send(g_jlist, LBcMessage_Scroll, 4 << 16, (u32)(int)((float)first / ratio + 0.5f));
+}
+
 static void list_select(int row)
 {
-	if (g_jlist) WMrMessage_Send(g_jlist, LBcMessage_SetSelection, 0, (u32)row);
+	if (g_jlist) {
+		WMrMessage_Send(g_jlist, LBcMessage_SetSelection, 0, (u32)row);
+		list_clear_buttons(row);
+	}
 	g_jsel = row;
 }
-static WMtWindow *g_jdialog, *g_address, *g_infoName, *g_infoMap, *g_infoConnected, *g_jstatus, *g_jtotal;
+static WMtWindow *g_jdialog, *g_address, *g_infoName, *g_infoVersion, *g_jstatus, *g_jtotal;
 static char g_shown[5][TEXT_MAX];
-static u32 g_jmodsKey = 1;         /* what the mods list shows (join_mods_key), 1: nothing yet */
+static u32 g_jmodsKey = 1;         /* what the Contents or Players list shows (join_panel_key), 1: nothing yet */
+static int g_jpanel;               /* the right column shows 0 Contents, 1 Players (kept while Oni runs) */
 static void *g_joinHookOld;
 static char *g_joinFolder;
 static u32 g_joinFolderSize, *g_joinLevel;
@@ -2117,19 +2449,43 @@ static void bookmark_cells(const Bookmark *b, u32 now, char (*cells)[128])
 
 	int waiting = b->resolved == 1 && (!b->first_ask || now - b->first_ask < NO_ANSWER_MS);
 
-	if (!b->address[0]) cells[0][0] = 0;
-	else if (b->resolved < 0) str_cpy(cells[0], 128, "?");
-	else if (b->have_info && now - b->last_reply < NO_ANSWER_MS + ASK_MS) fmt(cells[0], "%d", b->info.ping_ms);
-	else str_cpy(cells[0], 128, (waiting || !b->resolved) ? "..." : "-");
+	if (named && b->info.name[0]) str_cpy(cells[0], 128, b->info.name);
+	else if (b->address[0]) str_cpy(cells[0], 128, b->address);
+	else str_cpy(cells[0], 128, "(new server)");
 
-	if (named && b->info.name[0]) str_cpy(cells[1], 128, b->info.name);
-	else if (b->address[0]) str_cpy(cells[1], 128, b->address);
-	else str_cpy(cells[1], 128, "(new server)");
+	if (!b->address[0]) cells[1][0] = 0;
+	else if (b->resolved < 0) str_cpy(cells[1], 128, "?");
+	else if (b->have_info && now - b->last_reply < NO_ANSWER_MS + ASK_MS) fmt(cells[1], "%d", b->info.ping_ms);
+	else str_cpy(cells[1], 128, (waiting || !b->resolved) ? "..." : "-");
 
-	str_cpy(cells[2], 128, version_text(b));
+	if (named) fmt(cells[2], "%d/%d", b->info.players, b->info.max_players);
+	else cells[2][0] = 0;
 
-	if (named) fmt(cells[3], "%d/%d", b->info.players, b->info.max_players);
-	else cells[3][0] = 0;
+	str_cpy(cells[3], 128, version_text(b));
+}
+
+/* Two empty rows after the servers once they reach the list's bottom row, where - and + sit: the
+ * last server scrolls up clear of them. Rows are only ever added at the end, so the empty ones come
+ * off before a server's row goes in and back after: list row r is always server r. */
+#define JOIN_PAD_ROWS 2
+static int g_jpad;
+
+/* nrows: the servers' rows in the list; want: the empty rows after them */
+static void join_pad_to(int nrows, int want)
+{
+	if (!g_jlist) return;
+	while (g_jpad > want) WMrMessage_Send(g_jlist, LBcMessage_DeleteString, 0, (u32)(nrows + --g_jpad));
+	while (g_jpad < want) {
+		u32 index = WMrMessage_Send(g_jlist, LBcMessage_AddString, (u32)"", 0);
+		WMrMessage_Send(g_jlist, LBcMessage_SetItemData, 0xffff, index);
+		g_jpad++;
+	}
+}
+
+static void join_pad(int nrows)
+{
+	u8 *p = g_jlist ? WMrWindow_GetLong(g_jlist, 0) : 0;
+	join_pad_to(nrows, p && LB_VISIBLE(p) > 0 && nrows >= (int)LB_VISIBLE(p) ? JOIN_PAD_ROWS : 0);
 }
 
 static void join_add_row(int i)
@@ -2137,8 +2493,10 @@ static void join_add_row(int i)
 	u32 index;
 	bookmark_cells(&g_marks[i], GetTickCount(), g_marks[i].cells);
 	if (!g_jlist) return;
+	join_pad_to(i, 0);   /* (rows 0..i-1 are servers) */
 	index = WMrMessage_Send(g_jlist, LBcMessage_AddString, (u32)g_marks[i].address, 0);
 	WMrMessage_Send(g_jlist, LBcMessage_SetItemData, (u32)i, index);
+	join_pad(i + 1);
 }
 
 static void show_once(int slot, WMtWindow *w, const char *text)
@@ -2230,9 +2588,10 @@ static int join_status(const Bookmark *b, u32 now, char *text, int spectate)
 static void join_delete(int row)
 {
 	if (g_jlist) WMrMessage_Send(g_jlist, LBcMessage_DeleteString, 0, (u32)row);
-	g_jsel = list_selected();
 	for (int i = row; i + 1 < g_nmarks; i++) g_marks[i] = g_marks[i + 1];
 	g_nmarks--;
+	join_pad(g_nmarks);
+	g_jsel = list_selected();
 }
 
 static int ignored(u32 server_id)
@@ -2264,7 +2623,7 @@ static void join_show_selected(void)
 	WMrMessage_Send(g_address, EFcMessage_SetText, (u32)g_addressShown, 0);
 }
 
-static void join_mods_show(const Bookmark *b, char *text);
+static void join_panel_show(const Bookmark *b, char *text);
 
 static void join_frame(void)
 {
@@ -2278,6 +2637,7 @@ static void join_frame(void)
 	fields_frame();
 	if (list_selected() != g_jsel) {
 		g_jsel = list_selected();
+		if (g_jsel >= g_nmarks) list_select(-1);   /* an empty row (join_pad): nothing selected */
 		join_show_selected();
 	}
 	sel = join_selected();
@@ -2504,61 +2864,111 @@ static void join_frame(void)
 
 	/* The selected server */
 	{
-		int known = sel && sel->have_info && sel->info.same_version;
-		int shown = known || (sel && sel->listed && sel->info.name[0]);   /* (another version's: what the list says) */
+		int shown = sel && ((sel->have_info && sel->info.same_version) || (sel->listed && sel->info.name[0]));   /* (another version's: what the list says) */
 		if (shown) str_cpy(text, sizeof text, sel->info.name);
-		show_once(0, g_infoName, shown ? text : "-");
-		if (shown) str_cpy(text, sizeof text, sel->info.map[0] ? sel->info.map : sel->info.folder);
-		show_once(1, g_infoMap, shown && text[0] ? text : "-");
-		if (shown && sel->info.spectators) fmt(text, "%d/%d (%d spectating)", sel->info.players, sel->info.max_players, sel->info.spectators);
-		else if (shown) fmt(text, "%d/%d", sel->info.players, sel->info.max_players);
-		show_once(2, g_infoConnected, shown ? text : "-");
+		show_once(0, g_infoName, shown && text[0] ? text : "-");
+		str_cpy(text, sizeof text, sel ? version_text(sel) : "");
+		show_once(1, g_infoVersion, text[0] ? text : "-");
 		join_status(sel, now, text, 0);
 		show_once(3, g_jstatus, text);
-		join_mods_show(known ? sel : 0, text);
+		join_panel_show(shown ? sel : 0, text);
 		show_once(4, g_jtotal, text);
 	}
 }
 
-/* ---- The selected server's mods and this PC's download to join it ---- */
+/* ---- The right column: the selected server's Contents (map, mutators, mods) or Players, and this
+ * PC's download to join it ---- */
 
-static u32 join_mods_key(const Bookmark *b)
+static u32 join_panel_key(const Bookmark *b)
 {
 	u32 h = 0x811c9dc5u;
-	if (!b || !b->info.has_download) return 0;
-	h = (h ^ b->token) * 0x01000193u;
-	h = (h ^ b->info.nmods) * 0x01000193u;
-	for (u32 i = 0; i < b->info.nmods && i < NET_INFO_MODS; i++)
-		h = ((h ^ b->info.mods[i][0]) * 0x01000193u ^ b->info.mods[i][1]) * 0x01000193u;
+	const u8 *c;
+	if (!b) return 0;
+#define MIX(v) (h = (h ^ (u32)(v)) * 0x01000193u)
+	MIX(b->token);
+	MIX(g_jpanel);
+	MIX(b->info.has_download);
+	MIX(b->info.has_contents);
+	MIX(b->info.nmods);
+	for (u32 i = 0; i < b->info.nmods && i < NET_INFO_MODS; i++) MIX(b->info.mods[i][0]), MIX(b->info.mods[i][1]);
+	for (c = (const u8 *)b->info.map; *c; c++) MIX(*c);
+	for (c = (const u8 *)b->info.folder; *c; c++) MIX(*c);
+	MIX(b->info.rules);
+	MIX(b->info.nnames);
+	MIX(b->info.watching);
+	for (u32 i = 0; i < b->info.nnames && i < NET_SLOTS; i++)
+		for (c = (const u8 *)b->info.names[i]; *c; c++) MIX(*c);
+#undef MIX
 	return h | 2;
 }
 
-/* The Current mods rows (rebuilt only when they change) and the Total download line in text */
-static void join_mods_show(const Bookmark *b, char *text)
+/* The Contents rows: Map, Mutators and Mods, the mods cut to the rows left with "...and n more" */
+static void join_contents_rows(const Bookmark *b)
 {
-	u32 key = join_mods_key(b), bytes, shown, rows;
+	u32 shown;
+	char size[24];
+
+	mods_row_kind(ROW_PAIR, "Map:", b->info.map[0] ? b->info.map : b->info.folder[0] ? b->info.folder : "-");
+	mods_row_kind(ROW_HEAD, "Mutators:", "");
+	if (!b->info.has_contents) mods_row_kind(ROW_ITEM, "-", "");
+	else {
+		int any = 0;
+		for (int m = 0; m < MUTATORS; m++)
+			if (b->info.rules & g_mutatorList[m].bit) mods_row_kind(ROW_ITEM, g_mutatorList[m].name, ""), any = 1;
+		if (!any) mods_row_kind(ROW_ITEM, "None", "");
+	}
+	mods_row_kind(ROW_HEAD, "Mods:", "");
+	if (!b->info.has_download) {
+		mods_row_kind(ROW_ITEM, "-", "");
+		return;
+	}
+	if (!b->info.nmods) {
+		mods_row_kind(ROW_ITEM, "None", "");
+		return;
+	}
+	shown = b->info.nmods < NET_INFO_MODS ? b->info.nmods : NET_INFO_MODS;   /* (the list scrolls) */
+	for (u32 i = 0; i < shown; i++) {
+		char name[64];
+		mod_name(b->info.mods[i][0], name, sizeof name);
+		size_units(size, b->info.mods[i][1]);
+		mods_row_kind(ROW_ITEM, name, size);
+	}
+	if (b->info.nmods > shown) {
+		char more[48];
+		fmt(more, "...and %u more", b->info.nmods - shown);
+		mods_row_kind(ROW_ITEM, more, "");
+	}
+}
+
+/* The Players rows: everyone in the level, spectators after the players */
+static void join_players_rows(const Bookmark *b)
+{
+	char line[64];
+
+	if (!b->info.has_contents) {
+		mods_row_kind(ROW_TEXT, "-", "");
+		return;
+	}
+	for (u32 i = 0; i < b->info.nnames && i < NET_SLOTS; i++) {
+		if (b->info.watching >> i & 1) fmt(line, "%s (spectating)", b->info.names[i]);
+		else str_cpy(line, sizeof line, b->info.names[i]);
+		mods_row_kind(ROW_TEXT, line, "");
+	}
+	if (!b->info.nnames) mods_row_kind(ROW_TEXT, "Nobody yet", "");
+}
+
+/* The right column's rows (rebuilt only when they change) and the Total download line in text */
+static void join_panel_show(const Bookmark *b, char *text)
+{
+	u32 key = join_panel_key(b), bytes;
 	char size[24];
 
 	if (key != g_jmodsKey) {
 		g_jmodsKey = key;
 		mods_rows_begin();
-		if (key) {
-			shown = b->info.nmods < NET_INFO_MODS ? b->info.nmods : NET_INFO_MODS;
-			rows = (u32)mods_visible();
-			if (b->info.nmods > rows && rows > 1) shown = shown < rows - 1 ? shown : rows - 1;   /* the last row says how many more */
-			for (u32 i = 0; i < shown; i++) {
-				char name[64];
-				mod_name(b->info.mods[i][0], name, sizeof name);
-				size_units(size, b->info.mods[i][1]);
-				mods_row(name, size);
-			}
-			if (b->info.nmods > shown) {
-				char more[48];
-				fmt(more, "...and %u more", b->info.nmods - shown);
-				mods_row(more, "");
-			}
-			if (!b->info.nmods) mods_row("(no mods installed)", "");
-		}
+		if (b && g_jpanel) join_players_rows(b);
+		else if (b) join_contents_rows(b);
+		list_scroll_fit(g_modsList, g_nmods);
 	}
 	if (!b || !b->info.has_download) {
 		str_cpy(text, TEXT_MAX, "Total download: -");
@@ -2595,6 +3005,17 @@ static void join_mods_show(const Bookmark *b, char *text)
 	}
 }
 
+/* Contents or Players: its toggle checked (white), the other's not */
+static void join_panel_tabs(void)
+{
+	WMtWindow *t[2];
+	if (!g_jdialog) return;
+	WMrDialog_CheckRadio(g_jdialog, ID_JOIN_CONTENTS, ID_JOIN_PLAYERS, ID_JOIN_CONTENTS + (u32)g_jpanel);
+	t[0] = WMrDialog_GetItemByID(g_jdialog, ID_JOIN_CONTENTS);
+	t[1] = WMrDialog_GetItemByID(g_jdialog, ID_JOIN_PLAYERS);
+	for (int i = 0; i < 2; i++) if (t[i]) WIN_TEXTCOLOR(t[i]) = i == g_jpanel ? TEXT_WHITE : UI_ORANGE;
+}
+
 /* Refresh: the games found (on the network, or from the server list) go, and come back as they
  * answer again (one that ended stays gone); the saved servers are asked again at once, and
  * everything is introduced again (helper.c) */
@@ -2616,24 +3037,37 @@ static void join_refresh(void)
 	log_msg("join: refreshed (%d saved server%s)", g_nmarks, g_nmarks == 1 ? "" : "s");
 }
 
-/* The Load Game dialog (151, 640x480, its kanji picture kept) laid out as the user's mockup: the
- * servers' frame on the left (title "Join Game" by its tab), the selected server's frame under it,
- * a "Current mods" frame on the right (the selected server's mods, named from this PC's packages or
- * AE's depot list, each with its package's size on the host's disk) ending with "Total download:"
- * (net_join_download), and Play, Refresh, Back centered under them. */
+/* The Load Game dialog (151, 640x480, its kanji picture kept) laid out as the user's collage
+ * (2026-11-21): the page tabs on top (Join checked); on the left the servers' frame (the column
+ * names and the rows in Tahoma plain, the status line under them, then Play, Spectate and Refresh)
+ * and the selected server's frame under it (Name, Version, Address, with - and + at its right); on
+ * the right the Contents and Players toggles over a frame listing the selected server's map,
+ * mutators and mods (named from this PC's packages or AE's depot list, each with its package's
+ * size on the host's disk), or the players in its level, ending with "Total download:"
+ * (net_join_download); Back under it. Frames are at least 89x93, their nine-slice corners. */
+#define JOIN_L_X   8      /* the left frames */
+#define JOIN_L_W   356
+#define JOIN_LIST_X 22
+#define JOIN_LIST_W 326
+#define JOIN_R_X   370    /* the right frame */
+#define JOIN_R_W   266
+#define MINI_W     92     /* Contents and Players (the collage's size) */
+#define MINI_H     25
+
 static void join_init(WMtWindow *dialog)
 {
-	static const char *const headers[JOIN_COLUMNS] = { "Ping", "Name", "Version", "Players" };
-	static const char *const rows[4] = { "Name:", "Map:", "Connected:", "Address:" };
+	static const char *const headers[JOIN_COLUMNS] = { "Server", "Ping", "Players", "Version" };
+	static const char *const rows[3] = { "Name:", "Version:", "Address:" };
 	WMtWindow *lb = WMrDialog_GetItemByID(dialog, 100);
 	WMtWindow *play = WMrDialog_GetItemByID(dialog, ID_JOIN_PLAY);
 	WMtWindow *back = WMrDialog_GetItemByID(dialog, ID_JOIN_BACK);
 	WMtWindow *outline = find_child(dialog, 120, 10);
-	WMtWindow *inspector, *mods, *values[4] = { 0, 0, 0, 0 };
+	WMtWindow *inspector, *panel, *plain, *values[2] = { 0, 0 };
 
 	g_jdialog = 0;
 	g_jlist = 0;
 	g_jsel = -1;
+	g_jpad = 0;
 	g_jtotal = 0;
 	g_jmodsKey = 1;
 	small_buttons_end();
@@ -2646,47 +3080,70 @@ static void join_init(WMtWindow *dialog)
 		return;
 	}
 	fields_begin(dialog, ID_JOIN_PLAY);
-	ui_label(dialog, lb, play, "Join Game", 55, 3, 150, 20, UI_LEFT);
+	ui_page_tabs(dialog, lb, back, CG_PAGE_JOIN);
 
-	/* The servers: the stock frame (120,10 420x400) */
-	ui_set_frame(outline, 10, 18, 362, 270);
-	/* one list, its rows drawn in four columns: one selection bar across them; + and - under it */
-	ui_list_set_frame(lb, 30, 50, 320, 203);
+	/* The servers: the stock frame (120,10 420x400); one list, its rows drawn in four columns (one
+	 * selection bar across them), in Tahoma plain like the column names over it */
+	ui_set_frame(outline, JOIN_L_X, 50, JOIN_L_W, 320);
+	ui_list_set_frame(lb, JOIN_LIST_X, 84, JOIN_LIST_W, 206);
 	WIN_STYLE(lb) |= LBcStyle_OwnerDraw;
+	ui_set_plain(lb);
 	g_jlist = lb;
+	plain = ui_label(dialog, lb, play, "", JOIN_LIST_X, 64, 10, 20, UI_LEFT);   /* (a label with the plain font, to copy) */
+	ui_set_plain(plain);
 	for (int c = 0; c < JOIN_COLUMNS; c++)
-		ui_label(dialog, lb, play, headers[c], 30 + 3 + g_colX[c], 27, g_colW[c] + 6, 20, UI_LEFT);
+		ui_label(dialog, lb, plain, headers[c], JOIN_LIST_X + 3 + g_colX[c], 64, g_colW[c] + 6, 20, UI_LEFT);
+	g_jstatus = ui_label(dialog, lb, plain, "", JOIN_LIST_X, 293, JOIN_L_X + JOIN_L_W - 8 - JOIN_LIST_X, 20, UI_LEFT);
 
-	/* The selected server, and Current mods: two more frames, drawn after (under) the controls */
-	inspector = ui_add(dialog, 0, outline, 0, ~0u, "", 0, 10, 298, 362, 124);
+	/* the selected server under it, the right column's frame: two more frames, drawn after (under)
+	 * the controls */
+	inspector = ui_add(dialog, 0, outline, 0, ~0u, "", 0, JOIN_L_X, 378, JOIN_L_W, 96);
 	if (inspector) win_insert_after(inspector, outline);
-	mods = ui_add(dialog, 0, outline, 0, ~0u, "", 0, 382, 40, 250, 255);
-	if (mods) win_insert_after(mods, outline);
-	for (int i = 0; i < 4; i++) {
-		int y = 310 + i * 21;
-		ui_label(dialog, lb, play, rows[i], 30, y, 105, 20, UI_LEFT);
-		if (i == 3) g_address = add_field(dialog, lb, play, ID_JOIN_ADDRESS, 139, y, 211, ADDRESS_MAX - 1, "", FIELD_TEXT, 0, 0);
-		else values[i] = ui_label(dialog, lb, play, "-", 139, y, 211, 20, UI_LEFT);
+	panel = ui_add(dialog, 0, outline, 0, ~0u, "", 0, JOIN_R_X, 76, JOIN_R_W, 344);
+	if (panel) win_insert_after(panel, outline);
+	for (int i = 0; i < 3; i++) {
+		int y = 392 + i * 21;
+		ui_label(dialog, lb, play, rows[i], JOIN_LIST_X, y, 84, 20, UI_LEFT);
+		if (i == 2) g_address = add_field(dialog, lb, play, ID_JOIN_ADDRESS, 108, y, JOIN_LIST_X + JOIN_LIST_W - 108, ADDRESS_MAX - 1, "", FIELD_TEXT, 0, 0);
+		else values[i] = ui_label(dialog, lb, play, "-", 108, y, JOIN_LIST_X + JOIN_LIST_W - 108, 20, UI_LEFT);
 	}
 	g_infoName = values[0];
-	g_infoMap = values[1];
-	g_infoConnected = values[2];
-	g_jstatus = ui_label(dialog, lb, play, "", 30, 394, 330, 20, UI_LEFT);
+	g_infoVersion = values[1];
+	/* - and + (remove, add) in the server list's bottom right corner, left of its scroll bar (the
+	 * user's picture, 2026-11-22), before the list in the drawing order: on top of it */
+	{
+		WMtWindow *bar = WIN_FIRSTCHILD(lb), *b;
+		int right = WIN_X(lb) + WIN_W(lb) - (bar ? WIN_W(bar) - 1 : 17) - 3, y = WIN_Y(lb) + WIN_H(lb) - SMALL_BUTTON - 3;
+		if ((b = small_button_add(dialog, play, back, "-", ID_JOIN_REMOVE, right - 2 * SMALL_BUTTON - 4, y))) win_insert_before(b, lb);
+		if ((b = small_button_add(dialog, play, back, "+", ID_JOIN_ADD, right - SMALL_BUTTON, y))) win_insert_before(b, lb);
+		log_msg("join: the list at %d,%d %dx%d (scroll bar %d wide), - at %d,%d, + at %d,%d", WIN_X(lb), WIN_Y(lb), WIN_W(lb),
+		        WIN_H(lb), bar ? WIN_W(bar) : -1, right - 2 * SMALL_BUTTON - 4, y, right - SMALL_BUTTON, y);
+	}
 
-	/* (a label for the list's flags too: a button's give it a box) */
-	mods_list_add(dialog, lb, ui_label(dialog, lb, play, "Current mods", 427, 25, 150, 20, UI_LEFT), ID_JOIN_MODS, 395, 62, 225, 190, 0);
-	g_jtotal = ui_label(dialog, lb, play, "Total download: -", 395, 264, 232, 20, UI_LEFT);
+	/* Contents and Players over the right frame, the button art scaled down to 25 px tall (the
+	 * user's collage); its list (a label for its flags too: a button's give it a box) and Total
+	 * download at its bottom */
+	mini_button_add(dialog, lb, back, (WIN_STYLE(back) & ~0x100000u) | BNcStyle_Toggle, "Contents", ID_JOIN_CONTENTS,
+	                JOIN_R_X + JOIN_R_W / 2 - 4 - MINI_W, 52, MINI_W, MINI_H);
+	mini_button_add(dialog, lb, back, (WIN_STYLE(back) & ~0x100000u) | BNcStyle_Toggle, "Players", ID_JOIN_PLAYERS,
+	                JOIN_R_X + JOIN_R_W / 2 + 4, 52, MINI_W, MINI_H);
+	mods_list_add(dialog, lb, ui_label(dialog, lb, play, "", JOIN_R_X + 16, 94, 10, 20, UI_LEFT), ID_JOIN_MODS,
+	              JOIN_R_X + 16, 96, JOIN_R_W - 32, 280, 1);
+	list_row_height(g_modsList, 15);   /* compact: there can be many mutators and mods (it scrolls past them) */
+	list_scroll_fit(g_modsList, 0);
+	g_jtotal = ui_label(dialog, lb, play, "Total download: -", JOIN_R_X + 19, 384, JOIN_R_W - 38, 20, UI_LEFT);
 
-	/* + and - (add, remove) at the list's lower left; Play, Spectate, Refresh and Back full size,
-	 * 11 apart, from the frame's left to Back ending left of the Bungie logo */
-	small_button_add(dialog, play, back, "+", ID_JOIN_ADD, 30, 264);
-	small_button_add(dialog, play, back, "-", ID_JOIN_REMOVE, 52, 264);
+	/* Play, Spectate (full size) and Refresh (a box of the small buttons' art, 6 + 4n) on the
+	 * servers' frame, Refresh's right edge at the list's; Back centered under the right frame */
 	ui_set_text(play, "Play");
-	ui_set_frame(play, 22, 433, BUTTON_W, BUTTON_H);
-	ui_add(dialog, play, back, 0, ~0u, "Spectate", ID_JOIN_SPECTATE, 22 + (BUTTON_W + 11), 433, BUTTON_W, BUTTON_H);
-	ui_add(dialog, play, back, 0, ~0u, "Refresh", ID_JOIN_REFRESH, 22 + 2 * (BUTTON_W + 11), 433, BUTTON_W, BUTTON_H);
+	ui_set_frame(play, JOIN_LIST_X, 318, BUTTON_W, BUTTON_H);
+	/* Refresh 62 wide: "Refresh" is 53 px in the 15 px face plain text has at 100% (menu_text.c), 4 to
+	 * spare on each side; Spectate centered between Play and it */
+	ui_add(dialog, play, back, 0, ~0u, "Spectate", ID_JOIN_SPECTATE, (JOIN_LIST_X + BUTTON_W + JOIN_LIST_X + JOIN_LIST_W - 62 - BUTTON_W) / 2, 318,
+	       BUTTON_W, BUTTON_H);
+	box_button_add(dialog, play, back, "Refresh", ID_JOIN_REFRESH, JOIN_LIST_X + JOIN_LIST_W - 62, 319, 62, 38);
 	ui_set_text(back, "Back");
-	ui_set_frame(back, 22 + 3 * (BUTTON_W + 11), 433, BUTTON_W, BUTTON_H);
+	ui_set_frame(back, JOIN_R_X + (JOIN_R_W - BUTTON_W) / 2, 432, BUTTON_W, BUTTON_H);
 
 	bookmarks_load();
 	for (int i = 0; i < g_nmarks; i++) join_add_row(i);
@@ -2695,6 +3152,7 @@ static void join_init(WMtWindow *dialog)
 		join_show_selected();
 	}
 	g_jdialog = dialog;
+	join_panel_tabs();
 	WMrWindow_SetFocus(lb);
 }
 
@@ -2719,6 +3177,21 @@ static u8 ONI_FC join_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	if (msg != WMcMessage_Command) return 0;
 	if (id == ID_JOIN_LIST && code == WMcNotify_DoubleClick) id = ID_JOIN_PLAY;
 	else if (code != WMcNotify_Click) return 1;
+
+	{
+		int page = ui_page_tab(dialog, id, CG_PAGE_JOIN);
+		if (page >= 0) {
+			bookmarks_save();
+			WMrDialog_ModalEnd(dialog, MPMENU_TAB + (u32)page);
+			return 1;
+		}
+		if (id >= ID_PAGE_TAB && id < ID_PAGE_TAB + CG_PAGES) return 1;   /* (Join's own) */
+	}
+	if (id == ID_JOIN_CONTENTS || id == ID_JOIN_PLAYERS) {
+		g_jpanel = id == ID_JOIN_PLAYERS;
+		join_panel_tabs();
+		return 1;
+	}
 
 	if (id == ID_JOIN_PLAY || id == ID_JOIN_SPECTATE) {
 		int spectate = id == ID_JOIN_SPECTATE;
@@ -2794,5 +3267,5 @@ int mp_menu_join(char *folder, u32 folder_size, u32 *level)
 	g_modsList = 0;
 	fields_end();
 	small_buttons_end();
-	return go == 1;
+	return go == 1 || (go >= MPMENU_TAB && go < MPMENU_TAB + CG_PAGES) ? (int)go : 0;
 }

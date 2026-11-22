@@ -59,6 +59,16 @@ __declspec(dllimport) int    WINAPI GetTextMetricsW(HANDLE, TEXTMETRICW *);
 __declspec(dllimport) int    WINAPI GetTextFaceW(HANDLE, int, u16 *);
 __declspec(dllimport) u32    WINAPI GetGlyphIndicesW(HANDLE, const u16 *, int, u16 *, u32);
 __declspec(dllimport) u32    WINAPI GetGlyphOutlineW(HANDLE, u32, u32, GLYPHMETRICS *, u32, void *, const MAT2 *);
+typedef struct {
+	u32 biSize; int biWidth, biHeight; u16 biPlanes, biBitCount;
+	u32 biCompression, biSizeImage; int biXPelsPerMeter, biYPelsPerMeter; u32 biClrUsed, biClrImportant;
+	u32 bmiColors[1];
+} BITMAPINFO;
+__declspec(dllimport) HANDLE WINAPI CreateDIBSection(HANDLE, const BITMAPINFO *, u32, void **, HANDLE, u32);
+__declspec(dllimport) u32    WINAPI SetTextColor(HANDLE, u32);
+__declspec(dllimport) int    WINAPI SetBkMode(HANDLE, int);
+__declspec(dllimport) int    WINAPI TextOutW(HANDLE, int, int, const u16 *, int);
+__declspec(dllimport) int    WINAPI GdiFlush(void);
 
 #define FW_NORMAL           400
 #define FW_BOLD             700
@@ -198,6 +208,24 @@ static u32    g_frame;
 static int    g_disabled;        /* no Tahoma, or no GL */
 static u8    *g_lineFont;        /* the font of the line Oni is drawing */
 static int    g_active;          /* the menus are drawing at a scale */
+/* At 100% (menu_scale.c draws the menus as they are): only Tahoma's plain style is drawn again.
+ * Oni's own plain 10 point bitmap has one-pixel stems with 16 levels of gray, and looked broken at
+ * 100% (the user, 2026-11-22, on the Join page's plain text); its bold, the menus' usual text,
+ * stays Oni's. */
+static int    g_plainOnly;
+/* At 100% the plain style is not Tahoma at Oni's size but the version label's Tahoma (version_label.c:
+ * TextOutW, FW_NORMAL, grayscale antialiasing asked for) at its size at 125%, (12 * 125 + 50) / 100 =
+ * 15 px (the user, 2026-11-22). At that size Wine's Tahoma draws from its bitmap strike: crisp
+ * one-bit glyphs, so each is drawn by TextOutW as the label is, not from the outline. Its lines are
+ * laid out with its own advances (13% longer than Oni's 10 point ones: mp_menu.c measures with
+ * them at 100%, menu_text_label_widths), from where Oni starts the line, or set back by the
+ * difference for a centered or right-aligned one (the text context's format, +8). */
+#define LABEL_STYLE   3     /* a face drawn the label's way */
+#define LABEL_EM      15
+#define TScHCenter    2
+#define TScHRight     4
+static u32    g_lineFormat;      /* the line Oni is drawing: its context's format */
+static int    g_lineShift;       /* 100%: the line moved by this for its alignment */
 static float  g_s, g_cx, g_cy;
 
 /* The line being drawn, laid out again: each glyph's pen from the line's start in Oni's pixels and
@@ -299,6 +327,62 @@ static Face *face_get(int em, int style)
 
 /* GetGlyphOutlineW's gray levels (0..64) as coverage; a texel under INK_MIN is no ink */
 #define INK_MIN 2
+
+/* ---- The plain style's weight --------------------------------------------------------------
+ *
+ * Tahoma has Regular and Bold only. Regular at the menus' sizes has one-pixel stems: next to the
+ * menus' Bold it read as a light weight, "two extremes" (the user, 2026-11-22, on the Join page at
+ * 100%). So a plain glyph is made heavier as it's drawn: grown right by d px and up by d / 2 (the
+ * coverage's max with itself shifted, a fraction as a weaker copy one pixel further), d the amount
+ * that puts Regular's ink halfway to Bold's for the same text. Measured on the PC's own Tahoma
+ * the first time a size is drawn (weight_measure): Microsoft's (Windows) and Wine's differ, 13 px
+ * wants 0.48 px on Windows and 0.60 under Wine (tmp/joinui/weight/gdical.c on both, 2026-11-22).
+ * Wine's values, if GDI can't measure: */
+static const struct { int em; float d; } g_plainWeight[] = {
+	{ 13, 0.595f }, { 16, 0.743f }, { 20, 0.830f }, { 26, 0.976f }, { 33, 1.312f }, { 39, 1.458f }, { 52, 1.838f },
+};
+#define PLAIN_WEIGHTS ((int)(sizeof g_plainWeight / sizeof g_plainWeight[0]))
+
+static float plain_weight_table(int em)
+{
+	if (em <= g_plainWeight[0].em) return g_plainWeight[0].d * (float)em / (float)g_plainWeight[0].em;
+	for (int i = 1; i < PLAIN_WEIGHTS; i++)
+		if (em <= g_plainWeight[i].em) {
+			float t = (float)(em - g_plainWeight[i - 1].em) / (float)(g_plainWeight[i].em - g_plainWeight[i - 1].em);
+			return g_plainWeight[i - 1].d + t * (g_plainWeight[i].d - g_plainWeight[i - 1].d);
+		}
+	return g_plainWeight[PLAIN_WEIGHTS - 1].d * (float)em / (float)g_plainWeight[PLAIN_WEIGHTS - 1].em;
+}
+
+static int grow_px(float d) { return d > 0.0f ? (int)d + ((float)(int)d < d) : 0; }
+
+static void embolden(const u8 *in, int ip, int w, int h, u8 *o, u8 *tmp, float d, float dv);
+
+/* in: w x h coverage (0..64, pitch ip) -> o: (w + grow_px(d)) x (h + grow_px(dv)), pitch its width;
+ * tmp: room for (w + grow_px(d)) x h */
+static void embolden(const u8 *in, int ip, int w, int h, u8 *o, u8 *tmp, float d, float dv)
+{
+	int n = (int)d, m = (int)dv, W = w + grow_px(d), H = h + grow_px(dv), ey = grow_px(dv);
+	float fr = d - (float)n, fv = dv - (float)m;
+
+	for (int y = 0; y < h; y++)   /* right */
+		for (int x = 0; x < W; x++) {
+			float v = x < w ? in[y * ip + x] : 0.0f;
+			for (int j = 1; j <= n; j++)
+				if (x - j >= 0 && x - j < w && in[y * ip + x - j] > v) v = in[y * ip + x - j];
+			if (fr > 0.0f && x - n - 1 >= 0 && x - n - 1 < w && fr * in[y * ip + x - n - 1] > v) v = fr * in[y * ip + x - n - 1];
+			tmp[y * W + x] = (u8)(v + 0.5f);
+		}
+	for (int r = 0; r < H; r++)   /* up: output row r is source row r - ey */
+		for (int x = 0; x < W; x++) {
+			int y = r - ey;
+			float v = y >= 0 && y < h ? tmp[y * W + x] : 0.0f;
+			for (int j = 1; j <= m; j++)
+				if (y + j >= 0 && y + j < h && tmp[(y + j) * W + x] > v) v = tmp[(y + j) * W + x];
+			if (fv > 0.0f && y + m + 1 >= 0 && y + m + 1 < h && fv * tmp[(y + m + 1) * W + x] > v) v = fv * tmp[(y + m + 1) * W + x];
+			o[r * W + x] = (u8)(v + 0.5f);
+		}
+}
 static float coverage(u32 v) { return v >= 64 ? 1.0f : (float)v / 64.0f; }
 
 /* Room for n more rows of edges in the face's pool (grown as glyphs come), or 0 */
@@ -323,6 +407,173 @@ static Edge *edge_room(Face *f, u32 n)
 /* Draws c into the face's atlas. GetGlyphOutlineW's 65-level gray bitmap of the outline, not
  * TextOut: Wine's Tahoma carries bitmap strikes for 8 to 16 px (EBDT), which TextOut draws instead,
  * thin and aliased; the gray bitmap is always drawn from the outline (and real Tahoma has none). */
+/* The weight for a plain em (above): the text's ink in Regular and in Bold at that size, then the d
+ * whose emboldened Regular has the ink halfway (a bisection, as gdical.c). -1 when GDI can't. */
+static const char g_weightText[] = "Server Ping Players Version Ready: Play joins it. Daodan for All Fast Screamer Package 53000 0 B";
+
+static float weight_ink(HANDLE font, float d, u8 *buf, u32 size)
+{
+	static const MAT2 identity = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
+	HANDLE old = SelectObject(g_dc, font);
+	float sum = 0.0f;
+	for (const char *c = g_weightText; *c; c++) {
+		GLYPHMETRICS gm;
+		u32 need;
+		if (*c == ' ') continue;
+		memset(&gm, 0, sizeof gm);
+		need = GetGlyphOutlineW(g_dc, (u8)*c, GGO_GRAY8_BITMAP, &gm, 0, 0, &identity);
+		if (need == GDI_ERROR || !need) continue;
+		int w = (int)gm.gmBlackBoxX, h = (int)gm.gmBlackBoxY, pitch = (w + 3) & ~3, W = w + grow_px(d), H = h + grow_px(d * 0.5f);
+		u8 *gray = buf, *tmp = buf + need, *out = tmp + (u32)(W * h);
+		if (w <= 0 || h <= 0 || need + (u32)(W * h) + (u32)(W * H) > size ||
+		    GetGlyphOutlineW(g_dc, (u8)*c, GGO_GRAY8_BITMAP, &gm, need, gray, &identity) == GDI_ERROR) {
+			sum = -1.0f;
+			break;
+		}
+		if (d > 0.0f) embolden(gray, pitch, w, h, out, tmp, d, d * 0.5f);
+		else out = gray, W = pitch;
+		for (int y = 0; y < (d > 0.0f ? H : h); y++)
+			for (int x = 0; x < (d > 0.0f ? W : w); x++) {
+				u32 v = out[y * W + x];
+				sum += v >= 64 ? 1.0f : (float)v / 64.0f;
+			}
+	}
+	SelectObject(g_dc, old);
+	return sum;
+}
+
+static float weight_measure(int em)
+{
+	static const u16 name[] = { 'T', 'a', 'h', 'o', 'm', 'a', 0 };
+	HANDLE reg, bold;
+	u8 *buf;
+	u32 size = 1u << 20;
+	float r, b, lo = 0.0f, hi = (float)em * 0.2f, d = -1.0f;
+
+	if (!g_dc || !(buf = VirtualAlloc(0, size, 0x3000, 4))) return -1.0f;
+	reg = CreateFontW(-em, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, 0, ANTIALIASED_QUALITY, FF_SWISS_VARIABLE, name);
+	bold = CreateFontW(-em, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, 0, ANTIALIASED_QUALITY, FF_SWISS_VARIABLE, name);
+	if (reg && bold && (r = weight_ink(reg, 0.0f, buf, size)) > 0.0f && (b = weight_ink(bold, 0.0f, buf, size)) > r) {
+		for (int i = 0; i < 20; i++) {
+			float m = (lo + hi) * 0.5f, ink = weight_ink(reg, m, buf, size);
+			if (ink < 0.0f) { lo = hi = -1.0f; break; }
+			if (ink < (r + b) * 0.5f) lo = m;
+			else hi = m;
+		}
+		if (lo >= 0.0f) d = (lo + hi) * 0.5f;
+		if (d >= 0.0f) log_msg("menu text: plain weight at %d px: %d/1000 px (ink: Regular %d, Bold %d)", em, round_i(d * 1000.0f), round_i(r), round_i(b));
+	}
+	if (reg) DeleteObject(reg);
+	if (bold) DeleteObject(bold);
+	VirtualFree(buf, 0, 0x8000);
+	return d;
+}
+
+static float plain_weight(int em)
+{
+	static struct { int em; float d; } cache[24];
+	static int n;
+	float d;
+	for (int i = 0; i < n; i++)
+		if (cache[i].em == em) return cache[i].d;
+	if ((d = weight_measure(em)) < 0.0f) {
+		d = plain_weight_table(em);
+		log_msg("menu text: plain weight at %d px not measured, Wine's: %d/1000 px", em, round_i(d * 1000.0f));
+	}
+	if (n < 24) cache[n].em = em, cache[n++].d = d;
+	return d;
+}
+
+/* A glyph drawn as version_label.c draws its line: TextOutW, white on black into a 32-bit DIB, the
+ * coverage the brightest channel; then cut to its ink. Out: its size, its place from the pen and the
+ * baseline, and its coverage (0..64, as GetGlyphOutlineW's) in g_labelInk, w x h. 0: no ink or no GDI. */
+static u8 g_labelInk[64 * 64];
+
+static int label_glyph(Face *f, u16 wc, int adv, int *ow, int *oh, int *ol, int *ot)
+{
+	BITMAPINFO bmi;
+	HANDLE bitmap, old;
+	u8 *bits = 0;
+	int pad = f->em, bw = adv + 2 * f->em, bh = f->ascent + f->descent + 2, x0 = bw, y0 = bh, x1 = -1, y1 = -1, ok = 0;
+
+	if (bw <= 0 || bw > 256 || bh <= 0 || bh > 128) return 0;
+	memset(&bmi, 0, sizeof bmi);
+	bmi.biSize = 40;
+	bmi.biWidth = bw;
+	bmi.biHeight = -bh;   /* top-down */
+	bmi.biPlanes = 1;
+	bmi.biBitCount = 32;
+	if (!(bitmap = CreateDIBSection(g_dc, &bmi, 0, (void **)&bits, 0, 0)) || !bits) {
+		if (bitmap) DeleteObject(bitmap);
+		return 0;
+	}
+	old = SelectObject(g_dc, bitmap);   /* (the face's font is selected: glyph_make) */
+	memset(bits, 0, (u32)(bw * bh * 4));
+	SetTextColor(g_dc, 0xffffff);
+	SetBkMode(g_dc, 1 /* TRANSPARENT */);
+	GdiFlush();
+	TextOutW(g_dc, pad, 1, &wc, 1);   /* the baseline at row 1 + ascent */
+	GdiFlush();
+	for (int y = 0; y < bh; y++)
+		for (int x = 0; x < bw; x++) {
+			const u8 *p = bits + (y * bw + x) * 4;
+			if (p[0] | p[1] | p[2]) {
+				if (x < x0) x0 = x;
+				if (x > x1) x1 = x;
+				if (y < y0) y0 = y;
+				if (y > y1) y1 = y;
+			}
+		}
+	if (x1 >= x0 && (x1 - x0 + 1) * (y1 - y0 + 1) <= (int)sizeof g_labelInk) {
+		*ow = x1 - x0 + 1;
+		*oh = y1 - y0 + 1;
+		*ol = x0 - pad;
+		*ot = y0 - 1 - f->ascent;
+		for (int y = y0; y <= y1; y++)
+			for (int x = x0; x <= x1; x++) {
+				const u8 *p = bits + (y * bw + x) * 4;
+				u32 c = p[0] > p[1] ? p[0] : p[1];
+				if (p[2] > c) c = p[2];
+				g_labelInk[(y - y0) * *ow + (x - x0)] = (u8)((c * 64 + 127) / 255);
+			}
+		ok = 1;
+	}
+	SelectObject(g_dc, old);
+	DeleteObject(bitmap);
+	return ok;
+}
+
+/* The label face's advances for ' '..'~' (mp_menu.c's measuring at 100%); 0 without GDI or Tahoma */
+int menu_text_label_widths(u8 *out)
+{
+	static const u16 name[] = { 'T', 'a', 'h', 'o', 'm', 'a', 0 };
+	static const MAT2 identity = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
+	HANDLE dc = g_dc ? g_dc : CreateCompatibleDC(0), font, old;
+	int ok = 1;
+
+	if (!dc || g_disabled) return 0;
+	if (!g_dc) g_dc = dc;
+	font = CreateFontW(-LABEL_EM, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, 0, ANTIALIASED_QUALITY,
+	                   FF_SWISS_VARIABLE, name);
+	if (!font) return 0;
+	old = SelectObject(dc, font);
+	if (!is_tahoma(dc)) ok = 0;
+	for (int c = 32; c < 127 && ok; c++) {
+		GLYPHMETRICS gm;
+		memset(&gm, 0, sizeof gm);
+		if (GetGlyphOutlineW(dc, (u32)c, 0 /* GGO_METRICS */, &gm, 0, 0, &identity) == GDI_ERROR || gm.gmCellIncX <= 0 ||
+		    gm.gmCellIncX > 255)
+			ok = 0;
+		else
+			out[c - 32] = (u8)gm.gmCellIncX;
+	}
+	SelectObject(dc, old);
+	DeleteObject(font);
+	return ok;
+}
+
+int menu_text_label_on(void) { return !g_disabled; }
+
 static void glyph_make(Face *f, Glyph *g, u32 c, int checkFace)
 {
 	static const MAT2 identity = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
@@ -367,6 +618,12 @@ static void glyph_make(Face *f, Glyph *g, u32 c, int checkFace)
 	h = (int)gm.gmBlackBoxY;
 	pitch = ((u32)w + 3) & ~3u;
 	if (w <= 0 || h <= 0 || pitch * (u32)h > need) goto done;
+	int bl = gm.gmptGlyphOrigin.x, bt = -gm.gmptGlyphOrigin.y;   /* the bitmap's place: left of the pen, top from the baseline */
+	if (f->style == LABEL_STYLE && !label_glyph(f, wc, g->adv, &w, &h, &bl, &bt)) goto done;
+	float wd = f->style == 0 ? plain_weight(f->em) : 0.0f;   /* the plain style's weight (above) */
+	int gw = w, gh = h;                                      /* GDI's bitmap */
+	w += grow_px(wd);
+	h += grow_px(wd * 0.5f);
 	if (f->shelf_x + w > f->side) {   /* the next shelf (a texel of space around each glyph) */
 		f->shelf_x = 0;
 		f->shelf_y += f->shelf_h + 1;
@@ -377,14 +634,25 @@ static void glyph_make(Face *f, Glyph *g, u32 c, int checkFace)
 		f->full = 1;
 		goto done;
 	}
-	if (g_rgba_size < need + (u32)(w * h * 4)) {
+	if (f->style == LABEL_STYLE) need = (u32)(gw * gh);   /* (label_glyph's coverage, copied in below) */
+	u32 room = (u32)(w * h * 4) + need + (u32)(w * gh) + (u32)(w * h);   /* RGBA, GDI's, the weight's two passes */
+	if (g_rgba_size < room) {
 		if (g_rgba) VirtualFree(g_rgba, 0, 0x8000);
-		g_rgba_size = need + (u32)(w * h * 4) < 262144 ? 262144 : need + (u32)(w * h * 4);
+		g_rgba_size = room < 262144 ? 262144 : room;
 		g_rgba = VirtualAlloc(0, g_rgba_size, 0x3000, 4);
 		if (!g_rgba) { g_rgba_size = 0; goto done; }
 	}
 	u8 *gray = g_rgba + (u32)(w * h * 4);
-	if (GetGlyphOutlineW(g_dc, wc, GGO_GRAY8_BITMAP, &gm, need, gray, &identity) == GDI_ERROR) goto done;
+	if (f->style == LABEL_STYLE) {
+		for (u32 i = 0; i < need; i++) gray[i] = g_labelInk[i];
+		pitch = (u32)gw;
+	} else if (GetGlyphOutlineW(g_dc, wc, GGO_GRAY8_BITMAP, &gm, need, gray, &identity) == GDI_ERROR) goto done;
+	if (wd > 0.0f) {   /* heavier, then read as the glyph's bitmap from here on */
+		u8 *tmp = gray + need, *heavy = tmp + (u32)(w * gh);
+		embolden(gray, (int)pitch, gw, gh, heavy, tmp, wd, wd * 0.5f);
+		gray = heavy;
+		pitch = (u32)w;
+	}
 	for (int y = 0; y < h; y++)   /* coverage (0..64) in every channel, as Oni's glyph texels */
 		for (int x = 0; x < w; x++) {
 			u32 v = gray[(u32)y * pitch + x];
@@ -395,8 +663,8 @@ static void glyph_make(Face *f, Glyph *g, u32 c, int checkFace)
 	g->y = (u16)f->shelf_y;
 	g->w = (u16)w;
 	g->h = (u16)h;
-	g->left = (short)gm.gmptGlyphOrigin.x;
-	g->top = (short)-gm.gmptGlyphOrigin.y;   /* (its y is up from the baseline) */
+	g->left = (short)bl;
+	g->top = (short)(bt - (h - gh));   /* (the weight grew it up) */
 
 	/* The ink's edges, to a fraction of a pixel by the edge pixel's coverage: each row's (for the gaps
 	 * between glyphs) and the whole bitmap's (to set it where the design's ink is) */
@@ -521,9 +789,13 @@ int menu_text_draw(MenuPrimFn sprite, const float *pts, const float *uv, float s
 		return 0;
 	if (!(c = glyph_char(font, glyph, &key))) return 0;
 	style = (int)FONT_STYLE(font);
-	if (style < 0 || style > 2) return 0;
-	em = round_i((float)round_i(FONT_SIZE(font) * 96.0f / 72.0f) * s);
-	if (em < 4 || em > 400 || !(f = face_get(em, style)) || !(g = glyph_get(f, key, c))) return 0;
+	if (style < 0 || style > 2 || (g_plainOnly && style != 0)) return 0;
+	if (g_plainOnly) {   /* 100%: the label's face (above) */
+		if (!(f = face_get(LABEL_EM, LABEL_STYLE)) || !(g = glyph_get(f, key, c))) return 0;
+	} else {
+		em = round_i((float)round_i(FONT_SIZE(font) * 96.0f / 72.0f) * s);
+		if (em < 4 || em > 400 || !(f = face_get(em, style)) || !(g = glyph_get(f, key, c))) return 0;
+	}
 
 	/* Oni's whole box, in the menus' pixels, from how far the UVs were cut */
 	bw = GLYPH_WIDTH(glyph);
@@ -540,7 +812,7 @@ int menu_text_draw(MenuPrimFn sprite, const float *pts, const float *uv, float s
 	while (j < g_lineCount && g_line[j].glyph != glyph) j++;
 	if (j < g_lineCount) {
 		g_lineNext = j + 1;
-		pen = round_i((bx - (float)g_line[j].oni - cx) * s + cx + g_line[j].pen);
+		pen = round_i((bx - (float)g_line[j].oni - cx) * s + cx + g_line[j].pen) + (g_plainOnly ? g_lineShift : 0);
 	} else
 		pen = round_i((bx - cx) * s + cx + ((float)bw * s - (float)g->adv) * 0.5f);
 	base = round_i((by + (float)FONT_ASCENDER(font) - cy) * s + cy);
@@ -587,8 +859,10 @@ void menu_text_begin(float s, float cx, float cy)
 	void *context;
 
 	g_active = 0;
+	g_plainOnly = 0;
 	if (g_disabled) return;
 	if (!gl_load()) { g_disabled = 1; return; }
+	if (!smooth_gl_ready()) return;   /* (its atlases are bound through hud_smooth.c; at 100% nothing else loaded that) */
 	if (!g_dc && !(g_dc = CreateCompatibleDC(0))) { g_disabled = 1; return; }
 	g_frame++;
 	context = gl.GetCurrentContext();
@@ -599,6 +873,12 @@ void menu_text_begin(float s, float cx, float cy)
 	g_cx = cx;
 	g_cy = cy;
 	g_active = 1;
+}
+
+void menu_text_begin_plain(float cx, float cy)
+{
+	menu_text_begin(1.0f, cx, cy);
+	g_plainOnly = g_active;
 }
 
 /* ---- Spacing ------------------------------------------------------------------------------
@@ -728,9 +1008,14 @@ static void line_layout(u8 *font, const u8 *str, u32 n)
 	int style = (int)FONT_STYLE(font), em, oni = 0;
 
 	g_lineCount = g_lineNext = 0;
+	g_lineShift = 0;
 	if (style < 0 || style > 2) return;
-	em = round_i((float)round_i(FONT_SIZE(font) * 96.0f / 72.0f) * g_s);
-	if (em < 4 || em > 400 || !(f = face_get(em, style))) return;
+	if (g_plainOnly) {   /* 100%: plain lines only, in the label's face */
+		if (style != 0 || !(f = face_get(LABEL_EM, LABEL_STYLE))) return;
+	} else {
+		em = round_i((float)round_i(FONT_SIZE(font) * 96.0f / 72.0f) * g_s);
+		if (em < 4 || em > 400 || !(f = face_get(em, style))) return;
+	}
 	for (u32 i = 0; i < n && g_lineCount < LINE_MAX; i++) {
 		u32 hi = str[0], lo = str[1], key, c;
 		u8 *array, *glyph;
@@ -752,6 +1037,22 @@ static void line_layout(u8 *font, const u8 *str, u32 n)
 		oni += *(u16 *)(glyph + 2);
 	}
 	if (oni <= 0 || !g_lineCount) { g_lineCount = 0; return; }
+	if (g_plainOnly) {   /* the face's own advances, the line set back for its alignment */
+		int at = 0, inkL = 1 << 20, inkR = -(1 << 20);
+		for (int i = 0; i < g_lineCount; i++) {
+			const Glyph *g = g_lineG[i];
+			g_line[i].pen = (float)at;
+			if (g->w) {
+				if (at + g->left < inkL) inkL = at + g->left;
+				if (at + g->left + g->w > inkR) inkR = at + g->left + g->w;
+			}
+			at += g->adv;
+		}
+		/* centered: the ink's middle where Oni has its line's middle (its start + half its length) */
+		if ((g_lineFormat & TScHCenter) && inkR > inkL) g_lineShift = round_i((float)oni * 0.5f - (float)(inkL + inkR) * 0.5f + 0.001f);
+		else if (g_lineFormat & TScHRight) g_lineShift = oni - at;
+		return;
+	}
 	line_space(f, g_lineCount, (float)oni * g_s);
 }
 
@@ -759,6 +1060,7 @@ static void ONI_FC line(void *context, const char *s, u32 n, u32 shade, u32 alph
 {
 	u8 *before = g_lineFont;
 	g_lineFont = *(u8 **)((u8 *)context + 4);
+	g_lineFormat = *(u16 *)((u8 *)context + 8);   /* (TSrContext_SetFormat 0x42ee30 writes it there) */
 	g_lineCount = g_lineNext = 0;
 	if (g_active && g_lineFont && s) line_layout(g_lineFont, (const u8 *)s, n & 0xffff);
 	((LineFn)TSiContext_DrawTextLine)(context, s, n, shade, alpha, bounds, dc);

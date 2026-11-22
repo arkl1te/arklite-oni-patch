@@ -128,7 +128,14 @@ static int scale_begin(int *mode, int w, int h)
 	scale_update();
 	if (w > 0 && h > 0 && d)
 		while (g_scale > 1.0f && (w * g_scale > WIN_W(d) || h * g_scale > WIN_H(d))) g_scale -= 0.25f;
-	if (g_scale <= 1.0f) return 0;
+	if (g_scale <= 1.0f) {
+		/* as they are, but plain text in Tahoma made at the size (menu_text.c): not for a splash */
+		if (w > 0 || h > 0 || !gl.ok) return 0;
+		hud_smooth_frame();   /* (as at a scale: the GL functions menu_text.c binds with, a lost context's names dropped) */
+		menu_text_begin_plain(g_cx, g_cy);
+		g_drawing = 2;
+		return 2;
+	}
 	gl.GetIntegerv(GL_MATRIX_MODE, mode);
 	gl.MatrixMode(GL_PROJECTION);
 	gl.PushMatrix();
@@ -142,20 +149,23 @@ static int scale_begin(int *mode, int w, int h)
 	return 1;
 }
 
-static void scale_end(int mode)
+static void scale_end(int mode, int kind)
 {
 	g_drawing = 0;
 	menu_text_end();
+	if (kind == 2) return;   /* (100%: no projection to put back) */
 	gl.MatrixMode(GL_PROJECTION);
 	gl.PopMatrix();
 	gl.MatrixMode((u32)mode);
 }
 
+float menu_scale_now(void) { return g_scale; }
+
 void ONI_FC menu_scale_display(void)
 {
 	int mode = 0, scaled = scale_begin(&mode, 0, 0);
 	WMrDisplay();
-	if (scaled) scale_end(mode);
+	if (scaled) scale_end(mode, scaled);
 }
 
 /* A level's splash screen (ONrGameState_SplashScreen: the chapter's picture as the level starts,
@@ -167,7 +177,7 @@ static void ONI_FC splash_picture(void *picture, void *point, u32 width, u32 hei
 	int mode = 0, scaled = scale_begin(&mode, (int)(width & 0xffff), (int)(height & 0xffff));
 	smooth_picture(picture);   /* (its tiles are smoothed whole: hud_smooth.c) */
 	M3rDraw_BigBitmap(picture, point, width, height, shade, alpha);
-	if (scaled) scale_end(mode);
+	if (scaled) scale_end(mode, scaled);
 	scale_update();   /* (the menus' own scale again, for the mouse) */
 }
 
@@ -224,7 +234,8 @@ static u32 prim(u32 slot, const float *points, const void *uvs)
 	u8 *texture;
 
 	if (!g_drawing) return fn(points, uvs);
-	if (slot == 0x24 && menu_text_draw(fn, points, (const float *)uvs, g_scale, g_cx, g_cy)) return 0;   /* text: Tahoma at the size */
+	if (slot == 0x24 && menu_text_draw(fn, points, (const float *)uvs, g_drawing == 2 ? 1.0f : g_scale, g_cx, g_cy)) return 0;   /* text: Tahoma at the size */
+	if (g_drawing == 2) return fn(points, uvs);   /* (100%: the rest as it is) */
 	texture = smooth_swap(g_scale, menu_redraw() ? SMOOTH_REDRAW : SMOOTH_AREA, &saved);
 	r = fn(points, uvs);
 	hud_smooth_restore(texture, saved);

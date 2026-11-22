@@ -94,6 +94,7 @@ int  parse_float(const char **s, float *out);  /* "-12.5": advances *s; 0 if no 
 /* ---- text.c: characters beyond ASCII (Spanish, Russian, Japanese, Chinese) ---------------- *
  * Arklite's text is ASCII plus two-byte codes (both bytes >= 0x80) that Oni's fonts draw. */
 void text_install(void);
+void window_pos_install(void);       /* window_pos.c: the game window stays where it was dragged (windowed) */
 void text_frame(void);                         /* every frame: fonts, typing, the IME */
 int  text_put(char *d, u32 c);                 /* the character c (Unicode) as 1 or 2 bytes into d; 0: none */
 u32  text_get(const char *s, int *n);          /* the character at s (Unicode, '?' if broken), n its bytes */
@@ -278,6 +279,7 @@ void smooth_picture_tile(u8 *picture, u8 *tile);   /* a background picture (TXMB
 void smooth_picture(u8 *picture);                  /* ... and every tile of this one (the splash) */
 u8  *smooth_swap(float scale, int filter, u32 *saved);   /* the same with a filter: SMOOTH_* (menu_scale.c) */
 void hud_smooth_restore(u8 *texture, u32 saved);
+int  smooth_gl_ready(void);                     /* the GL functions smooth_bind uses are loaded */
 void smooth_bind(u32 name);                    /* on texture unit 0, as Oni's driver binds; it binds again after */
 void smooth_store_default(void);               /* GL's pixel store at its defaults (Oni leaves its own set)... */
 void smooth_store_restore(void);               /* ...and back */
@@ -287,6 +289,10 @@ void smooth_store_restore(void);               /* ...and back */
 void menu_text_install(void);
 void menu_text_begin(float scale, float cx, float cy);   /* around a menu frame drawn at a scale */
 void menu_text_end(void);
+void menu_text_begin_plain(float cx, float cy);   /* around a menu frame drawn at 100%: plain Tahoma only */
+int  menu_text_label_widths(u8 *out);    /* 100%'s plain face (the version label's at 125%): advances of ' '..'~' */
+int  menu_text_label_on(void);           /* menu_text.c draws (else Oni's own glyphs show) */
+float menu_scale_now(void);              /* menu_scale.c: the menus' scale as last drawn (1: 100%) */
 typedef u32 (ONI_FC *MenuPrimFn)(const float *, const void *);
 int  menu_text_draw(MenuPrimFn sprite, const float *points, const float *uvs, float scale, float cx, float cy);
 
@@ -473,6 +479,11 @@ typedef struct {
 	int has_download;
 	u32 l0[2], l0_bytes, map_hash, map_bytes, map_ok, nmods;
 	u32 mods[NET_INFO_MODS][2];   /* package number, bytes */
+	/* from the server itself too (protocol 25's longer answer): the Join page's Contents and Players */
+	int has_contents;
+	u32 rules;                 /* NET_CHARS_* and NET_MUT_*: its mutators */
+	u32 nnames, watching;      /* the players' names in the level, and a bit per name for a spectator */
+	char names[NET_SLOTS][24]; /* MP_NAME_MAX */
 } NetServerInfo;
 /* What this PC downloads to join that server: *bytes and how it's known */
 enum { NETDL_EXACT, NETDL_ABOUT, NETDL_MEASURING, NETDL_UNKNOWN, NETDL_IMPOSSIBLE };
@@ -609,10 +620,15 @@ const char *net_punch(const char *address);   /* host: knock toward that player 
 
 /* ---- mp_menu.c --------------------------------------------------------------------------- */
 
-/* Custom Game's dialogs: the New/Join popup, the Host settings and the Join list */
-enum { MPMENU_CANCEL, MPMENU_NEW, MPMENU_JOIN };
+/* Custom Game's pages (Join, Host, Solo: the tabs on top of each), the Host settings */
+enum { CG_PAGE_JOIN, CG_PAGE_HOST, CG_PAGE_SOLO, CG_PAGES };
+#define MPMENU_TAB 0x100   /* mp_menu_join's answer when a tab was clicked: MPMENU_TAB + the page */
 void mp_menu_install(void);   /* text fields: keys and caret */
-int  mp_menu_choose(void);
+/* The page tabs at the top of a Custom Game page (src: one of its buttons, for class and font),
+ * page's checked; ui_page_tab: the page a click on control id asks for, -1 when id is no tab or
+ * page's own (checked again) */
+void ui_page_tabs(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *src, int page);
+int  ui_page_tab(WMtWindow *dialog, u32 id, int page);
 /* 1: Host (net.c is set up), 0: Cancel; map_dir: a custom level's folder (ends with '\\'), 0 for others */
 /* Host Game: maps (the Map dropdown), start the one shown first; map_dir(i, out, size): a custom
  * level's folder, ending with '\\' (1), or 0 for an original level. The chosen map, -1: Cancel. */
@@ -620,7 +636,8 @@ int  mp_menu_choose(void);
  * of all of them returned (scanned once) */
 u32  ui_installed_mods(u32 (*out)[2], u32 max);
 int  mp_menu_host(const char *const *maps, int nmaps, int start, int (*map_dir)(int, char *, u32));
-/* 1: Join (net.c is set up); the host's map: its CustomLevels folder ("" for a numbered level) and level */
+/* 1: Join (net.c is set up), 0: Back, MPMENU_TAB + page: another page's tab; the host's map: its
+ * CustomLevels folder ("" for a numbered level) and level */
 int  mp_menu_join(char *folder, u32 folder_size, u32 *level);
 void mp_menu_join_failed(const char *folder, const char *why);   /* the map download stopped: the Join list says why */
 int  mp_menu_notice(int (*state)(const char **text, const char **button));   /* "Join Game" notice, one button: 1 pressed, 0 closed by state() */
@@ -659,6 +676,11 @@ void ui_set_text_fit(WMtWindow *w, const char *text);   /* cut with "..." to the
 /* Tahoma Bold 10 (the menus' font): width in pixels, and src cut with "..." to fit width */
 int  ui_text_width(const char *s);
 void ui_fit(char *dst, unsigned size, const char *src, int width);
+/* Tahoma 10 plain (not bold) for a window: its font info's style 0. ui_set_text_fit and ui_label
+ * measure by the window's style. */
+void ui_set_plain(WMtWindow *w);
+int  ui_text_width_style(const char *s, int bold);
+void ui_fit_style(char *dst, unsigned size, const char *src, int width, int bold);
 int  ui_field_focused(void);           /* one of Arklite's menu text fields has the keyboard */
 int  ui_field_type(u32 c);             /* a character typed beyond ASCII into it; 0: not taken */
 /* A label (copy of font's font) with its text cut to w */
@@ -673,6 +695,7 @@ int  ui_list_draw_row(u32 p2, u32 color);   /* from the dialog proc on msg 0x36:
 void ui_list_draw_text(u32 p2, int x, int width, const char *text, u32 color);   /* text at x in the row, cut to width */
 WMtWindow *ui_label(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *font, const char *text, int x, int y, int w, int h, int align);
 void *ui_frame_hook(void (*fn)(void));   /* called every frame while a dialog is up; returns the old one */
+void ui_class_wrap(WMtWindow *w, void *fn, void **orig);   /* w's class proc wrapped by fn; *orig taken once, ever */
 void ui_frame_hook_call(void *old);       /* from fn: the hook it replaced */
 /* Text fields with Arklite's editing (selection, caret, keys): begin when the dialog is made
  * (Enter = default_id while no field is edited), frame from its frame hook, end when it closes */
@@ -832,6 +855,7 @@ int  char_menu_open(void);     /* the F2 menu is up: this PC's player gets no in
 void hud_textures_prepare(void);   /* net.c, before rollback starts: the HUD's textures made */
 u8  *hud_solid(u16 argb1555, const char *name);   /* an 8x8 texture of one color (kept until Oni exits) */
 void hud_rect(u8 *texture, int x, int y, int w, int h, u32 alpha);   /* stretched over the rectangle, from the HUD */
+void hud_rect_shade(u8 *texture, int x, int y, int w, int h, u32 shade, u32 alpha);   /* ...tinted (0xAARRGGBB), screen pixels */
 void char_menu_frame(void);    /* every frame, after the update: keys and mouse */
 void char_menu_draw(int width, int height);   /* from the HUD */
 u32  char_menu_record_word(void);             /* this PC's choice, for word 11 of its records */

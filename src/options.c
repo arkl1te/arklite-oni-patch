@@ -760,12 +760,8 @@ static u32 ONI_FC frame_proc(WMtWindow *w, u32 msg, u32 p1, u32 p2)
 
 static void frames_install(WMtWindow *big)
 {
-	u32 *proc = (u32 *)(*(u8 **)((u8 *)big + 0x14) + 4);
 	g_big = big;
-	if (*proc != (u32)frame_proc) {
-		g_boxProc = (WMtProc)*proc;
-		*proc = (u32)frame_proc;
-	}
+	ui_class_wrap(big, frame_proc, (void **)&g_boxProc);   /* (mp_menu.c: never a loop with the Host page's shade) */
 	{
 		u8 *ui = ONiUI_GetContext(), *d = 0;
 		void *outline = ui ? *(void **)(ui + UI_OUTLINE) : 0;

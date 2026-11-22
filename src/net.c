@@ -433,7 +433,13 @@ typedef struct {
 	u32 map_hash, map_bytes, map_ok;   /* a custom map's folder (hash_map), its bytes; map_ok 0: it can't be sent */
 	u32 nmods;             /* the host's installed AE mods (all of them; the first NET_INFO_MODS below) */
 	u32 mods[NET_INFO_MODS][2];   /* package number, its package's bytes on disk */
+	/* the Join page's Contents and Players (added to protocol 25: an answer as long as the question,
+	 * so a build of 25 without them still asks and is answered the short way, INFO_SHORT) */
+	u32 rules;             /* g_char_rules: the mutators */
+	u32 nnames, watching;  /* the names below, a bit per spectator's */
+	char names[NPL][MP_NAME_MAX];   /* the players in the level, then the spectators */
 } PktInfo;
+#define INFO_SHORT ((u32)(u32)&((PktInfo *)0)->rules)   /* protocol 25's answer before Contents and Players */
 
 /* Joining a session in progress: the session's inputs from its first tick. The joiner asks for
  * ticks from..from+count-1; the host answers with as many PKT_HIST as they take (up to what it has).
@@ -5506,7 +5512,19 @@ static void answer_info(const u8 *buf, u32 n, const SOCKADDR_IN *to)
 		for (u32 i = 0; i < g_nserve; i++) p.map_bytes = p.map_bytes + g_serve[i].size < p.map_bytes ? 0xffffffffu : p.map_bytes + g_serve[i].size;
 	}
 	p.nmods = ui_installed_mods(p.mods, NET_INFO_MODS);
-	send_addr(&p, sizeof p, to);
+	p.rules = g_char_rules;
+	{
+		u32 mine = g_dedicated ? ~1u : ~0u, present = g_state == S_IDLE ? !g_dedicated : present_mask() & mine;
+		for (int l = 0; l < NPL && p.nnames < NPL; l++) {
+			int watching = spect_place(l);
+			if (watching ? !g_link[l].used : !(present >> l & 1)) continue;
+			str_cpy(p.names[p.nnames], MP_NAME_MAX, mp_name(l));
+			if (watching) p.watching |= 1u << p.nnames;
+			p.nnames++;
+		}
+	}
+	/* no longer than the question (see "Strangers"): a build of 25 before Contents asks the short way */
+	send_addr(&p, n >= sizeof p ? sizeof p : INFO_SHORT, to);
 }
 
 /* host: what the server list shows of this game (helper.c's BEAT), as PKT_INFO says it */
@@ -6495,7 +6513,7 @@ static void receive(void)
 		g_npackets_recv++;
 		if (g_mode == NET_HOST) spray_heard(from.addr);
 		if (h->type == PKT_INFO_REQ && g_mode == NET_HOST) {   /* the Join list: anyone may ask */
-			if (h->proto == PROTO ? (u32)n >= sizeof(PktInfo) : (u32)n >= 16) answer_info(buf, (u32)n, &from);
+			if (h->proto == PROTO ? (u32)n >= INFO_SHORT : (u32)n >= 16) answer_info(buf, (u32)n, &from);
 			continue;
 		}
 		l = link_of(&from);
@@ -10425,7 +10443,7 @@ int net_query_poll(NetServerInfo *out)
 		}
 		out->from_addr = from.addr;
 		out->from_port = from.port;
-		out->same_version = p->h.proto == PROTO && (u32)n >= sizeof *p;
+		out->same_version = p->h.proto == PROTO && (u32)n >= INFO_SHORT;
 		out->proto = p->h.proto;
 		if (out->same_version) helper_version(out->version, sizeof out->version);
 		if (out->same_version) {
@@ -10450,6 +10468,17 @@ int net_query_poll(NetServerInfo *out)
 			out->map_ok = p->map_ok;
 			out->nmods = p->nmods;
 			memcpy(out->mods, p->mods, sizeof out->mods);
+			if ((u32)n >= sizeof *p) {   /* (a build of 25 from before Contents: none) */
+				out->has_contents = 1;
+				out->rules = p->rules;
+				out->nnames = p->nnames < NPL ? p->nnames : NPL;
+				out->watching = p->watching;
+				for (u32 i = 0; i < out->nnames; i++) {
+					memcpy(out->names[i], p->names[i], sizeof out->names[i]);
+					out->names[i][sizeof out->names[i] - 1] = 0;
+					clean_text(out->names[i], sizeof out->names[i]);
+				}
+			}
 		}
 		return 1;
 	}

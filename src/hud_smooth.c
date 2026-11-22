@@ -929,7 +929,8 @@ static void hook_uploads(void)
 /* ---- For hud_scale.c, menu_scale.c and menu_text.c -------------------------------------------- */
 
 /* menu_text.c's uploads: bound on unit 0 as the driver binds, GL's pixel store around them */
-void smooth_bind(u32 name) { bind_unit0(name); }
+void smooth_bind(u32 name) { if (load_gl()) bind_unit0(name); }
+int  smooth_gl_ready(void) { return load_gl(); }   /* (menu_text.c binds through smooth_bind) */
 void smooth_store_default(void) { pixel_store_default(); }
 void smooth_store_restore(void) { pixel_store_restore(); }
 

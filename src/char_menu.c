@@ -1470,6 +1470,11 @@ void hud_textures_prepare(void)
 /* For chat.c and mp_names.c (one color only: M3rDraw_Bitmap repeats a texture past its size) */
 u8 *hud_solid(u16 argb1555, const char *name) { return solid(argb1555, name); }
 void hud_rect(u8 *texture, int x, int y, int w, int h, u32 alpha) { rect(texture, x, y, w, h, alpha); }
+void hud_rect_shade(u8 *texture, int x, int y, int w, int h, u32 shade, u32 alpha)
+{
+	float at[4] = { (float)x, (float)y, 0.5f, 2.0f };
+	if (texture && w > 0 && h > 0) M3rDraw_Bitmap(texture, at, (u32)w, (u32)h, shade, alpha);
+}
 
 /* "Striker" or "Striker 2/10": the label of entry i with variation v */
 static void label(char *out, int i, int v)

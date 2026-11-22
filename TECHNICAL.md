@@ -154,24 +154,25 @@ On Windows: `cd "C:\Program Files (x86)\Oni\AE"`, `set ARKLITE_RECORD=test.akr`,
 
 ## Custom Game
 
-The button asks whether to start a **New** custom game or **Join** one through the network.
+The button opens the **Join** page. **Join**, **Host** and **Solo** along the top switch pages, and **Back** returns to the main menu.
 
-**New** lists every level in `GameDataFolder/CustomLevels/` (Arklite makes the folder at startup
+**Solo** lists every level in `GameDataFolder/CustomLevels/` (Arklite makes the folder at startup
 and whenever the list is read, if it's missing, so it's there before the first map) plus any installed level whose
-number isn't from the original game, with how many players it has room for (its Player-flagged
-characters, the spawn points); the ones that can be played in multiplayer are blue. **Play** plays it alone. **Host** opens the host settings (map,
-server name, port, max players, the mutators, the message of the day; the last ones used are kept; up to 3 more can spectate) and starts the level
-as a network game others can join. A map needs two or more spawn points to be hosted; the list
-says so under it when the selected one hasn't. **Dedicate** starts the map as a dedicated server
-(see below). **Double-clicking** a map hosts it if it's blue (the host settings open) and plays it alone otherwise. In the text fields, **Enter** or **Esc** confirms what you typed and leaves the field (Esc doesn't close the screen while you're in a field), and **Tab** goes to the next field. Text is selected as in Windows: **Shift** with the arrows, **Home** and **End** (and **Ctrl** for whole words), a double click selects a word, a triple click everything, **Ctrl+A** too.
+number isn't from the original game, with their save points under them. **Play** (or a double click) plays it alone, with no network at all.
 
-**Join** lists your saved servers with their ping, name, Arklite version and players, and adds the games hosted on
+**Host** lists the maps a network game can be hosted on: those with two or more spawn points (Player-flagged
+characters). **Host** (or a double click) opens the host settings (map,
+server name, port, max players, the mutators, the message of the day; the last ones used are kept; up to 3 more can spectate) and starts the level
+as a network game others can join. **Dedicate** starts the map as a dedicated server
+(see below). In the text fields, **Enter** or **Esc** confirms what you typed and leaves the field (Esc doesn't close the screen while you're in a field), and **Tab** goes to the next field. Text is selected as in Windows: **Shift** with the arrows, **Home** and **End** (and **Ctrl** for whole words), a double click selects a word, a triple click everything, **Ctrl+A** too.
+
+**Join** lists your saved servers with their name, ping, players and Arklite version, and adds the games hosted on
 this PC or your local network by itself (those aren't saved unless you edit their address). Games on the server
-list that run another version of Arklite show in gray: you can see them, but only players on that version can join. Select one to see what it
-says about itself (name, map, players connected and how many are spectating) and **Play** to join it; if you don't
+list that run another version of Arklite show in gray: you can see them, but only players on that version can join. Select one to see its name and
+version under the list; on the right, **Contents** shows its map, mutators and mods, and **Players** who is in its level (and who is spectating), with what you'd download to join under them. **Play** joins it; if you don't
 have its map, Play downloads it. **Spectate** joins it to watch, in one of 3 spectators' places past the players'
 (a full server takes spectators too): you fly the camera or follow a player, and no one's game ever waits for your PC.
-`/join` makes you a player when a place is free. **+** (under the list) makes a new entry: type its address (`192.168.1.10`, a
+`/join` makes you a player when a place is free. **+** makes a new entry: type its address (`192.168.1.10`, a
 name, and `:port` if it isn't 27777) in **Address**. **-** deletes the selected one. **Refresh** asks every server again at once: games that ended drop off the list.
 
 **Chat**: in a network game (the lobby, the warm-up and the match), press **Enter** to chat; a
@@ -656,8 +657,14 @@ was built from the same source: a release download and your own build of that re
 can play together. The joiner uses the host's
 `respawn_delay` and `item_respawn`.
 
-The easy way is **Custom Game**: one PC picks a map under **New** and clicks **Host**, the other
-adds the host's IP under **Join** and clicks **Play**. For scripted tests the environment works
+AI characters: in network games every AI on the map is awake from the level's start and stays awake,
+whatever each PC's camera sees (stock Oni wakes AIs as they come into view, which differs from PC to
+PC). Rollback keeps Oni's physics memory in every snapshot from the start. The log's
+`physics check:` lines name a character woken or put to sleep between ticks, or a physics context
+that doesn't match its character; each level's counts come at the next level's load.
+
+The easy way is **Custom Game**: one PC picks a map on the **Host** page and clicks **Host**, the other
+adds the host's IP on the **Join** page and clicks **Play**. For scripted tests the environment works
 too (a mode set this way stays on for the whole session, even when you pick **Play**):
 
 ```sh

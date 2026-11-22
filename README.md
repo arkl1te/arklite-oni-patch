@@ -46,6 +46,7 @@ Arklite's aim is to be the Oni update that never came.
 - **The sky** seams hidden and no situational gaps at its edges.
 - **Tiny strikers** outside the dream lab fixed.
 - **Force fields** show one shell, not every layer.
+- **The game window stays where you drag it** while Oni loads, on any monitor.
 
 ### Tools
 

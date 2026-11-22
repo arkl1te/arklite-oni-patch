@@ -5,10 +5,11 @@
  * level is picked, its files are added to the engine's level file table under a free
  * level slot and the level is started from that slot.
  *
- * The button opens a popup (mp_menu.c): New lists the levels with Play (alone), Host (the Host
- * settings dialog, then the level as a network host; a level needs two or more spawns, that is
- * Player-flagged characters, read from its files) and Back. Join lists bookmarked servers
- * (mp_menu.c) and starts the host's map in the host's level slot.
+ * The button opens the Join page (mp_menu.c: bookmarked and found servers; the host's map starts
+ * in the host's level slot), with tabs for the Host page (the maps a network game can be hosted
+ * on: two or more spawns, that is Player-flagged characters, read from their files; Host opens the
+ * Host settings dialog, then the level as a network host) and the Solo page (every level, with its
+ * save points; Play starts it alone, no network at all).
  *
  * A map holds no game textures, only their names: placeholders the engine resolves by searching
  * every loaded file (TMrInstance_GetDataPtr). level.ini's [textures] levels= lists the game levels
@@ -810,10 +811,11 @@ static int level_playable(u32 level)
 	return 0;
 }
 
-/* ---- New: the level list (the Load Game dialog 0x97, its list as it is) ---------------------- */
+/* ---- Host and Solo: the level list (the Load Game dialog 0x97) ------------------------------- */
 
 #define SEL_HOST        0x10000   /* with the list's item data: the level is to be hosted */
 #define SEL_JOIN        0x20000   /* the host's level, joined */
+#define SEL_TAB         0x80000   /* no level: another page's tab (| CG_PAGE_*) */
 /* A custom level's rows: ITEM_CUSTOM + index (< 0x1000), a numbered level's its number (< 127),
  * and in bits 12-15 where it starts: 0 its beginning, otherwise save point (n - 1) */
 #define SEL_INDEX(d)    ((d) & 0xfff)
@@ -821,15 +823,15 @@ static int level_playable(u32 level)
 #define SEL_AT_SP(sp)   (((u32)(sp) + 1) << 12)
 #define MAX_ROWS        (MAX_CUSTOM * 2 + 127)
 #define ROW_TEXT_W      345       /* the list's 375 px less its scroll bar and margins */
-enum { ID_PLAY = 1, ID_BACK = 2, ID_HOST = 3, ID_LIST = 100 };
+enum { ID_PLAY = 1, ID_BACK = 2, ID_LIST = 100 };
 
-static WMtWindow *g_lb, *g_status, *g_host;
-static int  g_rowSpawns[MAX_ROWS];
+static WMtWindow *g_lb;
+static int  g_page;                 /* CG_PAGE_HOST or CG_PAGE_SOLO */
 static char g_rowName[MAX_ROWS][96];
-static int  g_nrows, g_shownRow = -2;
-static void *g_listHookOld;
+static u8   g_rowBlue[MAX_ROWS];    /* a map a network game can be hosted on (2+ spawns): its row is blue */
+static int  g_nrows;
 
-static void add_row(const char *name, u32 data, int spawns)
+static void add_row(const char *name, u32 data, int blue)
 {
 	char fit[128];
 	u32 index;
@@ -839,14 +841,13 @@ static void add_row(const char *name, u32 data, int spawns)
 	ui_fit(fit, sizeof fit, name, ROW_TEXT_W);
 	index = WMrMessage_Send(g_lb, LBcMessage_AddString, (u32)fit, 0);
 	WMrMessage_Send(g_lb, LBcMessage_SetItemData, data, index);
-	g_rowSpawns[g_nrows] = spawns;
 	str_cpy(g_rowName[g_nrows], sizeof g_rowName[0], name);
+	g_rowBlue[g_nrows] = (u8)(blue != 0);
 	g_nrows++;
 }
 
 /* A level's save points under its row, as the stock Load Game lists a level's (0x4be9d0): the
- * continue's name, from 1 (0 is the level's beginning, its own row) or from `first`. Not
- * hostable, so never blue. */
+ * continue's name, from 1 (0 is the level's beginning, its own row) or from `first` */
 static void add_save_rows(u32 data, int first, const u8 *(*entry)(u32 key, int sp), u32 key)
 {
 	char label[96];
@@ -861,7 +862,7 @@ static void add_save_rows(u32 data, int first, const u8 *(*entry)(u32 key, int s
 		while (*n == ' ') n++;
 		if (*n) fmt(label, "    %s", n);
 		else fmt(label, "    Save Point %d", sp);
-		add_row(label, data + SEL_AT_SP(sp), -1);
+		add_row(label, data + SEL_AT_SP(sp), 0);   /* (a save point: not hostable) */
 	}
 }
 
@@ -874,60 +875,42 @@ static int selected_row(void)
 	return row >= 0 && row < g_nrows ? row : -1;
 }
 
-/* The selected level's spawn count decides whether Host can be clicked */
-static void show_selection(void)
-{
-	int row = selected_row(), spawns;
-	char text[128];
-
-	if (row == g_shownRow) return;
-	g_shownRow = row;
-	spawns = row >= 0 ? g_rowSpawns[row] : -1;
-	if (g_host) WMrWindow_SetEnabled(g_host, spawns >= 2);
-	text[0] = 0;
-	if (spawns >= 0 && spawns < 2)
-		fmt(text, "This map has %d player spawn%s; hosting needs 2.", spawns, spawns == 1 ? "" : "s");
-	ui_set_text_fit(g_status, text);
-}
-
 static u32 row_data(int row)
 {
 	return WMrMessage_Send(g_lb, LBcMessage_GetItemData, 0, (u32)row) & 0xffff;
 }
 
-/* The Host dialog's maps: rows that can be hosted */
-static int g_hostRow[MAX_ROWS], g_nhostMaps;
-static const char *g_hostName[MAX_ROWS];
-
-/* Map i's folder, what a joiner downloads (the Host dialog says how much); 0: an original level */
+/* Map i of the Host dialog's Map dropdown (the Host page's rows, all hostable): its folder, what a
+ * joiner downloads (the Host dialog says how much); 0: an original level */
 static int host_map_dir(int i, char *out, u32 size)
 {
 	u32 data;
 
-	if (i < 0 || i >= g_nhostMaps) return 0;
-	data = SEL_INDEX(row_data(g_hostRow[i]));
+	if (i < 0 || i >= g_nrows) return 0;
+	data = SEL_INDEX(row_data(i));
 	if (data < ITEM_CUSTOM || data - ITEM_CUSTOM >= (u32)g_ncustom || size < MAX_PATH) return 0;
 	fmt(out, "%sCustomLevels\\%s\\", g_dataDir, g_custom[data - ITEM_CUSTOM].folder);
 	return 1;
 }
 
-static void list_frame(void)
-{
-	ui_frame_hook_call(g_listHookOld);
-	show_selection();
-}
-
-static void fill_level_list(WMtWindow *dialog)
+/* The page tabs on top; under them the stock frame and list moved down, Play (Solo) or Host (Host)
+ * and Back where the stock Load Game has its buttons. Host lists only the maps a network game can
+ * be hosted on (no save points: a network game starts at the level's beginning); Solo every level
+ * with its save points. */
+static void fill_level_list(WMtWindow *dialog, int page)
 {
 	WMtWindow *play = WMrDialog_GetItemByID(dialog, ID_PLAY);
 	WMtWindow *back = WMrDialog_GetItemByID(dialog, ID_BACK);
+	WMtWindow *outline = 0;
 	u8 listed[127] = { 0 };
 	char label[192];   /* (a name, 96, and its folder, 64) */
+	int host = page == CG_PAGE_HOST;
 
 	g_lb = WMrDialog_GetItemByID(dialog, ID_LIST);
-	g_status = g_host = 0;
+	g_page = page;
 	g_nrows = 0;
-	g_shownRow = -2;
+	for (WMtWindow *w = WIN_FIRSTCHILD(dialog); w; w = WIN_NEXT(w))
+		if (WIN_X(w) == 120 && WIN_Y(w) == 10) outline = w;
 	if (!g_lb || !play || !back) {
 		log_msg("custom game: the Load Game dialog's list or buttons are missing");
 		g_lb = 0;
@@ -936,28 +919,30 @@ static void fill_level_list(WMtWindow *dialog)
 
 	/* New windows go right after the list in the drawing order, before the outline frame,
 	 * whose translucent fill would dim them. Buttons stay 130x40 (stock Load at 120, Cancel at 410). */
-	ui_label(dialog, g_lb, play, "New Game", 5, 10, 110, 20, UI_LEFT);
-	ui_list_set_frame(g_lb, 140, 30, 375, 340);
-	WIN_STYLE(g_lb) |= LBcStyle_OwnerDraw;   /* rows drawn by custom_game_proc: multiplayer maps in blue */
-	g_status = ui_label(dialog, g_lb, play, "", 140, 375, 375, 20, UI_CENTER);
-	ui_set_text(play, "Play");
+	ui_page_tabs(dialog, g_lb, back, page);
+	if (outline) ui_set_frame(outline, 120, 52, 420, 362);
+	ui_list_set_frame(g_lb, 140, 72, 375, 324);
+	WIN_STYLE(g_lb) |= LBcStyle_OwnerDraw;   /* rows drawn by custom_game_proc */
+	ui_set_text(play, host ? "Host" : "Play");
 	ui_set_text(back, "Back");
-	g_host = ui_add(dialog, play, back, 0, ~0u, "Host", ID_HOST, 265, WIN_Y(play), WIN_W(play), WIN_H(play));
 
 	scan_custom_levels();
 	for (int i = 0; i < g_ncustom; i++) {
+		int multi = custom_spawns(&g_custom[i]) >= 2;
+		if (host && !multi) continue;
 		/* Two maps of one name (a copied folder, an old download) say which folder each is */
 		int twin = 0;
 		for (int j = 0; j < g_ncustom && !twin; j++)
 			twin = j != i && str_ieq_n(g_custom[j].name, g_custom[i].name, sizeof g_custom[i].name);
 		if (twin) fmt(label, "%s (%s)", g_custom[i].name, g_custom[i].folder);
 		else str_cpy(label, sizeof label, g_custom[i].name);
-		add_row(label, ITEM_CUSTOM + i, custom_spawns(&g_custom[i]));
+		add_row(label, ITEM_CUSTOM + i, multi);
+		if (host) continue;
 
 		/* Under it, where else it can start: a copy of level 1 its Combat Training (save point 0;
 		 * the level's row is the Warehouse, save point 1), then its own save points, as the stock
-		 * Load Game lists a level's. Not hostable, so never blue. */
-		if (g_custom[i].source == 1) add_row("    Combat Training", ITEM_CUSTOM + i + SEL_AT_SP(0), -1);
+		 * Load Game lists a level's. */
+		if (g_custom[i].source == 1) add_row("    Combat Training", ITEM_CUSTOM + i + SEL_AT_SP(0), 0);
 		if (load_saves(g_custom[i].folder, &g_listSaves))
 			add_save_rows(ITEM_CUSTOM + i, g_custom[i].source == 1 ? 2 : 1, list_save_entry, 0);
 	}
@@ -975,9 +960,11 @@ static void fill_level_list(WMtWindow *dialog)
 			        (char *)(onld + 4));
 			continue;
 		}
+		int multi = level_spawns(level) >= 2;
+		if (host && !multi) continue;
 		fmt(label, "%s (level %d)", (char *)(onld + 4), level);
-		add_row(label, level, level_spawns(level));
-		add_save_rows(level, 1, persist_save_entry, level);   /* its saves: persist.dat, the engine's */
+		add_row(label, level, multi);
+		if (!host) add_save_rows(level, 1, persist_save_entry, level);   /* its saves: persist.dat, the engine's */
 	}
 	for (u32 level = 1; level < 127; level++) {
 		if (listed[level] || !TMgLevelValid[level] || is_original(level) || (int)level == g_slot) continue;
@@ -985,14 +972,15 @@ static void fill_level_list(WMtWindow *dialog)
 			log_msg("level list: level %d has no level in its files (an add-on without its level?): not listed", level);
 			continue;
 		}
+		int multi = level_spawns(level) >= 2;
+		if (host && !multi) continue;
 		fmt(label, "Level %d", level);
-		add_row(label, level, level_spawns(level));
-		add_save_rows(level, 1, persist_save_entry, level);
+		add_row(label, level, multi);
+		if (!host) add_save_rows(level, 1, persist_save_entry, level);
 	}
 
-	if (g_nrows == 0) add_row("(no custom levels found)", 0, -1);
+	if (g_nrows == 0) add_row(host ? "(no multiplayer maps found: they need 2 player spawns)" : "(no custom levels found)", 0, 0);
 	WMrWindow_SetFocus(g_lb);
-	show_selection();
 
 	if (g_autostart[0]) {
 		int found = 0;
@@ -1019,40 +1007,37 @@ static u8 ONI_FC custom_game_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	u32 id = p1 & 0xffff, code = p1 >> 16;
 
 	if (msg == WMcMessage_InitDialog) {
-		fill_level_list(dialog);
+		fill_level_list(dialog, g_page);
 		return 1;
 	}
-	if (msg == LBcMessage_DrawRow && id == ID_LIST && p2) {
+	if (msg == LBcMessage_DrawRow && id == ID_LIST && p2) {   /* multiplayer maps in blue, as before the tabs */
 		u32 row = *(u32 *)(p2 + 0xc);
-		return ui_list_draw_row(p2, row < (u32)g_nrows && g_rowSpawns[row] >= 2 ? UI_BLUE : UI_ORANGE);
+		return ui_list_draw_row(p2, row < (u32)g_nrows && g_rowBlue[row] ? UI_BLUE : UI_ORANGE);
 	}
 	if (msg != WMcMessage_Command) return 0;
 
-	if ((id == ID_PLAY && code == WMcNotify_Click) || (id == ID_LIST && code == WMcNotify_DoubleClick) ||
-	    (id == ID_HOST && code == WMcNotify_Click)) {
+	if (code == WMcNotify_Click) {
+		int page = ui_page_tab(dialog, id, g_page);
+		if (page >= 0) {
+			WMrDialog_ModalEnd(dialog, SEL_TAB | (u32)page);
+			return 1;
+		}
+	}
+	if ((id == ID_PLAY && code == WMcNotify_Click) || (id == ID_LIST && code == WMcNotify_DoubleClick)) {
 		int row = selected_row();
-		/* a double click on a multiplayer map (blue) hosts it; on any other, plays it */
-		if (id == ID_LIST && row >= 0 && g_rowSpawns[row] >= 2) id = ID_HOST;
-		u32 data = row >= 0 ? WMrMessage_Send(g_lb, LBcMessage_GetItemData, 0, (u32)row) & 0xffff : 0xffff;
-		log_msg("custom game: %s item data 0x%x", id == ID_HOST ? "host" : "play", data);
+		u32 data = row >= 0 ? row_data(row) : 0xffff;
+		log_msg("custom game: %s item data 0x%x", g_page == CG_PAGE_HOST ? "host" : "play", data);
 		if (data == 0 || data == 0xffff) return 1;
-		if (id != ID_HOST) {
+		if (g_page != CG_PAGE_HOST) {
 			WMrDialog_ModalEnd(dialog, data);
-		} else if (g_rowSpawns[row] < 2) {
-			g_shownRow = -2;   /* say why again */
-			show_selection();
 		} else {
-			/* the Host dialog's Map dropdown: every map that can be hosted, this one first shown */
-			int start = 0, chosen;
-			g_nhostMaps = 0;
-			for (int r = 0; r < g_nrows; r++)
-				if (g_rowSpawns[r] >= 2) {
-					if (r == row) start = g_nhostMaps;
-					g_hostRow[g_nhostMaps] = r;
-					g_hostName[g_nhostMaps++] = g_rowName[r];
-				}
-			chosen = mp_menu_host(g_hostName, g_nhostMaps, start, host_map_dir);
-			if (chosen >= 0) WMrDialog_ModalEnd(dialog, row_data(g_hostRow[chosen]) | SEL_HOST);
+			/* the Host dialog (no tabs there): its Map dropdown holds this page's maps, this one
+			 * shown first; Cancel comes back here */
+			static const char *names[MAX_ROWS];
+			int chosen;
+			for (int r = 0; r < g_nrows; r++) names[r] = g_rowName[r];
+			chosen = mp_menu_host(names, g_nrows, row, host_map_dir);
+			if (chosen >= 0) WMrDialog_ModalEnd(dialog, row_data(chosen) | SEL_HOST);
 		}
 	} else if (id == ID_BACK && code == WMcNotify_Click) {
 		WMrDialog_ModalEnd(dialog, 0);
@@ -1060,14 +1045,15 @@ static u8 ONI_FC custom_game_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	return 1;
 }
 
-/* The level list: the item data of the level to start (| SEL_HOST), 0 for Back */
-static u32 run_level_list(void)
+/* The Host or Solo page: the item data of the level to start (| SEL_HOST), SEL_TAB | page for
+ * another page, 0 for Back */
+static u32 run_level_list(int page)
 {
 	u32 selection = 0;
 
-	g_listHookOld = ui_frame_hook(list_frame);
+	g_page = page;
 	WMrDialog_ModalBegin(WMcDialogID_LoadGame, 0, custom_game_proc, 0, &selection);
-	ui_frame_hook(g_listHookOld);
+	g_lb = 0;
 	return selection;
 }
 
@@ -1196,9 +1182,10 @@ static void start_selection(WMtWindow *main_menu, u32 selection)
 	g_pendingSet = 0;
 }
 
-/* Custom Game: the New/Join popup until a level is picked or it's cancelled. Returns the item
- * data of the level to start (0: none), with net.c set to play alone, host or join */
-static int g_rejoinPending, g_rejoinJoin;   /* custom_game_rejoin: click Custom Game, then straight to Join */
+/* Custom Game: the Join page first, the Host and Solo pages by their tabs, until a level is
+ * picked or Back. Returns the item data of the level to start (0: none), with net.c set to play
+ * alone, host or join */
+static int g_rejoinPending;   /* custom_game_rejoin: click Custom Game (its Join page) */
 
 void custom_game_rejoin(void)
 {
@@ -1209,24 +1196,31 @@ static u32 custom_game_menu(void)
 {
 	char folder[64];
 	u32 level, selection;
+	int page = CG_PAGE_JOIN;
 
-	if (g_autostart[0]) return run_level_list();   /* the test path: networking as the environment says */
-	int choice = g_rejoinJoin ? MPMENU_JOIN : MPMENU_CANCEL;   /* (a join given up: the Join page again) */
-	g_rejoinJoin = 0;
+	if (g_autostart[0]) {   /* the test path: networking as the environment says */
+		selection = run_level_list(CG_PAGE_SOLO);
+		if (!(selection & SEL_TAB)) return selection;
+		page = (int)(selection & 0xf);   /* (its folder wasn't there, and a tab was clicked) */
+	}
 
 	for (;;) {
-		if (choice != MPMENU_JOIN) choice = mp_menu_choose();   /* a failed download: the Join list again */
-		if (choice == MPMENU_NEW) {
-			selection = run_level_list();
-			if (!selection) continue;   /* Back */
+		if (page != CG_PAGE_JOIN) {
+			selection = run_level_list(page);
+			if (selection & SEL_TAB) {
+				page = (int)(selection & 0xf);
+				continue;
+			}
+			if (!selection) return 0;   /* Back */
 			if (!(selection & SEL_HOST)) net_menu_local();
 			return selection;
 		}
-		if (choice != MPMENU_JOIN) return 0;
-		if (!mp_menu_join(folder, sizeof folder, &level)) {
-			choice = MPMENU_CANCEL;   /* Back: the popup */
+		int r = mp_menu_join(folder, sizeof folder, &level);
+		if (r >= MPMENU_TAB) {
+			page = r - MPMENU_TAB;
 			continue;
 		}
+		if (!r) return 0;   /* Back */
 		if (!folder[0]) return level | SEL_JOIN;   /* a numbered level: both have it in the same slot */
 		scan_custom_levels();
 		int i = find_folder(folder);
@@ -1241,7 +1235,7 @@ static u32 custom_game_menu(void)
 			}
 			if (i < 0) {
 				mp_menu_join_failed(folder, why);
-				continue;
+				continue;   /* the Join page again, saying why */
 			}
 		}
 		g_forceSlot = (int)level;
@@ -1262,7 +1256,6 @@ static u8 ONI_FC main_menu_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	if (g_rejoinPending && msg != WMcMessage_InitDialog && msg != WMcMessage_Command &&
 	    WMrDialog_GetItemByID(dialog, ID_CUSTOM_GAME)) {   /* (net.c "Joining stops when the host goes") */
 		g_rejoinPending = 0;
-		g_rejoinJoin = 1;
 		return main_menu_proc(dialog, WMcMessage_Command, ID_CUSTOM_GAME | (WMcNotify_Click << 16), 0);
 	}
 

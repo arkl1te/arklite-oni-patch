@@ -283,6 +283,7 @@ int WINAPI DllMain(void *instance, u32 reason, void *reserved)
 	mp_names_install();
 	chat_install();
 	text_install();
+	window_pos_install();   /* (before Daodan makes the window) */
 	mp_board_install();
 	menu_wheel_install();
 	keys_install();   /* (Arklite's keys, before the threads that poll them) */

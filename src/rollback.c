@@ -466,6 +466,7 @@ typedef struct {
 	u32 amb_lo[RB_SLOTS], amb_hi[RB_SLOTS];   /* SS2 ambient play ids the slot's tick started: (lo, hi] */
 	u32 ex_lo[RB_MAX_EXCL], ex_hi[RB_MAX_EXCL], nex;
 	u32 os_learned;                /* pages of Oni's ambient table made known by rb_os_table_known */
+	u32 ph_learned;                /* pages of Oni's physics contexts made known by rb_physics_known */
 	u32 note_page[RB_MAX_NOTES], note_tid[RB_MAX_NOTES], nnotes, notes_logged;
 	u32 amb_stopped;
 	u32 acm_hits, acm_logs;        /* rb_acm_guard: ACM memory found in known pages */
@@ -508,6 +509,7 @@ static int rb_kept(u32 p);
 static void rb_globals_near(u32 p, char *out_buf);
 static void rb_sound_before_restore(u32 tick);
 static void rb_os_table_known(void);
+static void rb_physics_known(void);
 static void rb_os_handles_repair(u32 tick);
 static u32 e_os_repairs;   /* restores after which Oni's ambient handles were made again (rb_os_handles_repair) */
 
@@ -912,9 +914,11 @@ static void rb_start(void)
 		               "alone write)", n);
 	}
 	for (u32 s = 0; s < RB_SLOTS; s++) e->slot_valid[s] = 0;
-	e->os_learned = 0;
+	e->os_learned = e->ph_learned = 0;
 	rb_os_table_known();   /* known from the start (see "The ambient table as one") */
 	if (e->os_learned) log_msg("rollback: Oni's ambient table (its array, entries and handles) is known from the start: %u page(s)", e->os_learned);
+	rb_physics_known();    /* (see "Oni's physics contexts as one") */
+	if (e->ph_learned) log_msg("rollback: Oni's physics contexts are known from the start: %u page(s)", e->ph_learned);
 	e->endc_ok = 0;
 	e->nnotes = e->notes_logged = 0;
 	e->amb_stopped = e->acm_hits = e->acm_logs = e->probe_faults = 0;
@@ -2553,6 +2557,7 @@ int rollback_test_tick(void *action, void (*body)(void *))
 	}
 	rb_particles_check(tick);
 	rb_os_table_known();   /* the entries moved if the array grew */
+	rb_physics_known();    /* (a level loaded since: made again) */
 	t1 = ph_now(); g_ph[PH_BEFORE] += t1 - t0; t0 = t1; g_phq[PH_BEFORE] += g_vq - q0; q0 = g_vq;
 	rb_snapshot(tick, action);
 	t1 = ph_now(); g_ph[PH_COPY] += t1 - t0; t0 = t1; g_phq[PH_COPY] += g_vq - q0; q0 = g_vq;
@@ -2982,7 +2987,7 @@ static void rb_os_orphans(u32 tick)
 #define OSgPlayingArray      (*(u32 **)0x61fa2c)
 #define OScPlayingEntrySize  0x4c
 
-static void rb_learn_range(u32 lo, u32 n)
+static void rb_learn_range(u32 lo, u32 n, u32 *learned)
 {
 	Engine *e = g_e;
 	for (u32 p = lo >> PAGE_SHIFT; n && p <= (lo + n - 1) >> PAGE_SHIFT && p < PAGES; p++) {
@@ -2993,7 +2998,7 @@ static void rb_learn_range(u32 lo, u32 n)
 		if (e->flag[p] & PF_PROT) rb_gap_open_locked(p);   /* (the kept protection: as if it were off) */
 		if (!(e->flag[p] & PF_PROT)) rb_learn(p);
 		rb_unlock();
-		e->os_learned++;
+		(*learned)++;
 	}
 }
 
@@ -3002,11 +3007,32 @@ static void rb_os_table_known(void)
 	const u32 *a = OSgPlayingArray;
 	u8 **h = OSgPlayingHandles;
 	if (a && rb_readable((u32)a) && rb_readable((u32)a + 0x13)) {
-		rb_learn_range((u32)a, 0x14);
+		rb_learn_range((u32)a, 0x14, &g_e->os_learned);
 		if (a[4] && a[0] == OScPlayingEntrySize && a[3] && a[3] <= OScPlayingHandles && rb_readable(a[4]))
-			rb_learn_range(a[4], a[0] * a[3]);
+			rb_learn_range(a[4], a[0] * a[3], &g_e->os_learned);
 	}
-	if (h && rb_readable((u32)h)) rb_learn_range((u32)h, OScPlayingHandles * 4);
+	if (h && rb_readable((u32)h)) rb_learn_range((u32)h, OScPlayingHandles * 4, &g_e->os_learned);
+}
+
+/* Oni's physics contexts as one: *0x5cb520, made at every level's load for 256 (0x43ac80, from 0x4f558e): u32 count,
+ * u32 max, then 0x150-byte contexts, so some lie across two pages. A page is learned when a tick first writes it, and
+ * rb_learn copies it as it is then into every kept snapshot, the writes between ticks since included. Test build
+ * a8e213c, 2026-11-21: a joiner's drawing woke an AI between ticks into a context never used before, whose second page
+ * no tick had written yet; a rollback to before it put the first page back (sphere tree 0) and the second "back" as it
+ * was after (in use, the character's callbacks), and the next tick's character physics read through the empty tree
+ * (0x441ceb). Reproduced hidden (tmp/nat crowd with the host's drawing waking no AI, as the session's dedicated
+ * server). So the whole array is known from the start, as the ambient table is. ("AIs in network games", lockstep.c,
+ * keeps contexts from being taken between ticks at all.) */
+#define PHgPhysicsContextArray  (*(u8 **)0x5cb520)
+#define PH_CONTEXT_BYTES        0x150
+
+static void rb_physics_known(void)
+{
+	u8 *a = PHgPhysicsContextArray;
+	if (!a || !rb_readable((u32)a) || !rb_readable((u32)a + 7)) return;
+	u32 max = *(u32 *)(a + 4);
+	if (!max || max > 4096 || !rb_readable((u32)a + 8 + max * PH_CONTEXT_BYTES - 1)) return;
+	rb_learn_range((u32)a, 8 + max * PH_CONTEXT_BYTES, &g_e->ph_learned);
 }
 
 /* After a restore: the handles made again from the array, as Oni does after every change
