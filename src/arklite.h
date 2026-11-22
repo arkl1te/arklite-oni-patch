@@ -828,9 +828,12 @@ void chat_set_muted(int who, int on);
 /* ---- char_menu.c ------------------------------------------------------------------------- */
 
 /* Word 11 of an action record (never read by the tick): PLAYERS_CHOICE_TAG | (ONCC instance
- * number + 1) is the class that record's player comes back as, the tag alone the map's class */
+ * number + 1) is the class that record's player comes back as, the tag alone the map's class.
+ * Bit 31 (out of the tag's mask): PLAYERS_BUSY_FLAG, that player has the chat, F2, F1 or the pause
+ * menu open (a state in every record of a network game; players.c "Busy") */
 #define PLAYERS_CHOICE_TAG 0x7fa00000u
-#define PLAYERS_CHOICE_MASK 0xffe00000u
+#define PLAYERS_CHOICE_MASK 0x7fe00000u
+#define PLAYERS_BUSY_FLAG  0x80000000u
 /* In the host's (Konoko's) word 11 of a network game: PLAYERS_PRESENT_FLAG | the players who
  * have a character, a bit per player 1..4 at PLAYERS_PRESENT_SHIFT (player 0, the host, is always
  * there; players.c adds and removes them in that tick; net.c sets it, see "Joining a game in

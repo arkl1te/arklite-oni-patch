@@ -3,10 +3,10 @@ rem Installs this Arklite test build beside the release (Windows). Undo with uni
 rem
 rem   install-test.bat ["C:\path\to\Oni\AE"]
 rem
-rem Without a path it looks for Oni's AE folder: this file's own folder and the folders around it (the zip
-rem extracted into AE or next to it), the Oni that Windows has registered, then Oni\AE, Games\Oni\AE and
-rem Program Files\Oni\AE on every drive. More than one: it asks which; none: it asks for the path.
-rem An AE folder has Oni.exe and AE's binkw32.dll (the Daodan DLL, over 1 MB; Oni\ has the plain Bink one).
+rem Without a path it looks for Oni's AE folder: around this file's own folder (the zip extracted into AE,
+rem into Oni or a folder in either), in the Oni that Windows has registered, then in Oni, Games\Oni and
+rem Program Files\Oni on every drive. More than one: it asks which; none: it asks for the path.
+rem AE is always Oni\AE: an Oni folder with Oni.exe whose AE\ subfolder has Oni.exe too.
 rem
 rem The release isn't touched:
 rem   AE\arklite-test\Arklite.dll   this test build
@@ -28,8 +28,8 @@ for %%F in (Arklite.dll arklite_loader.dll build.txt) do if not exist "%HERE%\%%
 set "AE=%~1"
 if defined AE goto have_ae
 set "N=0"
-rem 1. this file's folder and the ones around it
-for %%D in ("%HERE%" "%HERE%\AE" "%HERE%\.." "%HERE%\..\AE" "%HERE%\..\.." "%HERE%\..\..\AE") do call :consider "%%~fD"
+rem 1. this file's folder and the ones above it
+for %%D in ("%HERE%" "%HERE%\.." "%HERE%\..\.." "%HERE%\..\..\..") do call :consider "%%~fD"
 if %N% GTR 0 goto choose
 rem 2. the Oni that Windows has registered (the original installer: ...\Oni\uninstal.log)
 for %%K in ("HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Oni" "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Oni" "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Oni") do call :registered %%K
@@ -119,14 +119,14 @@ exit /b
 
 rem ---- subroutines ----
 
-rem An AE folder (Oni.exe, and AE's binkw32.dll: the Daodan DLL, over 1 MB) goes on the list once
+rem An Oni folder (Oni.exe, and AE\Oni.exe): its AE\ goes on the list once
 :consider
 if not exist "%~1\Oni.exe" exit /b
-if not exist "%~1\binkw32.dll" exit /b
-for %%F in ("%~1\binkw32.dll") do if %%~zF LSS 1000000 exit /b
-for /l %%I in (1,1,%N%) do call :same "%~f1" %%I && exit /b
+if not exist "%~1\AE\Oni.exe" exit /b
+for %%A in ("%~1\AE") do set "P=%%~fA"
+for /l %%I in (1,1,%N%) do call :same "%P%" %%I && exit /b
 set /a N+=1
-set "C%N%=%~f1"
+set "C%N%=%P%"
 exit /b
 
 :same
@@ -145,17 +145,15 @@ call :registered_dir "%V%"
 :registered_location
 set "V="
 for /f "tokens=2,*" %%A in ('reg query "%~1" /v InstallLocation 2^>nul ^| find /i "InstallLocation"') do set "V=%%B"
-if defined V call :consider "%V%\AE"
 if defined V call :consider "%V%"
 exit /b
 
 :registered_dir
-call :consider "%~dp1AE"
 call :consider "%~dp1."
 exit /b
 
 :drive
-for %%P in ("%1:\Oni\AE" "%1:\Games\Oni\AE" "%1:\Program Files (x86)\Oni\AE" "%1:\Program Files\Oni\AE") do call :consider "%%~P"
+for %%P in ("%1:\Oni" "%1:\Games\Oni" "%1:\Program Files (x86)\Oni" "%1:\Program Files\Oni") do call :consider "%%~P"
 exit /b
 
 :restore_bink

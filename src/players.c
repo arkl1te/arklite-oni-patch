@@ -584,6 +584,142 @@ static void emote_tick(int who, u32 word)
 	log_msg("players: player %d plays %s", who + 1, TMrInstance_GetInstanceName(anim));
 }
 
+/* ---- Busy: the chat, F2, F1 or the pause menu open ------------------------------------------- *
+ * (user request 2026-11-22) A player whose PC has the chat (commands too), the F2 menu, the F1
+ * screen or the pause menu open has PLAYERS_BUSY_FLAG in every record (net.c make_input), and their
+ * character plays an animation for it, the same tick on every PC:
+ *   - Konoko's base (konokocore: Konoko, the Furies): KONOKOwatch_idle, looking at her watch;
+ *   - Comguy's (Tankers, Ninjas, Thugs, TCTF lites): COMGUYtalk_radio;
+ *   - anything else: its own act animations ("act_" in the name, Standing to Standing, the plain
+ *     stance; strikercore's STRIKEact_*: give, no, shout, shrug, talk, yes), one after another at
+ *     random, each standing at the class's own height (idle_fits).
+ * Each class plays the one its own collection chain holds, so the feet stay on the ground (another
+ * body's animation sinks or floats). It starts only while the character stands still (a Stand or an
+ * Idle from Standing), blended in over BUSY_STITCH_IN frames (0x4eb340 with a stitch count: 0x4e41e0
+ * sets the animation, +0x1af8, and its frame, +0x1c88, at once), and is played again just before
+ * its last frame: watch_idle goes from WatchIdle to WatchIdle and, left to end, the game would follow
+ * it with watch_stop. Any key that moves or fights (record bits 21-40: forward to fire 3; the chat
+ * leaves only the mouse buttons) or the end of being busy blends it back into the class's plain
+ * stand over BUSY_STITCH_OUT frames, so the player acts at once; a hit, a jump or an emote that takes
+ * over ends it too. A random pick is a hash of the tick and the player (no game random numbers). */
+#define ACT_ANIMATION(a)        (*(u8 **)((a) + 0x1af8))
+#define ACT_ANIM_TYPE(a)        (*(u16 *)((a) + 0x1b00))
+#define ACT_ANIM_FRAME(a)       (*(u16 *)((a) + 0x1c88))
+#define TRAM_TO(a)              (*(u16 *)((a) + 0x160))
+#define TRAM_FRAMES(a)          (*(u16 *)((a) + 0x164))
+#define STATE_STANDING          7
+#define BUSY_STITCH_IN          10
+#define BUSY_STITCH_AGAIN       6       /* one act into the next (both start and end standing) */
+#define BUSY_STITCH_OUT         6
+#define BUSY_ACTS_MAX           16
+#define REC_GAME_LO             0xffe00000u   /* record bits 21-31: move, turn, jump, crouch, punch, kick, block */
+#define REC_GAME_HI             0x000001ffu   /* 32-40: walk, action, hypo, reload, swap, drop, fire 1-3 */
+
+static struct { u8 *anim; } g_busy[PL] TICK_STATE;   /* the busy animation each player's character plays (0: none) */
+
+static int name_is(u8 *a, const char *want)
+{
+	const char *n = TMrInstance_GetInstanceName(a);
+	int k = str_len(want);
+	return n && str_len(n) == k && str_ieq_n(n, want, k);
+}
+
+static int has_act(const char *n)
+{
+	for (; n && *n; n++)
+		if ((n[0] | 0x20) == 'a' && (n[1] | 0x20) == 'c' && (n[2] | 0x20) == 't' && n[3] == '_') return 1;
+	return 0;
+}
+
+/* The busy animations character c can play (see above), its chain child first; returns how many */
+static int busy_anims(u8 *c, u8 **out)
+{
+	static const char *const named[] = { "KONOKOwatch_idle", "COMGUYtalk_radio" };
+	int n = 0;
+
+	for (int k = 0; k < 2; k++)
+		for (u8 *trac = ONCC_ANIMATIONS(CHR_CLASS(c)); trac; trac = TRAC_PARENT(trac))
+			for (u32 i = 0; i < TRAC_COUNT(trac); i++) {
+				u8 *a = TRAC_ANIMATION(trac, i);
+				if (a && name_is(a, named[k])) { out[0] = a; return 1; }
+			}
+	for (u8 *trac = ONCC_ANIMATIONS(CHR_CLASS(c)); trac; trac = TRAC_PARENT(trac))
+		for (u32 i = 0; i < TRAC_COUNT(trac) && n < BUSY_ACTS_MAX; i++) {
+			u8 *a = TRAC_ANIMATION(trac, i);
+			int dup = 0;
+			if (!a || TRAM_FROM(a) != STATE_STANDING || TRAM_TO(a) != STATE_STANDING || TRAM_VARIENT(a) ||
+			    !has_act(TMrInstance_GetInstanceName(a)) || !idle_fits(c, a)) continue;
+			for (int j = 0; j < n; j++) dup |= out[j] == a;
+			if (!dup) out[n++] = a;
+		}
+	return n;
+}
+
+/* The character's own plain stance: the first plain Stand from Standing in its chain */
+static u8 *plain_stand(u8 *c)
+{
+	for (u8 *trac = ONCC_ANIMATIONS(CHR_CLASS(c)); trac; trac = TRAC_PARENT(trac))
+		for (u32 i = 0; i < TRAC_COUNT(trac); i++) {
+			u8 *a = TRAC_ANIMATION(trac, i);
+			if (a && TRAM_TYPE(a) == ANIM_STAND && TRAM_FROM(a) == STATE_STANDING && !TRAM_VARIENT(a)) return a;
+		}
+	return 0;
+}
+
+static u32 busy_hash(u32 k)
+{
+	k *= 0x9e3779b1u;
+	k ^= k >> 15;
+	k *= 0x85ebca77u;
+	return k ^ k >> 13;
+}
+
+/* In the tick, after the record's emote: player who's busy animation starts, goes on or ends */
+static void busy_tick(int who, const u32 *rec)
+{
+	u8 *gs = ONgGameState, *c, *act, *cur, *list[BUSY_ACTS_MAX], *a;
+	int busy = (rec[11] & PLAYERS_BUSY_FLAG) != 0, acting = (rec[0] & REC_GAME_LO) || (rec[1] & REC_GAME_HI), n, again;
+
+	if (!gs || who < 0 || who >= PL) return;
+	c = player_char(who);
+	if (!c || (CHR_FLAGS(c) & (CHR_DEAD | CHR_NOINPUT))) {
+		g_busy[who].anim = 0;
+		return;
+	}
+	if (!busy && !g_busy[who].anim) return;   /* (the usual tick: nothing to do) */
+	if (!(act = ONrForceActiveCharacter(c))) return;
+	cur = ACT_ANIMATION(act);
+	if (g_busy[who].anim && cur != g_busy[who].anim) g_busy[who].anim = 0;   /* something else took over */
+	if (g_busy[who].anim && (!busy || acting)) {   /* back to standing at once */
+		u8 *stand = plain_stand(c);
+		g_busy[who].anim = 0;
+		if (!stand) return;
+		ONrCharacter_SetAnimation_External(c, ACT_FROM_STATE(act), stand, BUSY_STITCH_OUT);
+		ACT_LOCK_FRAMES(act) = 0;
+		return;
+	}
+	if (!busy || acting) return;
+	again = g_busy[who].anim != 0;
+	if (again ? ACT_ANIM_FRAME(act) + 2 < TRAM_FRAMES(cur)   /* playing: until just before its end */
+	          : ACT_FROM_STATE(act) != STATE_STANDING || (ACT_ANIM_TYPE(act) != ANIM_STAND && ACT_ANIM_TYPE(act) != ANIM_IDLE))
+		return;
+	if (!(n = busy_anims(c, list))) return;
+	a = list[0];
+	if (n > 1) {   /* a random act, never the one that just played */
+		u32 k = busy_hash(GS_TICK(gs) * 8 + (u32)who) % (u32)n;
+		if (list[k] == cur) k = (k + 1) % (u32)n;
+		a = list[k];
+	}
+	/* the same loop again exactly where it began; another act or a start blended in */
+	ONrCharacter_SetAnimation_External(c, ACT_FROM_STATE(act), a,
+	                                   again && a == cur ? (TRAM_FROM(a) == TRAM_TO(a) && TRAM_FROM(a) != STATE_STANDING ? -1 : BUSY_STITCH_AGAIN)
+	                                                     : again ? BUSY_STITCH_AGAIN : BUSY_STITCH_IN);
+	CHR_FLAGS(c) |= CHR_CHRANIMATE;
+	ACT_LOCK_FRAMES(act) = 0;
+	g_busy[who].anim = a;
+	if (!again) log_msg("players: player %d is busy: %s", who + 1, TMrInstance_GetInstanceName(a));
+}
+
 static void spectate_tick(int who, u32 word);
 
 /* The Daodan mutator (mp_rules.c): when a player's Daodan power (super amount +0x1668 over 0: the
@@ -629,6 +765,7 @@ static void note_choice(int who, const u32 *rec)
 	g_noted[who] = 1;
 	daodan_log(who);
 	emote_tick(who, rec[11]);
+	busy_tick(who, rec);
 }
 
 static void present_tick(u32 present);

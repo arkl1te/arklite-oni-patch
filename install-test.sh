@@ -4,9 +4,9 @@
 #
 #   ./install-test.sh [path/to/Oni/AE]      (or set ONI_AE_DIR)
 #
-# Without a path it looks for Oni's AE folder: this file's own folder and the folders around it (the
-# zip extracted into AE or next to it), then the Wine prefixes in your home folder. More than one: it
-# asks which. An AE folder has Oni.exe and AE's binkw32.dll (the Daodan DLL, over 1 MB).
+# Without a path it looks for Oni's AE folder: around this file's own folder (the zip extracted into
+# AE, into Oni or a folder in either), then in the Wine prefixes in your home folder. More than one: it asks
+# which. AE is always Oni/AE: an Oni folder with Oni.exe whose AE/ subfolder has Oni.exe too.
 #
 # The release isn't touched:
 #   AE/arklite-test/Arklite.dll   this test build
@@ -25,21 +25,18 @@ MARKER="Arklite.dll not found"   # a string only Arklite's loader contains
 
 die() { echo "error: $*" >&2; echo "The test build was not installed." >&2; exit 1; }
 is_loader() { [ -L "$1" ] || { [ -f "$1" ] && grep -aqF "$MARKER" "$1"; }; }
-# An AE folder: Oni.exe and AE's binkw32.dll (the Daodan DLL; Oni/ has the plain Bink one, 280 KB)
-is_ae() { [ -f "$1/Oni.exe" ] && [ -f "$1/binkw32.dll" ] && [ "$(wc -c < "$1/binkw32.dll")" -ge 1000000 ]; }
-candidates() {
+# An Oni folder (Oni.exe, and AE/Oni.exe): print its AE/
+oni_ae() { [ -f "$1/Oni.exe" ] && [ -f "$1/AE/Oni.exe" ] && (cd "$1/AE" && pwd -P); return 0; }
+candidates() {   # this file's folder and the ones above it
 	local c
-	for c in "$HERE" "$HERE/AE" "$HERE/.." "$HERE/../AE" "$HERE/../.." "$HERE/../../AE"; do
-		is_ae "$c" && (cd "$c" && pwd -P)
-	done
-	return 0
+	for c in "$HERE" "$HERE/.." "$HERE/../.." "$HERE/../../.."; do oni_ae "$c"; done
 }
 installed() {   # every Wine prefix in the home folder (its drive_c), a few folders deep
 	local d c
 	while IFS= read -r d; do
-		for c in "$d"/*/Oni/AE "$d"/*/*/Oni/AE "$d"/Oni/AE; do is_ae "$c" && (cd "$c" && pwd -P); done
+		for c in "$d"/*/Oni "$d"/*/*/Oni "$d"/Oni; do oni_ae "$c"; done
 	done < <(find "$HOME" -maxdepth 6 -type d -name drive_c -prune 2>/dev/null)
-	for c in "$HOME"/Games/Oni/AE "$HOME"/Oni/AE; do is_ae "$c" && (cd "$c" && pwd -P); done
+	for c in "$HOME"/Games/Oni "$HOME"/Oni; do oni_ae "$c"; done
 	return 0
 }
 pick() {   # the only one, or the one chosen

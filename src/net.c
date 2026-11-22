@@ -7459,6 +7459,12 @@ static void take_record(const u32 *rec)
 
 static int me_watching(void);   /* "Watching", below */
 
+/* PLAYERS_BUSY_FLAG while this PC has the chat, F2, F1 or the pause menu open (players.c "Busy") */
+static u32 busy_word(void)
+{
+	return !g_dedicated && status_local() != STATUS_NONE ? PLAYERS_BUSY_FLAG : 0;
+}
+
 static void make_input(void)
 {
 	u32 *in = g_in[g_slot][g_gen % RING];
@@ -7478,8 +7484,8 @@ static void make_input(void)
 	 * record (the last one, buttons held, no mouse) is always right and a watcher never makes
 	 * them roll back */
 	if (me_watching()) memset(in, 0, 11 * 4);
-	/* the F2 choice, a chat emote and whether this PC's player watches (players.c) */
-	in[11] = char_menu_record_word() | players_emote_take() | players_spectate_word();
+	/* the F2 choice, a chat emote, whether this PC's player watches and whether it's busy (players.c) */
+	in[11] = char_menu_record_word() | players_emote_take() | players_spectate_word() | busy_word();
 	if (g_mode == NET_HOST) {             /* and who has a character (players.c, "Joining and leaving") */
 		u32 present = 1;
 		for (int p = 1; p < PLS; p++)   /* (players 1..4: the bits word 11 has; spectators never have a character) */
@@ -7760,7 +7766,7 @@ static u32 lobby_frame(u32 count, void *actions, u32 *ticks_run, u32 now)
 	/* alone: this PC's player plays, the others stand (a joiner's is player 2 here) */
 	if (g_mode == NET_HOST) {
 		players_net_frame(0, 0);
-		if ((count & 0xffff) && actions) ((u32 *)actions)[11] |= players_emote_take();   /* Konoko's first record */
+		if ((count & 0xffff) && actions) ((u32 *)actions)[11] |= players_emote_take() | busy_word();   /* Konoko's first record */
 		err = ONrGameState_Update(count, actions, ticks_run);
 	} else {
 		wanted = GS_SERVER_TIME(gs) - GS_TICK(gs);
@@ -7777,7 +7783,7 @@ static u32 lobby_frame(u32 count, void *actions, u32 *ticks_run, u32 now)
 				f[7] = f[8] = f[9] = f[10] = 0;
 			}
 			if (live_menu_open() || char_menu_open() || fx_menu_open()) memset(f, 0, 0x30);
-			f[11] = char_menu_record_word() | (k == 0 ? players_emote_take() : 0);
+			f[11] = char_menu_record_word() | (k == 0 ? players_emote_take() : 0) | busy_word();
 		}
 		GS_SYNC_BEHIND(gs) = 0;
 		players_net_frame(g_frames, n);
