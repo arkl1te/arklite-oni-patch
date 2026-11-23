@@ -103,7 +103,7 @@ Display tab; **Reset All** puts every default back. The rest is only in the file
 | `[host]` | `listed` | 1 | 0: your game stays off the server list (players who know your address still get introduced) |
 | | `delay` | 0 | 0: no input delay; the other players' input is predicted and the game corrects itself when the real one arrives (rollback). 1 or more: the input delay in ticks (1/60 s each), and the game waits for the other players' input instead. The host's value is used on every PC |
 | `[host]` | `name` | New Oni multiplayer game | The server's name in other players' Join list (the Host dialog saves it) |
-| | `max_players` | 4 | The Host dialog's last value: players 2 to 4 (3 spectators can join on top, a full server too). Matches of 3 or 4 players are untested |
+| | `max_players` | 4 | The Host dialog's last value: players 2 to 4 (3 spectators can join on top, a full server too) |
 | | `time_limit` | 10 | Minutes a match lasts; 0: no time limit (the Host dialog saves it) |
 | | `score_limit` | 20 | Points that win a match; 0: no score limit. Below 0, e.g. -5: the first player whose score goes down to it wins, by suicides (the Host dialog saves it) |
 | | `mutant_muro` | 0 | The Mutant Muro mutator: 1, players may pick Mutant Muro in the character menu (F2); 0, he's left out. The Host page's Mutators save it, and joiners get the host's |
@@ -225,7 +225,7 @@ of the game: everyone sees the same animation at the same moment.
 | `/ip` | Your internet address and port, as the internet sees your game (for a host behind a shared address, see `/punch`) |
 | `/punch 1.2.3.4:5678` | Host: lets in a player from outside your network when they can't reach you. They tell you their address (shown under "Connecting to the host..." or by their `/ip`); your game knocks toward it for 2 minutes |
 | `/bug what happened` | Sends the developer this moment: what Oni drew on your screen, your words, every player's ping, the Lag-o-meter's last 128 frames and input packets, and the game's recording so far (with the log and the machine and setup dump, see "Problem reports"). Eight a game. With `[reports] send=0` it's only saved in `AE/logs` |
-| `/lagometer`, `/lag` | The Lag-o-meter, after Quake 3's: the upper graph is one bar a frame (blue up: how many ticks the game runs ahead of every player's known input, yellow past 6; red down: a rollback and its depth; gray: a frame that waited for inputs), the lower one a bar per input packet (how many ticks late it came: green up to 2, yellow up to 6, red past that), with each player's ping and the rollbacks a second above. On again at the next start: `[hud] lagometer=1` |
+| `/lagometer`, `/lag` | The Lag-o-meter, after Quake 3's: the upper graph is one bar a frame (blue up: how many ticks the game runs ahead of every player's known input, yellow past 6; red down: a rollback and its depth; gray: a frame that waited for inputs), the lower one a bar per input packet (how many ticks late it came: green up to 2, yellow past that; red the whole height: a packet lost on the way), with each player's ping, the rollbacks a second and the input packets lost in the last 10 seconds above. On again at the next start: `[hud] lagometer=1` |
 | `/spectate` | Watch instead of playing: you fly the camera (move and look as usual, jump: up, crouch: down, walk: slow), a click follows the next player (the health and weapon rings show only while you follow one). A joiner moves to a spectator's place, a few seconds of loading: their place is free for someone else, and no one's game waits for their PC any more. The host watches in place |
 | `/join` | Play again after `/spectate`, or after joining with Spectate: a few seconds of loading, when a player's place is free (else you keep watching). Your score starts from 0 |
 | `/players` | Everyone in the game with their number: the host gives each internet address a number, from 1, in the order players first come, and keeps it while it hosts (a listen host is 1). Players on one PC or behind one router share it |
@@ -580,7 +580,7 @@ On a **multiplayer map** (two or more IsPlayer characters, see below), also:
 Every character with the IsPlayer flag is a spawn point. The first one is Konoko, the next ones
 are players 2, 3 and 4 when a network match has that many players (on one PC: Konoko and
 player 2); the rest aren't spawned, they only mark more spawn points. A map takes as many
-players as it has spawn points (at most 4), so a 4-player map needs at least four. Matches of 3 or 4 players are untested. Each player starts at a random spawn point and respawns at one that no other living
+players as it has spawn points (at most 4), so a 4-player map needs at least four. Each player starts at a random spawn point and respawns at one that no other living
 player is near (the farthest one if every point has someone close). The pick is the same on
 every PC and in every replay. A spawn point gives the position and the facing; the class, team
 and weapon come from the player's own placement, and every player starts with 125 health.
@@ -636,8 +636,7 @@ of one game.
 
 ## Network test
 
-Two to four PCs (or Oni windows on one PC) play the same multiplayer map. **Only two-player
-matches have been tested; 3 and 4 players are untested.** The host plays Konoko, the joiners play
+Two to four PCs (or Oni windows on one PC) play the same multiplayer map. The host plays Konoko, the joiners play
 players 2, 3 and 4 (the next IsPlayer characters) in the order they joined, and only inputs travel
 between them. Each joiner talks only to the host, which passes every player's input on to the
 others, so only the host needs an open port. A game takes up to the host's **Max players**, and no

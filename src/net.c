@@ -172,7 +172,8 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           27   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync") */
+#define PROTO           28   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+                                 28: and a sequence number with the receiver's counts ("Lost input packets") */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -373,6 +374,8 @@ typedef struct {
 	u32 rs_gen;            /* the sender's resyncs this session: its hash is of that timeline ("Resync") */
 	u32 rs_tick, rs_secs;  /* host: its last resync's checkpoint tick, and how many seconds it went back */
 	u32 rs_floor;          /* host: checkpoints before this tick are kept for the next resync (0: none) */
+	u32 seq;               /* the sender's PKT_INPUTs to this receiver, counted from 1 ("Lost input packets", protocol 28) */
+	u32 rx_got, rx_lost;   /* the sender's count of the receiver's PKT_INPUTs this level: came, lost on the way */
 	u32 sum;               /* input_sum: the packet's bytes after the header, this field left out ("Damaged input packets") */
 } PktInput;
 typedef struct {
@@ -529,6 +532,11 @@ typedef struct {
 	u32 ack[NPL];          /* it has player p's inputs for ticks < ack[p] */
 	int adv, adv_known;    /* time sync: its ticks past its inputs of our player, as it sent */
 	u32 stamp, stamp_at;   /* its newest PktInput stamp, and when it came */
+	u32 out_seq;           /* the PKT_INPUTs sent it (PktInput.seq; never reset: its PC follows any jump) */
+	u32 in_hi, in_win;     /* its newest PktInput.seq, and which of the 32 before it came (bit n: in_hi - n) */
+	u32 in_got, in_lost;   /* its PKT_INPUTs this level: came, lost on the way (gaps in seq; a late one fills its gap) */
+	u32 their_got, their_lost;   /* ours to it this level, as its PC counts them (PktInput.rx_got/rx_lost) */
+	u32 log_got, log_lost, log_tgot, log_tlost;   /* those four at the last 30 s log line */
 	int ping;              /* ms, the last round trip (-1: not known) */
 	u32 ping_sum, ping_n, ping_max;   /* round trips since the last 30 s log line */
 	u32 last_lobby, last_end;
@@ -2388,6 +2396,9 @@ static void send_inputs(int l)
 			p->nstreams++;
 		}
 	}
+	p->seq = ++k->out_seq;
+	p->rx_got = k->in_got;
+	p->rx_lost = k->in_lost;
 	p->sum = input_sum(p, (u32)(out - buf));
 	send_link(l, buf, (u32)(out - buf));
 	k->sent_sig = sig_for(l);
@@ -2812,19 +2823,97 @@ static void add_players(u32 n, const u32 *base)
 	g_nplayers = n;
 }
 
+/* Lost input packets (protocol 28, roadmap step 1 D, 2026-11-23). A lost PKT_INPUT was invisible: the next one
+ * resends every input not acknowledged, so a loss only showed as a late input. Each PKT_INPUT now carries the
+ * sender's count of them to that receiver (seq, per link and direction), and the receiver counts the gaps:
+ * in_lost. A packet that comes after a later one fills its gap again (reordered, not lost); one more than 32
+ * behind, or a duplicate past that window, can't be told apart and counts as come. A jump of more than 1000 either
+ * way starts the count again without a loss (the other PC is new on this link, or a long silence). A damaged
+ * packet (dropped before this) counts as lost. Each PKT_INPUT also carries what its sender counted of the
+ * receiver's packets (rx_got, rx_lost), so each PC knows its loss both ways: in the 30 s log line and at the
+ * level's end (loss_text), and in the lag-o-meter's red bars (lagometer_link). On the host each joiner is one link; a joiner
+ * gets every player's inputs through the host, so its one link is the host's. Returns the packets newly lost. */
+static u32 seq_note(Link *k, u32 seq)
+{
+	u32 d;
+	if (!seq) return 0;
+	if (!k->in_hi || seq - k->in_hi + 1000 > 2000) {   /* (seq within 1000 of in_hi either way, or not) */
+		k->in_hi = seq;
+		k->in_win = 1;
+		k->in_got++;
+		return 0;
+	}
+	if ((int)(seq - k->in_hi) > 0) {
+		d = seq - k->in_hi;
+		k->in_win = d >= 32 ? 1 : k->in_win << d | 1;
+		k->in_hi = seq;
+		k->in_got++;
+		k->in_lost += d - 1;
+		return d - 1;
+	}
+	d = k->in_hi - seq;
+	if (d < 32) {
+		if (k->in_win >> d & 1) return 0;   /* a duplicate */
+		k->in_win |= 1u << d;
+	}
+	k->in_got++;   /* late: it was counted lost */
+	if (k->in_lost) k->in_lost--;
+	return 0;
+}
+
+/* "Lost input packets": each link's PKT_INPUTs lost each way, since the last call (since: 1) or the level's start
+ * (0). The other PC's counts start again at its own level start, which can come after ours: then all of them. */
+static void loss_text(char *out, u32 size, int since)
+{
+	out[0] = 0;
+	for (int l = 0; l < NPL; l++) {
+		Link *k = &g_link[l];
+		char one[112];
+		u32 g = k->in_got, n = k->in_lost, tg = k->their_got, tl = k->their_lost;
+		if (!live(l) || (!g && !n && !tg && !tl)) continue;
+		if (since) {
+			g = g >= k->log_got ? g - k->log_got : g;
+			n = n >= k->log_lost ? n - k->log_lost : 0;   /* (a late packet takes a loss back) */
+			tg = tg >= k->log_tgot ? tg - k->log_tgot : tg;
+			tl = tl >= k->log_tlost ? tl - k->log_tlost : tl;
+			k->log_got = k->in_got;
+			k->log_lost = k->in_lost;
+			k->log_tgot = k->their_got;
+			k->log_tlost = k->their_lost;
+		}
+		fmt(one, "%splayer %d: %u of %u from it, %u of %u to it", out[0] ? "; " : "", g_mode == NET_HOST ? l + 1 : 1,
+		    n, g + n, tl, tg + tl);
+		if (str_len(out) + str_len(one) < size) str_cpy(out + str_len(out), size - str_len(out), one);
+	}
+}
+
+/* A PKT_INPUT came: 0 if it's damaged (dropped). Counted as come in any state ("Lost input packets": one that
+ * comes while this PC isn't running the match yet, or any more, isn't taken, but it isn't lost either) */
+static int input_arrived(int l, const PktInput *p, u32 size)
+{
+	Link *k = &g_link[l];
+	u32 lost;
+	if (size < sizeof *p || p->nstreams > 2 * NPL) return 0;   /* (send_inputs: two streams a player at most) */
+	if (input_sum(p, size) != p->sum) {   /* "Damaged input packets" */
+		if (g_bad_input_packets++ < 8)
+			log_msg("net: a damaged input packet from %s (player %d, %u bytes, its sum %08x, its bytes' %08x): dropped, the next one "
+			        "resends its inputs", g_mode == NET_HOST ? mp_name(l) : "the host", l + 1, size, p->sum, input_sum(p, size));
+		return 0;
+	}
+	lost = seq_note(k, p->seq);
+	k->their_got = p->rx_got;
+	k->their_lost = p->rx_lost;
+	if (g_rb_started) lagometer_link(lost);
+	return 1;
+}
+
 static void on_input(int l, const PktInput *p, u32 size)
 {
 	Link *k = &g_link[l];
 	const u8 *data = (const u8 *)(p + 1), *end = (const u8 *)p + size;
 	u32 now = GetTickCount();
 
-	if (size < sizeof *p || p->nstreams > 2 * NPL) return;   /* (send_inputs: two streams a player at most) */
-	if (input_sum(p, size) != p->sum) {   /* "Damaged input packets" */
-		if (g_bad_input_packets++ < 8)
-			log_msg("net: a damaged input packet from %s (player %d, %u bytes, its sum %08x, its bytes' %08x): dropped, the next one "
-			        "resends its inputs", g_mode == NET_HOST ? mp_name(l) : "the host", l + 1, size, p->sum, input_sum(p, size));
-		return;
-	}
+	if (!input_arrived(l, p, size)) return;
 	for (int q = 0; q < NPL && q < (int)g_nplayers; q++) {
 		if (p->ack[q] > k->ack[q] && p->ack[q] <= have_of(q)) k->ack[q] = p->ack[q];
 		if (g_mode == NET_HOST && p->ack[q] >= g_base[q]) k->knows |= 1u << q;
@@ -6759,6 +6848,8 @@ static void receive(void)
 			g_link[l].last_recv = GetTickCount();
 			if (!g_ninputs_recv++) log_msg("net: first input from %s", g_mode == NET_HOST ? "a joiner" : "the host");
 			on_input(l, (const PktInput *)buf, n);
+		} else if (h->type == PKT_INPUT) {
+			input_arrived(l, (const PktInput *)buf, (u32)n);   /* (not taken in this state, but not lost: "Lost input packets") */
 		} else if (h->type == PKT_NAME && g_mode == NET_HOST && (u32)n >= sizeof(PktName)) {
 			const PktName *p = (const PktName *)buf;
 			char name[MP_NAME_MAX];
@@ -6923,6 +7014,8 @@ static void session_begin(u32 level)
 		memset(k->checked, 0, sizeof k->checked);
 		k->adv = k->adv_known = 0;
 		k->stamp = k->stamp_at = k->ping_sum = k->ping_n = k->ping_max = 0;
+		k->in_got = k->in_lost = k->their_got = k->their_lost = 0;   /* ("Lost input packets": this level's; in_hi stays) */
+		k->log_got = k->log_lost = k->log_tgot = k->log_tlost = 0;
 		k->ping = -1;
 		k->sent_sig = 0;
 		k->arrived = k->ready = k->end_ready = 0;
@@ -7511,10 +7604,14 @@ static void session_end(const char *why)
 		        checks_bad ? " (see Arklite-rollbackcheck in logs)" : "", lockstep_sounds_moved());
 		g_rb_started = 0;
 	}
-	if (g_state == S_RUN || g_state == S_LOST || g_state == S_OVER)
+	if (g_state == S_RUN || g_state == S_LOST || g_state == S_OVER) {
+		char lost[800];
 		log_msg("net: level %d ended (%s) after %d ticks (%d s); state hashes: %d compared, %d differed%s; %u damaged input "
 		        "packet(s) dropped", g_level, why, g_ticks, g_ticks / 60, g_checks, g_bad_checks,
 		        g_bad_checks ? ", see DESYNC above" : "", g_bad_input_packets);
+		loss_text(lost, sizeof lost, 0);
+		if (lost[0]) log_msg("net: input packets lost this level: %s", lost);
+	}
 	else if (g_state == S_WAIT)
 		log_msg("net: level %d ended (%s) before the match started", g_level, why);
 	lockstep_fpu_watch(0);
@@ -8554,8 +8651,10 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 	hist_append();   /* every PC: the host's history for joiners, everyone's recording */
 	send_inputs_due(now);
 	if (now - g_last_stall_log >= STALL_LOG_MS) {
-		char pings[200];
+		char pings[200], lost[800];
 		ping_log(pings, sizeof pings);
+		loss_text(lost, sizeof lost, 1);
+		if (lost[0]) log_msg("net: input packets lost in the last %d s: %s", STALL_LOG_MS / 1000, lost);
 		if (g_stall_frames)
 			log_msg("net: in the last %d s, %d frames waited for the %s' inputs (%d ticks in all)",
 			        STALL_LOG_MS / 1000, g_stall_frames, others(), g_stall_ticks);

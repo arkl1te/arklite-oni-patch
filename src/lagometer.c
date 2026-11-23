@@ -13,9 +13,11 @@
  * Lower graph, one sample per input stream that came in (Q3's snapshot graph):
  *   - its height: how many ticks late it came (this PC had already run that far on a guess; a
  *     rollback follows when the guess was wrong), or early (a thin bar): green up to 2 ticks late
- *     (any ping over a tick), yellow up to 6, red past that.
- * The numbers: each other player's ping, and over the last second the rollbacks, the ticks run
- * again and the frames that waited. */
+ *     (any ping over a tick), yellow past that;
+ *   - red the whole height: an input packet lost on the way (net.c "Lost input packets"; Q3's
+ *     dropped snapshot), one bar each, up to 8 at once.
+ * The numbers: each other player's ping, over the last second the rollbacks, the ticks run again
+ * and the frames that waited, and over the last 10 seconds the input packets lost. */
 #include "arklite.h"
 
 void *memset(void *, int, unsigned);
@@ -24,6 +26,8 @@ __declspec(dllimport) u32 WINAPI GetTickCount(void);
 #define SAMPLES   128
 #define FRAME_MAX 10      /* ticks: the upper graph's half height */
 #define PKT_MAX   12      /* ticks: the lower graph's height */
+#define LOST      (-128)  /* g_pkt's late for a lost packet */
+#define LOSS_SECS 10
 
 static struct { u8 ran, ahead, depth, waited; } g_frame[SAMPLES];
 static struct { signed char late; } g_pkt[SAMPLES];
@@ -34,6 +38,8 @@ enum { T_BLACK, T_BLUE, T_YELLOW, T_RED, T_GRAY, T_GREEN, T_WHITE };
 
 /* the last second's counts */
 static u32 g_sec_at, g_sec_rb, g_sec_rerun, g_sec_wait, g_show_rb, g_show_rerun, g_show_wait;
+/* input packets come and lost, by second, the last LOSS_SECS (g_loss_i: the second being counted) */
+static u32 g_got[LOSS_SECS], g_lost[LOSS_SECS], g_loss_i;
 
 static void load(void)
 {
@@ -69,6 +75,8 @@ static void second(void)
 		g_show_wait = g_sec_wait;
 		g_sec_rb = g_sec_rerun = g_sec_wait = 0;
 		g_sec_at = now;
+		g_loss_i = (g_loss_i + 1) % LOSS_SECS;
+		g_got[g_loss_i] = g_lost[g_loss_i] = 0;
 	}
 }
 
@@ -92,6 +100,23 @@ void lagometer_packet(int player, int late)
 	u32 i = g_pi++ % SAMPLES;
 	(void)player;
 	g_pkt[i].late = (signed char)(late > 127 ? 127 : late < -127 ? -127 : late);
+}
+
+/* net.c, an input packet from another PC came: lost, the packets lost on the way before it */
+void lagometer_link(u32 lost)
+{
+	second();
+	g_got[g_loss_i]++;
+	g_lost[g_loss_i] += lost;
+	for (u32 n = 0; n < lost && n < 8; n++) g_pkt[g_pi++ % SAMPLES].late = LOST;
+}
+
+/* the last LOSS_SECS seconds' lost input packets, in tenths of a percent */
+static u32 loss_permille(void)
+{
+	u32 got = 0, lost = 0;
+	for (int i = 0; i < LOSS_SECS; i++) got += g_got[i], lost += g_lost[i];
+	return got + lost ? lost * 1000 / (got + lost) : 0;
 }
 
 static void bar(int tex, int x, int y, int w, int h, u32 alpha)
@@ -152,18 +177,24 @@ void lagometer_draw(int width, int height)
 			int x = x0 + (int)k * px, late, h;
 			if (g_pi < SAMPLES && i >= g_pi) continue;
 			late = g_pkt[i].late;
-			if (late <= 0) {
+			if (late == LOST) {
+				bar(T_RED, x, base - PKT_MAX * scale_p, px, PKT_MAX * scale_p, 230);
+			} else if (late <= 0) {
 				bar(T_GREEN, x, base - px, px, px, 230);   /* early: a thin bar */
 			} else {
 				h = late > PKT_MAX ? PKT_MAX : late;
-				bar(late > 6 ? T_RED : late > 2 ? T_YELLOW : T_GREEN, x, base - h * scale_p, px, h * scale_p, 230);
+				bar(late > 2 ? T_YELLOW : T_GREEN, x, base - h * scale_p, px, h * scale_p, 230);
 			}
 		}
 	}
 	/* numbers */
 	net_ping_text(line, sizeof line);
 	mp_hud_text_plain(line, x0 + w, y0 - mp_hud_line_height() * 2 - px * 2, MP_RIGHT, 0xffe0e0e0u);
-	fmt(line, "rollbacks %u/s, %u ticks again; waited %u frames", g_show_rb, g_show_rerun, g_show_wait);
+	{
+		u32 pm = loss_permille();
+		fmt(line, "rollbacks %u/s, %u ticks again; waited %u frames; lost %u.%u%%", g_show_rb, g_show_rerun, g_show_wait,
+		    pm / 10, pm % 10);
+	}
 	mp_hud_text_plain(line, x0 + w, y0 - mp_hud_line_height() - px * 2, MP_RIGHT, 0xffe0e0e0u);
 }
 
@@ -174,7 +205,8 @@ void lagometer_note(char *out, u32 size)
 	char one[160];   /* (fmt writes up to the whole line: the first one is ~70 characters) */
 	out[0] = 0;
 #define ADD(s_) do { u32 l_ = str_len(s_); if (n + l_ + 1 < size) { str_cpy(out + n, size - n, s_); n += l_; } } while (0)
-	fmt(one, "last second: %u rollbacks, %u ticks again, %u frames waited", g_show_rb, g_show_rerun, g_show_wait);
+	fmt(one, "last second: %u rollbacks, %u ticks again, %u frames waited; input packets lost in the last %u s: %u.%u%%",
+	    g_show_rb, g_show_rerun, g_show_wait, LOSS_SECS, loss_permille() / 10, loss_permille() % 10);
 	ADD(one);
 	ADD("\r\nframes (ticks run/ahead of every input/rollback depth/waited), oldest first:\r\n");
 	for (u32 k = 0; k < SAMPLES; k++) {
@@ -183,11 +215,12 @@ void lagometer_note(char *out, u32 size)
 		fmt(one, "%u/%u/%u/%u ", g_frame[i].ran, g_frame[i].ahead, g_frame[i].depth, g_frame[i].waited);
 		ADD(one);
 	}
-	ADD("\r\ninput packets (ticks late, negative: early), oldest first:\r\n");
+	ADD("\r\ninput packets (ticks late, negative: early; L: lost), oldest first:\r\n");
 	for (u32 k = 0; k < SAMPLES; k++) {
 		u32 i = (g_pi + k) % SAMPLES;
 		if (g_pi < SAMPLES && i >= g_pi) continue;
-		fmt(one, "%d ", (int)g_pkt[i].late);
+		if (g_pkt[i].late == LOST) fmt(one, "L ");
+		else fmt(one, "%d ", (int)g_pkt[i].late);
 		ADD(one);
 	}
 #undef ADD

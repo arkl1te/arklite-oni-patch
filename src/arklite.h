@@ -1063,6 +1063,7 @@ int  lagometer_on(void);               /* lagometer.c: the Lag-o-meter ([hud] la
 void lagometer_toggle(void);
 void lagometer_frame(u32 ran, u32 guessed, u32 depth, int waited);   /* net.c, every rolling frame */
 void lagometer_packet(int player, int late);                        /* net.c, an input stream came in */
+void lagometer_link(u32 lost);   /* net.c, an input packet came in: the packets lost before it ("Lost input packets") */
 void lagometer_draw(int width, int height);                         /* mp_hud.c */
 void net_ping_text(char *out, u32 size);   /* net.c: each other player's ping, for the Lag-o-meter */
 const char *bug_report(const char *text);   /* bug.c: /bug <text>; returns what the chat says */
