@@ -718,7 +718,7 @@ static struct { Canon keys; char name[64]; } g_diary[DIARY_MAX];
 static int g_ndiary;
 static u32 g_diary_level = 0xffffffffu, g_diary_pages;
 
-/* Oni's text (Windows-1252) in Arklite's (text.c: ASCII, the rest in two bytes) */
+/* Oni's text (its font's code page, big_font_unicode) in Arklite's (text.c: ASCII, the rest in two bytes) */
 static void from_oni_text(char *d, int size, const char *s)
 {
 	int n = 0;
@@ -1192,6 +1192,7 @@ static int help(void)
 		"/callvote map Name\tvote to change the map (its folder or its name)",
 		"/callvote kick Who [why]\tvote to kick a player (name or number from /players)",
 		"/callvote restart\tvote to restart from a warm-up: everyone reloads, back in sync",
+		"/callvote resync\tout of sync: vote to go back to the last checkpoint everyone had in sync",
 		"/yes, /no\tanswer the vote (or Y / N, or the F1 Scoreboard)",
 		"/ip\tyour internet address, for a host outside your network",
 		"/punch address\thost: let in a player outside whose host can't be reached (they tell you their /ip)",
@@ -1238,12 +1239,12 @@ static int players_list(void)
 	return n + 1;
 }
 
-/* /callvote map Name, /callvote kick Who [why], /callvote restart: the host runs it (net.c "Votes"), and says it to everyone */
+/* /callvote map Name, /callvote kick Who [why], /callvote restart, /callvote resync: the host runs it (net.c "Votes"), and says it to everyone */
 static void vote(const char *args)
 {
 	const char *err;
 	if (!*args) {
-		info("Usage: /callvote map Name, /callvote kick Who [why] (Who: a name, or a number from /players), or /callvote restart", 0, INFO);
+		info("Usage: /callvote map Name, /callvote kick Who [why] (Who: a name, or a number from /players), /callvote restart, or /callvote resync", 0, INFO);
 		return;
 	}
 	if ((err = net_vote_call(args))) info(err, 0, INFO);

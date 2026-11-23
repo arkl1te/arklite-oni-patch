@@ -172,7 +172,7 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           26   /* 26: input packets carry a check sum ("Damaged input packets") */
+#define PROTO           27   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync") */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -370,6 +370,9 @@ typedef struct {
 	u32 absent;            /* host: players nobody plays (yet): no character, the host makes their inputs */
 	u32 nstreams;
 	u32 oos;               /* host: the players out of sync with it this session ("Every PC is told of a desync") */
+	u32 rs_gen;            /* the sender's resyncs this session: its hash is of that timeline ("Resync") */
+	u32 rs_tick, rs_secs;  /* host: its last resync's checkpoint tick, and how many seconds it went back */
+	u32 rs_floor;          /* host: checkpoints before this tick are kept for the next resync (0: none) */
 	u32 sum;               /* input_sum: the packet's bytes after the header, this field left out ("Damaged input packets") */
 } PktInput;
 typedef struct {
@@ -532,7 +535,7 @@ typedef struct {
 	u32 last_names, names_at;   /* host: g_names_serial last sent, and when */
 	u8 status_sent[NPL];        /* host: the statuses last sent it (send_status), and when */
 	u32 status_at;
-	struct { u32 tick, hash; } theirs[HASH_SLOTS];
+	struct { u32 tick, hash, gen; } theirs[HASH_SLOTS];   /* (gen: the resyncs it had made, "Resync") */
 	u32 checked[HASH_SLOTS];          /* the tick each slot was last compared at */
 	struct { u32 seq, at, from, to; char text[CHAT_MAX]; } chat_out[CHAT_QUEUE];
 	u32 chat_out_n, chat_seq, chat_stream, chat_sent_at, chat_in_stream, chat_in_seq;
@@ -681,6 +684,21 @@ static u32 g_oos_said;
  * players, in sync with the host, had a chat line that scrolled away, played on and asked afterwards. Now
  * their screens say which player and the server came apart (mp_hud.c), as long as the match lasts. */
 static u32 g_oos_heard;
+/* Resync (/callvote resync, see "Resync" by the votes): every PC goes back to a checkpoint whose
+ * state hash every PC had alike, and runs the ticks since again with the inputs everyone had */
+#define CKPT_EVERY      120          /* a checkpoint every 2 s of ticks (every other state hash) */
+#define CKH_N           16           /* the host's hash results at checkpoint ticks kept (g_ckh) */
+#define RS_CLEAR_TICKS  1800         /* 30 s in sync past a resync: the next one may use the newest checkpoint again */
+#define RS_LOUD_TICKS   60           /* a resync's re-run: the last second's one-shot sounds as a rollback's, older ones silent */
+static u32 g_rs_gen;                   /* resyncs this session (every PC; the host's decides): hashes compare within one */
+static u32 g_oos_now;                  /* a state hash differed since the last resync (this PC's own comparisons) */
+static u32 g_ck_last;                  /* the last checkpoint tick taken or passed */
+static struct { u32 tick, ok, bad; } g_ckh[CKH_N];   /* host: links whose hash at a checkpoint tick matched / differed */
+static u32 g_rs_tick, g_rs_secs;       /* host: the last resync's checkpoint tick and seconds back (PktInput) */
+static u32 g_rs_floor;                 /* the next resync goes back before this tick (0: any checkpoint); the host's, sent */
+static u32 g_rs_clear_at;              /* host: a hash in sync at this tick or later lifts g_rs_floor */
+static u32 g_rs_want, g_rs_want_gen, g_rs_want_tick, g_rs_want_secs;   /* a resync to make at the next frame */
+static u32 g_rewound_secs;             /* the HUD's "Rewound N seconds..." under "FIGHT!" (0: none) */
 /* Per hash slot, the full image of each character in use (character, then active data), for
  * the dump written at the first desync: Arklite-desync-host.bin / -join.bin */
 typedef struct { u32 index, pad; u8 img[IMG_SIZE]; } CharImage;
@@ -1402,10 +1420,32 @@ static void compare_hash(int l, u32 slot)
 	u32 tick = g_mine[slot].tick;
 	if (!tick || k->theirs[slot].tick != tick || k->checked[slot] == tick) return;
 	if (ROLLING && g_published[slot] != tick) return;   /* not run with every player's real inputs yet */
+	if (k->theirs[slot].gen != g_rs_gen) return;   /* of a timeline a resync took back, or one this PC hasn't left yet */
 	k->checked[slot] = tick;
 	g_checks++;
+	if (g_mode == NET_HOST && !(tick % CKPT_EVERY) && l < 32) {   /* (a resync's checkpoints: "Resync") */
+		int i = -1;
+		for (int j = 0; j < CKH_N && i < 0; j++)   /* this tick's, */
+			if (g_ckh[j].tick == tick) i = j;
+		for (int j = 0; j < CKH_N && i < 0; j++)   /* else a free one, */
+			if (!g_ckh[j].tick) i = j;
+		if (i < 0)                                  /* else the oldest not kept for the next resync */
+			for (int j = 0; j < CKH_N; j++)
+				if (g_ckh[j].tick >= g_rs_floor && (i < 0 || g_ckh[j].tick < g_ckh[i].tick)) i = j;
+		if (i >= 0) {
+			if (g_ckh[i].tick != tick) g_ckh[i].tick = tick, g_ckh[i].ok = g_ckh[i].bad = 0;
+			if (k->theirs[slot].hash == g_mine[slot].hash) g_ckh[i].ok |= 1u << l;
+			else g_ckh[i].bad |= 1u << l;
+		}
+	}
+	if (k->theirs[slot].hash == g_mine[slot].hash && g_mode == NET_HOST && g_rs_floor && tick >= g_rs_clear_at && !g_oos_now) {
+		log_msg("net: in sync 30 s past the last resync (tick %d): a resync may use the newest checkpoint again", tick);
+		g_rs_floor = 0;
+	}
 	if (k->theirs[slot].hash != g_mine[slot].hash) {
-		if (!g_bad_checks++) {
+		int first = !g_oos_now;
+		g_oos_now = 1;
+		if (!g_bad_checks++ || first) {   /* (the first desync of the session, and the first after each resync) */
 			g_first_bad = tick;
 			log_msg("net: DESYNC at tick %d: state hash %08x here, %08x on %s's PC (player %d); this PC's characters:",
 			        tick, g_mine[slot].hash, k->theirs[slot].hash, g_mode == NET_HOST ? mp_name(l) : "the host",
@@ -2299,6 +2339,8 @@ static void send_inputs(int l)
 	memcpy(p->base, g_base, sizeof p->base);
 	p->absent = g_absent;
 	if (g_mode == NET_HOST) p->oos = g_oos_said;
+	p->rs_gen = g_rs_gen;
+	if (g_mode == NET_HOST) p->rs_tick = g_rs_tick, p->rs_secs = g_rs_secs, p->rs_floor = g_rs_floor;
 	if (g_mode == NET_HOST && ((absent(l) && k->joining) || spect_place(l))) {   /* its own inputs don't count (yet): what came of them */
 		p->ack[l] = k->spect_gen;
 		p->adv = (int)g_ticks - (int)k->spect_gen;
@@ -2852,11 +2894,19 @@ static void on_input(int l, const PktInput *p, u32 size)
 		}
 		data += st->count * 0x30;
 	}
+	if (g_mode == NET_JOIN && l == 0) g_rs_floor = p->rs_floor;   /* (which checkpoints to keep: the host's say) */
+	if (g_mode == NET_JOIN && l == 0 && p->rs_gen > g_rs_gen && !g_rs_want) {   /* the host resynced ("Resync") */
+		g_rs_want = 1;
+		g_rs_want_gen = p->rs_gen;
+		g_rs_want_tick = p->rs_tick;
+		g_rs_want_secs = p->rs_secs;
+	}
 	if (p->hash_tick && !(p->hash_tick % HASH_EVERY)) {
 		u32 slot = (p->hash_tick / HASH_EVERY) % HASH_SLOTS;
-		if (k->theirs[slot].tick != p->hash_tick) {
+		if (k->theirs[slot].tick != p->hash_tick || k->theirs[slot].gen != p->rs_gen) {
 			k->theirs[slot].tick = p->hash_tick;
 			k->theirs[slot].hash = p->hash;
+			k->theirs[slot].gen = p->rs_gen;
 			compare_hash(l, slot);
 		}
 	}
@@ -6826,6 +6876,11 @@ static void session_begin(u32 level)
 	g_last_hash_tick = g_last_hash = 0;
 	g_checks = g_bad_checks = g_first_bad = 0;
 	g_oos_said = g_oos_heard = 0;
+	g_rs_gen = g_oos_now = g_ck_last = 0;
+	g_rs_tick = g_rs_secs = g_rs_floor = g_rs_clear_at = 0;
+	g_rs_want = g_rewound_secs = 0;
+	memset(g_ckh, 0, sizeof g_ckh);
+	rollback_checkpoints_drop();
 	memset(g_published, 0, sizeof g_published);
 	memset(g_pred, 0, sizeof g_pred);
 	g_absent = 0;
@@ -7883,7 +7938,7 @@ void net_hud(NetHud *h)
 	if (h->needed < 2) h->needed = 2;
 	if (g_problem && !g_problem_hidden && g_problem_at && now - g_problem_at < PROBLEM_MS) h->problem = g_problem;
 	if (h->problem == NETBAD_SLOT) str_cpy(h->slot_note, sizeof h->slot_note, g_slot_note);
-	h->desynced = (g_state == S_RUN || g_state == S_LOST) && g_bad_checks;
+	h->desynced = (g_state == S_RUN || g_state == S_LOST) && g_oos_now;   /* (a resync clears it: "Resync") */
 	if (g_mode == NET_JOIN && (g_state == S_RUN || g_state == S_LOST)) h->oos = g_oos_heard;
 	if (g_state != S_LOBBY) {
 		h->gone = g_gone;
@@ -7905,8 +7960,13 @@ void net_hud(NetHud *h)
 		}
 	}
 	if (g_state == S_LOST) h->lost = g_lost_left ? 2 : 1;
-	if (g_fight_at && g_state == S_RUN && !g_warm && now - g_fight_at < FIGHT_MS) h->fight_ms = (int)(FIGHT_MS - (now - g_fight_at));
-	else g_fight_at = 0;
+	if (g_fight_at && g_state == S_RUN && (!g_warm || g_rewound_secs) && now - g_fight_at < FIGHT_MS) {
+		h->fight_ms = (int)(FIGHT_MS - (now - g_fight_at));
+		h->rewound_secs = (int)g_rewound_secs;
+	} else {
+		g_fight_at = 0;
+		g_rewound_secs = 0;
+	}
 	h->time_limit = g_time_limit;
 	h->score_limit = g_score_limit;
 	if (g_state != S_RUN && g_state != S_OVER)
@@ -7956,7 +8016,9 @@ static void rb_fill_frames(u32 n)
 	for (u32 k = 0; k < n; k++) {
 		u32 t = g_ticks + k, slot = t % RING;
 		for (int p = 0; p < (int)g_nplayers; p++) {
-			const u32 *in = !remote(p) || t < g_have[p] ? g_in[p][slot] : guess[p];
+			/* (a resync's re-run goes further back than the ring holds: the session's history) */
+			const u32 *in = g_hist_ok && t < g_hist_n && p < PLS ? g_hist + t * HIST_TICK + p * 12 :
+			                !remote(p) || t < g_have[p] ? g_in[p][slot] : guess[p];
 			if (remote(p)) memcpy(g_pred[p][slot], in, 0x30);
 			memcpy(g_frames[p][k], in, 0x30);
 		}
@@ -8219,6 +8281,159 @@ static void frame_log(void)
 }
 static int g_lag_waited;  /* this frame waited for inputs */
 
+/* ---- Resync -------------------------------------------------------------------------------- *
+ * /callvote resync (2026-11-22): instead of a restart, every PC goes back to the newest checkpoint
+ * whose state hash every PC in the game had alike and runs the ticks since again, so the match goes
+ * on with its score. A snapshot never leaves its PC, so nothing but the tick crosses the network:
+ * each PC restores its own copy (rollback.c "Checkpoints"), and which PC went wrong doesn't matter.
+ *   - Checkpoints: every CKPT_EVERY-th tick once it's final (every player's real input ran, so no
+ *     rollback goes before it), ROLLBACK_CHECKPOINTS of them: 12 s back.
+ *   - The host keeps, for each checkpoint tick, the links whose hash there matched its own and those
+ *     whose didn't (g_ckh, from compare_hash). A checkpoint is good when every PC in the game matched.
+ *   - The vote passes: the host makes the resync at its next frame and its PktInput says it to
+ *     everyone (rs_gen, rs_tick, rs_secs); each joiner makes it when the packet comes. The re-run
+ *     takes the inputs from the session's history (further back than the input ring) and plays no
+ *     one-shot sound older than RS_LOUD_TICKS (heard once already). "FIGHT!" again, and under it
+ *     "Rewound N seconds..." (user's wording).
+ *   - rs_gen counts the resyncs: a hash is compared only with one of the same count, so hashes of
+ *     the timeline taken back never meet the new one's.
+ *   - Each resync after another goes back further (g_rs_floor: before the last one's checkpoint),
+ *     as a desync that comes back started earlier than its hash showed; 30 s in sync past a resync
+ *     lift that. Nothing is automatic: with no checkpoint left the vote is refused and says so, and
+ *     the players call /callvote restart themselves (user, 2026-11-22).
+ * What it can't mend: state outside the snapshots (the level's files) and a PC whose own maths
+ * differ (another CPU's x87 results): the desync comes back, and after the last checkpoint so does
+ * the refusal. */
+
+/* every PC, after rolling_frame's rollback: checkpoints of the ticks that became final. None while
+ * any PC is out of sync: a vote takes up to 33 s, the checkpoints reach 12 s back, and new ones
+ * would push out the last ones in sync (those after the desync can't be any resync's anyway). Nor
+ * in place of one before g_rs_floor: that's the next resync's, if the desync comes back. */
+static void ck_frame(void)
+{
+	u32 c = (g_ck_last / CKPT_EVERY + 1) * CKPT_EVERY;
+	int frozen = g_oos_now || g_oos_said || (g_mode == NET_JOIN && g_oos_heard);
+	while (c <= g_verified && c < g_ticks) {   /* (c < g_ticks: tick c began, its snapshot was taken) */
+		if (!frozen) rollback_checkpoint_take(c, g_rs_floor);   /* (0 if out of the ring already: a hitch over 12 ticks) */
+		g_ck_last = c;
+		c += CKPT_EVERY;
+	}
+}
+
+/* host: the PCs a resync must have in sync, a bit per link */
+static u32 rs_needed(void)
+{
+	u32 need = 0;
+	for (int l = 1; l < NPL && l < 32; l++)
+		if (live(l)) need |= 1u << l;
+	return need;
+}
+
+/* host: the newest good checkpoint before g_rs_floor, 0: none */
+static u32 rs_target(void)
+{
+	u32 need = rs_needed(), best = 0;
+	for (u32 i = 0; i < CKH_N; i++) {
+		u32 t = g_ckh[i].tick;
+		if (!t || t <= best || g_ckh[i].bad || (g_ckh[i].ok & need) != need || t >= g_ticks) continue;
+		if (g_rs_floor && t >= g_rs_floor) continue;
+		if (!rollback_checkpoint_has(t)) continue;
+		best = t;
+	}
+	return best;
+}
+
+/* host: why /callvote resync can't be, 0: it can (the user's wording, 2026-11-22) */
+static const char *rs_refusal(void)
+{
+	static char t[CHAT_MAX];
+	if (g_mode != NET_HOST || g_state != S_RUN) return "Not now: no match or warm-up is on.";
+	if (!g_oos_now || g_rs_want) return "Not out of sync.";   /* (g_rs_want: the resync is on its way, next frame) */
+	if (rs_target()) return 0;
+	fmt(t, "%s checkpoints available.%s You must /callvote restart.", g_rs_floor ? "No more" : "No",
+	    report_net_sent(REPORT_DESYNC, g_session) ? " Bug report sent." : "");
+	return t;
+}
+
+/* host: the passed vote's resync, made at the next frame (rs_rewind) */
+static void rs_start(void)
+{
+	u32 t = rs_target();
+	g_rs_tick = t;
+	g_rs_secs = (g_ticks - t + 30) / 60;
+	if (!g_rs_secs) g_rs_secs = 1;
+	g_rs_floor = t;
+	g_rs_clear_at = g_ticks + RS_CLEAR_TICKS;
+	g_rs_want = 1;
+	g_rs_want_gen = g_rs_gen + 1;
+	g_rs_want_tick = t;
+	g_rs_want_secs = g_rs_secs;
+	log_msg("net: the vote resyncs the %s: every PC back to checkpoint tick %d (%d s), the session at tick %d",
+	        g_warm ? "warm-up" : "match", t, g_rs_secs, g_ticks);
+	if (g_dedicated) server_print("Resync: back %u seconds (voted).", g_rs_secs);
+}
+
+/* every PC: the state hashes after a resync to tick t: the re-run's own count, the others' again */
+static void rs_hashes_reset(u32 t)
+{
+	for (u32 s = 0; s < HASH_SLOTS; s++) {
+		if (g_mine[s].tick > t) g_mine[s].tick = 0;
+		if (g_published[s] > t) g_published[s] = 0;
+	}
+	for (int l = 0; l < NPL; l++) {
+		memset(g_link[l].checked, 0, sizeof g_link[l].checked);
+		for (u32 s = 0; s < HASH_SLOTS; s++)
+			if (g_link[l].theirs[s].gen != g_rs_gen) g_link[l].theirs[s].tick = 0;
+	}
+	if (g_last_hash_tick > t) g_last_hash_tick = g_last_hash = 0;
+	for (u32 i = 0; i < CKH_N; i++)
+		if (g_ckh[i].tick > t) g_ckh[i].tick = 0;
+	g_oos_now = 0;
+	g_oos_said = g_oos_heard = 0;
+	g_ck_last = t;
+}
+
+/* every PC: the resync g_rs_want asks for: back to its checkpoint, the ticks up to now again */
+static void rs_rewind(u32 now)
+{
+	u32 t = g_rs_want_tick, to = g_ticks, c0 = counter(), restore_us;
+	g_rs_want = 0;
+	g_rs_gen = g_rs_want_gen;   /* (this PC's hashes are of the new timeline from here, made or not) */
+	if (!t || t >= to) {
+		log_msg("net: resync %d to tick %d: this PC is at tick %d, nothing to take back", g_rs_gen, t, to);
+		rs_hashes_reset(to);
+		return;
+	}
+	if (!(g_hist_ok && t <= g_hist_n) && to - t + 8 > RING) {
+		log_msg("net: resync %d to tick %d: this PC hasn't the inputs since (history %s, %d ticks): it stays as it is",
+		        g_rs_gen, t, g_hist_ok ? "kept" : "lost", g_hist_n);
+		rs_hashes_reset(to);
+		return;
+	}
+	if (!rollback_checkpoint_restore(t)) {
+		log_msg("net: resync %d to tick %d: this PC has no checkpoint there: it stays as it is", g_rs_gen, t);
+		rs_hashes_reset(to);
+		return;
+	}
+	restore_us = us(counter() - c0);
+	rollback_gap_hold(1);
+	aim_rewound(t);
+	g_ticks = t;
+	rs_hashes_reset(t);
+	if (to > t + RS_LOUD_TICKS) {
+		lockstep_sounds_quiet(1);
+		rb_resimulate(to - RS_LOUD_TICKS);
+		lockstep_sounds_quiet(0);
+	}
+	rb_resimulate(to);
+	rollback_gap_hold(0);
+	log_msg("net: resync %d: back to checkpoint tick %d from tick %d (%d s), %d ticks run again; %u ms (restore %u ms)%s",
+	        g_rs_gen, t, to, g_rs_want_secs, g_ticks - t, us(counter() - c0) / 1000, restore_us / 1000,
+	        g_ticks == to ? "" : ", fewer ticks ran than asked");
+	g_rewound_secs = g_rs_want_secs ? g_rs_want_secs : (to - t + 30) / 60;
+	g_fight_at = now | 1;
+}
+
 static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u32 now)
 {
 	/* the inputs that came in: were the guesses right? From the first wrong one on, again */
@@ -8230,6 +8445,7 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 		g_fr_last = c;
 		g_fr_rb_us = 0;
 	}
+	if (g_rs_want) rs_rewind(now);   /* a resync ("Resync") */
 	for (int p = 0; p < (int)g_nplayers; p++) {
 		if (!remote(p)) continue;
 		u32 upto = g_have[p] < g_ticks ? g_have[p] : g_ticks;
@@ -8289,6 +8505,7 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 		g_verified = m < g_ticks ? m : g_ticks;
 	}
 	publish_verified();
+	ck_frame();
 
 	/* this frame's ticks: as many as the clock asks, one fewer now and then while ahead of the
 	 * others (time sync), and never further past the last real input of any player than the
@@ -9641,6 +9858,7 @@ static void vote_what(char *out, u32 size, u32 kind, const char *subject, const 
 	char t[200];
 	if (kind == NET_VOTE_MAP) fmt(t, "change the map to %s", subject);
 	else if (kind == NET_VOTE_RESTART) str_cpy(t, sizeof t, "restart from a warm-up (everyone reloads, in sync)");
+	else if (kind == NET_VOTE_RESYNC) str_cpy(t, sizeof t, "resync (everyone goes back to the last checkpoint in sync)");
 	else if (reason[0]) fmt(t, "kick %s (%s)", subject, reason);
 	else fmt(t, "kick %s", subject);
 	str_cpy(out, size, t);
@@ -9792,10 +10010,11 @@ void net_vote_what(char *out, u32 size, int kind, const char *subject, const cha
 {
 	if (kind == NET_VOTE_MAP) fmt(out, "Map: %s", subject);   /* (subject is at most 63 bytes, out 160) */
 	else if (kind == NET_VOTE_RESTART) str_cpy(out, size, "Restart match");
+	else if (kind == NET_VOTE_RESYNC) str_cpy(out, size, "Resync");
 	else fmt(out, "Kick %s", subject);
 }
 
-/* host: player p calls a vote ("map <name>" / "kick <player> [reason]" / "restart"); 0, or why not */
+/* host: player p calls a vote ("map <name>" / "kick <player> [reason]" / "restart" / "resync"); 0, or why not */
 static const char *vote_call(int p, const char *text)
 {
 	char kind[8], folder[64], name[64], what[160];
@@ -9822,8 +10041,12 @@ static const char *vote_call(int p, const char *text)
 		if (!restart_possible()) return "Not now: no match or warm-up is on.";
 		k = NET_VOTE_RESTART;
 		name[0] = folder[0] = 0;
+	} else if (str_len(kind) == 6 && str_ieq_n(kind, "resync", 6)) {
+		if ((err = rs_refusal())) return err;
+		k = NET_VOTE_RESYNC;
+		name[0] = folder[0] = 0;
 	} else {
-		return "Usage: /callvote map <map>, /callvote kick <player> [reason], or /callvote restart";
+		return "Usage: /callvote map <map>, /callvote kick <player> [reason], /callvote restart, or /callvote resync";
 	}
 	g_vote.id = g_vote.id ? g_vote.id + 1 : (GetTickCount() * 2654435761u ^ g_server_id) | 1;
 	if (!g_vote.id) g_vote.id = 1;
@@ -9914,6 +10137,20 @@ static void vote_act(void)
 		log_msg("net: the vote restarts the %s: everyone reloads into a warm-up", g_warm ? "warm-up" : "match");
 		if (g_dedicated) server_print("Restarting from a warm-up (voted).");
 		host_go(1);
+		return;
+	}
+	if (g_vote.kind == NET_VOTE_RESYNC) {   /* every PC back to the last checkpoint in sync ("Resync") */
+		const char *err;
+		g_vote.acted = 1;
+		vote_send_all();
+		if ((err = rs_refusal())) {   /* (things changed in the vote's 30 s): said to everyone */
+			log_msg("net: the voted resync can't happen now: %s", err);
+			chat_server(err);
+			for (int o = 1; o < NPL; o++)
+				if (chat_link(o) && !gone(o)) chat_queue(o, CHAT_SERVER, CHAT_ALL, err);
+			return;
+		}
+		rs_start();
 		return;
 	}
 	g_vote.acted = 1;

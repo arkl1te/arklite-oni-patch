@@ -950,7 +950,7 @@ static void ONI_FC glyph_draw(u8 *glyph, u8 *font, u32 a, u32 b, u32 c, u32 d, u
  * AE's Daodan (binkw32.dll, option language.nomultibyte, on by default) turns the 16 double-byte
  * tests of Oni's text code (the drawers 0x42d8ed and 0x42dac0, the formatter 0x42e210, the
  * measurer 0x42e920) from `je` into `jmp`: every byte is a character of its own, so the localized
- * games' Windows-1252 text (German, French, Spanish...) keeps its accents. Arklite's text needs
+ * games' text keeps its accents and letters (their fonts' code pages: big_font_unicode). Arklite's text needs
  * the pairs, so while Arklite draws its own (mp_hud.c's HUD, the F1 board, Arklite's menu dialogs)
  * the tests are Oni's again (text_multibyte_begin/end, nested), and Daodan's after. Without
  * Daodan's patch (no AE, or the option off) Oni reads pairs everywhere and nothing is switched. */

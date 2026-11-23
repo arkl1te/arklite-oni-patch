@@ -487,6 +487,7 @@ static int draw_vote(int width, int y)
 	if (v.state != NET_VOTE_OPEN) {   /* the result alone, no count (user, 2026-11-16) */
 		if (v.state == NET_VOTE_FAILED) fmt(first, "Vote failed: %s", what);
 		else if (v.kind == NET_VOTE_RESTART) str_cpy(first, sizeof first, "Vote passed: Restarting match");
+		else if (v.kind == NET_VOTE_RESYNC) str_cpy(first, sizeof first, "Vote passed: Resyncing");
 		else if (v.kind == NET_VOTE_MAP) fmt(first, "Vote passed: Changing map to %s", v.subject);
 		else fmt(first, "Vote passed: Kicking %s", v.subject);
 		first_color = v.state == NET_VOTE_PASSED ? GREEN : RED;
@@ -613,6 +614,12 @@ static void ONI_FC timer_display(void *timer)
 	if (h.state == NETHUD_MATCH && !h.over && sudden_ms() > 0) y = draw_fight("SUDDEN DEATH!", sudden_ms(), width, y);
 	if (h.state == NETHUD_MATCH && h.fight_ms > 0 && !h.over) {
 		y = draw_fight("FIGHT!", h.fight_ms, width, y);
+		if (h.rewound_secs > 0) {   /* after a resync (net.c "Resync"; the user's wording) */
+			char line[48];
+			fmt(line, "Rewound %d second%s...", h.rewound_secs, h.rewound_secs == 1 ? "" : "s");
+			text(line, width / 2, y, CENTER, WHITE);
+			y += g_line_height + LINE_GAP;
+		}
 		if (players_one_family() >= 0) {   /* One Character: who everyone plays */
 			char line[80];
 			fmt(line, "Everyone plays %s", char_menu_family_label(players_one_family()));

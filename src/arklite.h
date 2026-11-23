@@ -350,6 +350,13 @@ int  rollback_check_end(const char *what); /* after the same ticks ran again: 1 
 void rollback_check_stats(u32 *checks, u32 *bad);
 void rollback_keep(const void *p, u32 n); /* memory a rewind never puts back (HUD textures) */
 #define ROLLBACK_KEPT_TICKS 12            /* RB_SLOTS: how far back the game can go */
+/* Checkpoints (/callvote resync, net.c "Resync"): a tick's snapshot kept longer than the ring */
+#define ROLLBACK_CHECKPOINTS 6
+int  rollback_checkpoint_take(u32 tick, u32 keep_below);   /* the ring's snapshot of tick kept as a checkpoint (none
+                                            * older than keep_below replaced): 1, 0 not kept or no room */
+int  rollback_checkpoint_has(u32 tick);
+int  rollback_checkpoint_restore(u32 tick); /* back to the start of tick from its checkpoint (later ones dropped): 1, 0 none */
+void rollback_checkpoints_drop(void);
 #define NET_UPDATE_MAX      ROLLBACK_KEPT_TICKS   /* ticks in one update at most (a rollback's re-run: net.c update_cap) */
 /* level0 patches (level0_patch.c): a level0 file as zstd frames against one the other PC has */
 int  l0p_make(const char *base, u32 base_hash, const char *target, u32 target_hash, const char *out, const char **why);
@@ -362,6 +369,7 @@ void lockstep_fpu_watch(u32 cw);        /* net.c: the session's x87 control word
 u32  lockstep_fpu_fingerprint(void);    /* this PC's x87 results under the control word now, hashed (equal on every PC of a session) */
 u32  lockstep_mxcsr(void);              /* SSE's control register (0 without SSE) */
 int lockstep_impulses_mute(int muted);    /* rollback re-runs ticks: only new one-shot sounds play (1), else off (0) */
+void lockstep_sounds_quiet(int on);       /* a resync's re-run of old ticks: no one-shot sound plays at all */
 /* net.c's recording of a networked game (same format, player 2's record per tick) */
 int  lockstep_net_record_begin(u32 level, const char *path);
 void lockstep_net_record_frame(u32 n, const u32 (*p1)[12], const u32 (*p2)[12]);
@@ -537,7 +545,8 @@ typedef struct {
 	int over_guard_ms;         /* fire does nothing yet (net.c END_GUARD_MS): the result is read first */
 	int joining;               /* joiner: 1 catching up with the session in progress, 2 in sync, not in the game yet */
 	int joining_pct;           /* joining 1: how far (0..100) */
-	int fight_ms;              /* match (not warm-up) just began on this PC: "FIGHT!" this much longer */
+	int fight_ms;              /* match (not warm-up) just began on this PC, or a resync: "FIGHT!" this much longer */
+	int rewound_secs;          /* with fight_ms, after a resync: "Rewound N seconds..." under it (0: none) */
 	char punch_me[32];         /* joiner, the host silent: this PC's internet address, for the host's /punch ("" none) */
 	char slot_note[96];        /* problem NETBAD_SLOT: what happens about the level slot (net.c "Level slots") */
 } NetHud;
@@ -554,7 +563,7 @@ const char *net_kick_note(void);   /* joiner: why the server removed this PC, an
  * command follows 3 s later. Only players vote, never spectators. */
 #define NET_VOTE_SECONDS 30
 enum { NET_VOTE_NONE, NET_VOTE_OPEN, NET_VOTE_PASSED, NET_VOTE_FAILED };
-enum { NET_VOTE_MAP = 1, NET_VOTE_KICK, NET_VOTE_RESTART };
+enum { NET_VOTE_MAP = 1, NET_VOTE_KICK, NET_VOTE_RESTART, NET_VOTE_RESYNC };
 typedef struct {
 	int state, kind;           /* NET_VOTE_* (NONE: nothing to show) */
 	int yes, no, voters;       /* voters: the players who may vote now */
@@ -747,7 +756,7 @@ void  big_font_prepare(void);   /* every font texture made (before rollback star
  * big_points and vote_points (bold) appended where family lacks them, made from the system's Tahoma */
 void *big_font_family(void *family, int points, int big_points, int vote_points);
 void *big_font_private(void *font);   /* a font's private data: big_font.c's own, or Oni's */
-u16   big_font_unicode(int code);      /* a byte of Oni's text (Windows-1252) as Unicode, 0: none */
+u16   big_font_unicode(int code);      /* a byte of Oni's text (its font's code page) as Unicode, 0: none */
 int  mp_hud_text_width(const char *s, int n);   /* the first n characters (n < 0: all), trailing spaces included */
 int  mp_hud_text_width_plain(const char *s, int n);   /* the same in mp_hud_text_plain's style */
 
@@ -1063,6 +1072,7 @@ void screenshot_request_to(const char *stem);   /* screenshot.c: the next frame 
 int  screenshot_written(char *out, u32 size);   /* that shot is on disk: 1 once, its path */
 void report_bug(const char *session, int slot, u32 tick, const char *note, const char *shot, const char *rec);
 int  report_on(void);                     /* report.c: reports are sent */
+int  report_net_sent(u32 reason, const char *session);   /* the helper took this session's report of reason */
 void sysinfo_frame(void);              /* lockstep.c, every level frame: the machine and setup dump when due */
 void sysinfo_write(const char *why);   /* the dump now (main thread, GL current) */
 const char *sysinfo_path(void);        /* this run's dump: <log>.profile.txt */

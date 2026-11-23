@@ -366,6 +366,12 @@ typedef struct { u32 tick, n, claimed, sig[PLAYED_MAX]; } Played;   /* claimed: 
 static Played g_played[PLAYED_TICKS];
 static u32 g_play_tick;              /* the tick running */
 static u32 g_played_moved;           /* sounds not played twice: an earlier run played them at a tick nearby */
+/* A resync (net.c "Resync") runs seconds of ticks again, older than g_played holds: their sounds
+ * were heard once already, so none plays (the last PLAYED_TICKS ticks run with this off, as a
+ * rollback's do) */
+static u8 g_sounds_quiet;
+
+void lockstep_sounds_quiet(int on) { g_sounds_quiet = (u8)(on != 0); }
 
 static void played_tick_begin(u32 tick)
 {
@@ -402,6 +408,7 @@ static u32 impulse_play(u32 group, u32 impulse)
 	u32 sig = group * 0x9e3779b1u ^ impulse;
 	if (!SSgDriverOn) return 0;
 	if (!sound_in_tick()) return !g_impulses_muted;
+	if (g_sounds_quiet) return 0;
 	if (played_claim(p, sig)) return 0;   /* an earlier run of the tick played it */
 	for (u32 d = 1; d <= PLAYED_SHIFT; d++)   /* or of a tick nearby, the nearest first: the same sound, moved */
 		for (int side = 0; side < 2; side++) {

@@ -11,7 +11,7 @@
  * Every stock glyph is as wide as its advance and as tall as ascender + descender, origin (0,
  * ascender): a box the pen walks over. Bungie's are Windows Tahoma at 96 dpi (14 point: a 19 px em,
  * ascender 19, descender 4, 'A' 13 px), so the sizes here are made the same way: GDI draws each
- * character of Windows-1252 (Oni's text is bytes) in Tahoma or Tahoma Bold, grayscale antialiased,
+ * character of Oni's code page (Oni's text is bytes; big_font_unicode) in Tahoma or Tahoma Bold, grayscale antialiased,
  * at a -(points * 96 / 72) px em. Windows has Tahoma, and Wine ships its own; when the face found
  * isn't Tahoma, nothing is made and the text keeps Oni's sizes (log line "big font").
  *
@@ -164,19 +164,6 @@ void *big_font_private(void *font) { return font_private(*(void **)0x6b5444, fon
 
 /* ---- Making a font ------------------------------------------------------------------------- */
 
-/* Windows-1252 0x80..0x9f; 0 where 1252 has no character */
-static const u16 g_cp1252[32] = {
-	0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0,
-	0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
-};
-
-u16 big_font_unicode(int code)
-{
-	if (code < 32 || code == 127) return 0;
-	if (code >= 0x80 && code < 0xa0) return g_cp1252[code - 0x80];
-	return (u16)code;
-}
-
 static int is_tahoma(HANDLE dc)
 {
 	static const u16 want[] = { 'T', 'a', 'h', 'o', 'm', 'a', 0 };
@@ -194,6 +181,121 @@ static HANDLE tahoma(int points, int style)
 	static const u16 name[] = { 'T', 'a', 'h', 'o', 'm', 'a', 0 };
 	return CreateFontW(-round_i(points * 96.0f / 72.0f), 0, 0, 0, style == 1 ? FW_BOLD : FW_NORMAL, style == 2, 0, 0,
 	                   DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, 0, ANTIALIASED_QUALITY, FF_SWISS_VARIABLE, name);
+}
+
+/* ---- Oni's code page ------------------------------------------------------------------------ *
+ * Oni's text is bytes, and what a byte >= 0x80 is depends on the game's own font (level 0's
+ * TSFFTahoma), which every translation drew again (OniGalore, OBD:Text_encoding): the US and
+ * European fonts are Mac OS Roman (the European one with ß, Ê, Ú, ù, ú, û, œ, ¡, ª and ¿ in some
+ * of the maths places), the Russian one (Buka's) Windows-1251 with a thin space at 0x81, a box at
+ * 0x98 and a plain hyphen at 0xad. Arklite draws Oni's text again in Tahoma (menu_text.c at Menu
+ * UI Scale, this file's sizes, chat.c's Diary names), so it reads each byte as the font has it:
+ *   - Russian: the font's 0x81 is a 1..3 px blank and 0x98 is drawn (those two, per the wiki);
+ *   - else the table whose Tahoma advances fit the font's upper half best (GDI at the font's own
+ *     sizes, plain): Windows-1251, Oni's Mac OS Roman or Windows-1252, for other translations;
+ *   - no upper half to compare: Oni's Mac OS Roman, as Bungie's font.
+ * Decided once, when level 0's family is loaded (until then a byte reads as Windows-1252). */
+static const u16 g_upper_1252[128] = {
+	0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0,
+	0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
+	0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
+	0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf,
+	0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf,
+	0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf,
+	0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef,
+	0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
+};
+/* Mac OS Roman with the European font's letters (0xb6..0xbd, 0xc3, 0xc5, 0xc6), ¤ at 0xdb, no Apple */
+static const u16 g_upper_mac[128] = {
+	0x00c4, 0x00c5, 0x00c7, 0x00c9, 0x00d1, 0x00d6, 0x00dc, 0x00e1, 0x00e0, 0x00e2, 0x00e4, 0x00e3, 0x00e5, 0x00e7, 0x00e9, 0x00e8,
+	0x00ea, 0x00eb, 0x00ed, 0x00ec, 0x00ee, 0x00ef, 0x00f1, 0x00f3, 0x00f2, 0x00f4, 0x00f6, 0x00f5, 0x00fa, 0x00f9, 0x00fb, 0x00fc,
+	0x2020, 0x00b0, 0x00a2, 0x00a3, 0x00a7, 0x2022, 0x00b6, 0x00df, 0x00ae, 0x00a9, 0x2122, 0x00b4, 0x00a8, 0x2260, 0x00c6, 0x00d8,
+	0x221e, 0x00b1, 0x2264, 0x2265, 0x00a5, 0x00b5, 0x00ca, 0x00da, 0x00f9, 0x00fa, 0x00fb, 0x00aa, 0x00df, 0x0153, 0x00e6, 0x00f8,
+	0x00bf, 0x00a1, 0x00ac, 0x00a1, 0x0192, 0x00bf, 0x00aa, 0x00ab, 0x00bb, 0x2026, 0x00a0, 0x00c0, 0x00c3, 0x00d5, 0x0152, 0x0153,
+	0x2013, 0x2014, 0x201c, 0x201d, 0x2018, 0x2019, 0x00f7, 0x25ca, 0x00ff, 0x0178, 0x2044, 0x00a4, 0x2039, 0x203a, 0xfb01, 0xfb02,
+	0x2021, 0x00b7, 0x201a, 0x201e, 0x2030, 0x00c2, 0x00ca, 0x00c1, 0x00cb, 0x00c8, 0x00cd, 0x00ce, 0x00cf, 0x00cc, 0x00d3, 0x00d4,
+	0x0000, 0x00d2, 0x00da, 0x00db, 0x00d9, 0x0131, 0x02c6, 0x02dc, 0x00af, 0x02d8, 0x02d9, 0x02da, 0x00b8, 0x02dd, 0x02db, 0x02c7,
+};
+/* Windows-1251 as the Russian font draws it: 0x81 a thin space (a space here: Tahoma may lack U+2009, and a
+ * line with a glyph Tahoma lacks loses its layout, menu_text.c), 0x98 a box, 0xad a hyphen */
+static const u16 g_upper_1251[128] = {
+	0x0402, 0x0020, 0x201a, 0x0453, 0x201e, 0x2026, 0x2020, 0x2021, 0x20ac, 0x2030, 0x0409, 0x2039, 0x040a, 0x040c, 0x040b, 0x040f,
+	0x0452, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x25a1, 0x2122, 0x0459, 0x203a, 0x045a, 0x045c, 0x045b, 0x045f,
+	0x00a0, 0x040e, 0x045e, 0x0408, 0x00a4, 0x0490, 0x00a6, 0x00a7, 0x0401, 0x00a9, 0x0404, 0x00ab, 0x00ac, 0x002d, 0x00ae, 0x0407,
+	0x00b0, 0x00b1, 0x0406, 0x0456, 0x0491, 0x00b5, 0x00b6, 0x00b7, 0x0451, 0x2116, 0x0454, 0x00bb, 0x0458, 0x0405, 0x0455, 0x0457,
+	0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041a, 0x041b, 0x041c, 0x041d, 0x041e, 0x041f,
+	0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042a, 0x042b, 0x042c, 0x042d, 0x042e, 0x042f,
+	0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043a, 0x043b, 0x043c, 0x043d, 0x043e, 0x043f,
+	0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044a, 0x044b, 0x044c, 0x044d, 0x044e, 0x044f,
+};
+static const u16 *const g_uppers[3] = { g_upper_1251, g_upper_mac, g_upper_1252 };
+static const char *const g_upper_names[3] = { "Windows-1251 (Russian)", "Mac OS Roman (Oni's)", "Windows-1252" };
+static const u16 *g_upper;   /* 0 until decided */
+
+#define TAG_TSFF               0x54534646
+#define TMrInstance_GetDataPtr ((u16 (ONI_FC *)(u32, const char *, void *))0x4232e0)
+#define FAMILY_COUNT(y)        (*(u32 *)((y) + 0x14))
+#define FAMILY_FONTS(y)        ((u8 **)((y) + 0x18))
+#define FONT_POINTS(f)         (*(u16 *)((f) + 0x6))
+#define FONT_STYLE(f)          (*(u32 *)((f) + 0x8))
+#define ARRAY0_ADVANCE(a, c)   (*(u16 *)((a) + (c) * 0x14 + 2))
+
+static void code_page_decide(void)
+{
+	u8 *family = 0;
+	u32 n;
+	int russian = 0, compared = 0, best = 1;
+	u32 err[3] = { 0, 0, 0 };
+	HANDLE dc;
+
+	if (TMrInstance_GetDataPtr(TAG_TSFF, "Tahoma", &family) || !family) return;   /* not loaded yet */
+	n = FAMILY_COUNT(family) <= 64 ? FAMILY_COUNT(family) : 0;
+	for (u32 i = 0; i < n; i++) {
+		u8 *f = FAMILY_FONTS(family)[i], *a = f ? FONT_ARRAYS(f)[0] : 0;
+		if (a && ARRAY0_ADVANCE(a, 0x81) >= 1 && ARRAY0_ADVANCE(a, 0x81) <= 3 && ARRAY0_ADVANCE(a, 0x98)) russian++;
+	}
+	if (russian) best = 0;
+	else if ((dc = CreateCompatibleDC(0))) {
+		for (u32 i = 0; i < n; i++) {
+			u8 *f = FAMILY_FONTS(family)[i], *a = f ? FONT_ARRAYS(f)[0] : 0;
+			HANDLE font, old;
+			if (!a || FONT_STYLE(f) != 0 || FONT_POINTS(f) < 9 || !(font = tahoma(FONT_POINTS(f), 0))) continue;
+			old = SelectObject(dc, font);
+			if (is_tahoma(dc))
+				for (int c = 0x80; c < 0x100; c++) {
+					int oni = ARRAY0_ADVANCE(a, c);
+					if (!oni || c == 0xa0 || c == 0xad || c == 0xca) continue;   /* (spaces: as wide as anyone liked) */
+					compared++;
+					for (int t = 0; t < 3; t++) {
+						u16 wc = g_uppers[t][c - 0x80];
+						SIZE size = { 0, 0 };
+						if (wc && GetTextExtentPoint32W(dc, &wc, 1, &size) && size.cx > 0)
+							err[t] += (u32)(oni > size.cx ? oni - size.cx : size.cx - oni);
+						else
+							err[t] += (u32)oni;   /* drawn by the font, nothing in the table */
+					}
+				}
+			SelectObject(dc, old);
+			DeleteObject(font);
+		}
+		DeleteDC(dc);
+		if (compared)
+			for (int t = 0; t < 3; t++)
+				if (err[t] < err[best]) best = t;
+	}
+	g_upper = g_uppers[best];
+	log_msg("text: Oni's font reads as %s (%s; advances off by %u / %u / %u px over %d glyphs: 1251 / Mac / 1252)",
+	        g_upper_names[best], russian ? "the Russian font's 0x81 and 0x98" : compared ? "its advances" : "no upper half to compare",
+	        err[0], err[1], err[2], compared);
+}
+
+/* A byte of Oni's text as Unicode, 0: none */
+u16 big_font_unicode(int code)
+{
+	if (code < 32 || code == 127 || code > 0xff) return 0;
+	if (code < 0x80) return (u16)code;
+	if (!g_upper) code_page_decide();
+	return (g_upper ? g_upper : g_upper_1252)[code - 0x80];
 }
 
 /* The slot's font gone: its texture back on its own 8x8 pixels before ours are freed */

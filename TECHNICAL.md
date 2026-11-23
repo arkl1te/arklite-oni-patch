@@ -232,10 +232,11 @@ of the game: everyone sees the same animation at the same moment.
 | `/callvote map Name` | Calls a vote to change the map: its folder in `CustomLevels` or its name, on the host's PC (no quotes needed, a start of it is enough when only one map fits). The map needs a spawn point for everyone here |
 | `/callvote kick Who [reason]` | Calls a vote to kick a player: their name (or a start of it), or their number from `/players`. A number shared by more than one player asks for the name. The host can't be kicked |
 | `/callvote restart` | Calls a vote to restart from a warm-up, during a match or a warm-up: every PC reloads the level with new seeds and checks it starts the same, so a game that came apart is back in sync (the console's `warmup`, by vote) |
+| `/callvote resync` | While out of sync: calls a vote to go back to the last checkpoint every PC had in sync (one every 2 seconds, up to 12 seconds back) and play on from there, score kept; "FIGHT!" shows again with "Rewound N seconds..." under it. Each resync soon after another goes back one checkpoint further. With none left it's refused: "No more checkpoints available. Bug report sent. You must /callvote restart." ("Bug report sent." only when the host's report went out) |
 | `/yes`, `/no` | Answers the vote (as Y and N do) |
 | `\/text` | Sends "/text" as a message, not a command |
 
-**Votes**: `/callvote map`, `/callvote kick` and `/callvote restart` start a 30-second vote on every screen, with a loud
+**Votes**: `/callvote map`, `/callvote kick`, `/callvote restart` and `/callvote resync` start a 30-second vote on every screen, with a loud
 buzz (the used-console sound) and on a dark panel, its first line bigger: what it's about ("Vote: Restart match"), the Yes and No counts and the seconds left ("Yes:1 No:0 (30s)"). Every answer plays a short blip. Answer with **Y** or
 **N** (while the chat is closed), `/yes` or `/no`, or the Yes and No buttons under the F1
 Scoreboard; you can change your answer while it's on, and calling a vote counts as your Yes. Only

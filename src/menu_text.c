@@ -17,8 +17,8 @@
  * 0x42e00a, 0x42e174) come here first to note the font; the sprite comes to menu_scale.c, which
  * asks here before anything else. The sprite's UVs give the cell (the font's private data: cells
  * of cell_w x cell_h, u/v ratio; cell {glyph, time, u0 v0 u1 v1}), the cell its glyph, the glyph
- * its character (which of the font's glyph arrays it's in: 0 is Windows-1252, 0x80 and up text.c's
- * codes). How far the UVs were cut from the cell's gives the whole box and which sides were clipped.
+ * its character (which of the font's glyph arrays it's in: 0 is Oni's code page, big_font_unicode,
+ * 0x80 and up text.c's codes). How far the UVs were cut from the cell's gives the whole box and which sides were clipped.
  *
  * Placing. The line stays where Oni lays it and as long: its baseline on the boxes' (box top +
  * ascender), its glyphs spaced again at the size (Spacing, below: the design's places and even ink
@@ -225,7 +225,7 @@ static int    g_plainOnly;
 #define TScHCenter    2
 #define TScHRight     4
 static u32    g_lineFormat;      /* the line Oni is drawing: its context's format */
-static int    g_lineShift;       /* 100%: the line moved by this for its alignment */
+static int    g_lineShift;       /* the line moved by this for its alignment (100%; a padded font's line) */
 static float  g_s, g_cx, g_cy;
 
 /* The line being drawn, laid out again: each glyph's pen from the line's start in Oni's pixels and
@@ -720,7 +720,7 @@ static Glyph *glyph_get(Face *f, u32 key, u32 c)
 			memset(g, 0, sizeof *g);
 		}
 	}
-	if (g->state == G_NONE) glyph_make(f, g, c, key >= 256);
+	if (g->state == G_NONE) glyph_make(f, g, c, key >= 0x80);   /* (beyond ASCII: Oni's own glyph where Tahoma has none) */
 	return g->state == G_MADE ? g : 0;
 }
 
@@ -812,7 +812,7 @@ int menu_text_draw(MenuPrimFn sprite, const float *pts, const float *uv, float s
 	while (j < g_lineCount && g_line[j].glyph != glyph) j++;
 	if (j < g_lineCount) {
 		g_lineNext = j + 1;
-		pen = round_i((bx - (float)g_line[j].oni - cx) * s + cx + g_line[j].pen) + (g_plainOnly ? g_lineShift : 0);
+		pen = round_i((bx - (float)g_line[j].oni - cx) * s + cx + g_line[j].pen) + g_lineShift;
 	} else
 		pen = round_i((bx - cx) * s + cx + ((float)bw * s - (float)g->adv) * 0.5f);
 	base = round_i((by + (float)FONT_ASCENDER(font) - cy) * s + cy);
@@ -1006,6 +1006,8 @@ static void line_layout(u8 *font, const u8 *str, u32 n)
 {
 	Face *f;
 	int style = (int)FONT_STYLE(font), em, oni = 0;
+	float pad = 0.0f;
+	int pairs = *(const u8 *)0x42dbe2 != 0xeb;   /* the drawer reads two-byte characters (not Daodan's nomultibyte: text.c) */
 
 	g_lineCount = g_lineNext = 0;
 	g_lineShift = 0;
@@ -1020,7 +1022,7 @@ static void line_layout(u8 *font, const u8 *str, u32 n)
 		u32 hi = str[0], lo = str[1], key, c;
 		u8 *array, *glyph;
 		Glyph *g;
-		if (!(hi & 0x80) || hi == 0xff) { lo = hi; hi = 0; }
+		if (!pairs || !(hi & 0x80) || hi == 0xff) { lo = hi; hi = 0; }
 		if (!(array = FONT_ARRAYS(font)[hi])) continue;   /* Oni stays on the same byte too */
 		glyph = array + lo * GLYPH_BYTES;
 		str += hi ? 2 : 1;
@@ -1035,6 +1037,7 @@ static void line_layout(u8 *font, const u8 *str, u32 n)
 		g_lineG[g_lineCount] = g;
 		g_lineCount++;
 		oni += *(u16 *)(glyph + 2);
+		if (key >= 0x80 && key < 0x100 && *(u16 *)(glyph + 2) > g->dadv / g_s) pad += *(u16 *)(glyph + 2) - g->dadv / g_s;
 	}
 	if (oni <= 0 || !g_lineCount) { g_lineCount = 0; return; }
 	if (g_plainOnly) {   /* the face's own advances, the line set back for its alignment */
@@ -1053,7 +1056,16 @@ static void line_layout(u8 *font, const u8 *str, u32 n)
 		else if (g_lineFormat & TScHRight) g_lineShift = oni - at;
 		return;
 	}
-	line_space(f, g_lineCount, (float)oni * g_s);
+	/* A font padded beyond ASCII (the Russian one: its Cyrillic a few px wider than Tahoma's at its
+	 * size, т 10 px against 7): the line as long as without the padding, set back for its alignment
+	 * as at 100%, not spread to Oni's length (letter-spaced). ASCII, and fonts drawn as Tahoma, keep
+	 * Oni's length. */
+	if (pad >= 1.0f) {
+		if (g_lineFormat & TScHCenter) g_lineShift = round_i(pad * g_s * 0.5f);
+		else if (g_lineFormat & TScHRight) g_lineShift = round_i(pad * g_s);
+	} else
+		pad = 0.0f;
+	line_space(f, g_lineCount, ((float)oni - pad) * g_s);
 }
 
 static void ONI_FC line(void *context, const char *s, u32 n, u32 shade, u32 alpha, void *bounds, void *dc)

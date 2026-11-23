@@ -63,6 +63,7 @@ static int g_on;
 static char g_helper[96];
 static struct { char dir[MAX_PATH]; const char *label; } g_prefix[2];   /* with the last backslash; longer first */
 static u32 g_sent_mask;                                 /* reasons sent this session */
+static volatile u32 g_ok_mask;                          /* of them, the reports the helper said OK to */
 static char g_sent_session[40];
 
 typedef struct {
@@ -394,9 +395,11 @@ static u32 WINAPI report_thread(void *arg)
 		if (connect(s, &a, sizeof a) || !send_all(s, hdr, sizeof hdr) || !send_all(s, body, len) ||
 		    recv(s, ok, 4, 0) < 2 || ok[0] != 'O' || ok[1] != 'K')
 			log_msg("report: the %s report (%d files, %d KB) couldn't be sent", reason_name(j->reason), files, len / 1024);
-		else
+		else {
 			log_msg("report: sent a %s report: %d file(s), %d KB packed from %d KB", reason_name(j->reason), files,
 			        (packed_all + 1023) / 1024, (raw_all + 1023) / 1024);
+			if (j->reason < 32 && str_ieq_n(j->session, g_sent_session, sizeof g_sent_session)) g_ok_mask |= 1u << j->reason;
+		}
 		closesocket(s);
 	}
 done:
@@ -438,6 +441,7 @@ void report_net(u32 reason, const char *session, int slot, u32 tick, const char 
 	if (!str_ieq_n(session, g_sent_session, sizeof g_sent_session)) {
 		str_cpy(g_sent_session, sizeof g_sent_session, session);
 		g_sent_mask = 0;
+		g_ok_mask = 0;
 	}
 	if (g_sent_mask & (1u << reason)) return;
 	g_sent_mask |= 1u << reason;
@@ -470,6 +474,12 @@ void report_bug(const char *session, int slot, u32 tick, const char *note, const
 }
 
 int report_on(void) { return g_on; }
+
+/* net.c (/callvote resync's refusal says "Bug report sent." only then): the helper took this session's report of reason */
+int report_net_sent(u32 reason, const char *session)
+{
+	return reason < 32 && (g_ok_mask >> reason & 1) && str_ieq_n(session, g_sent_session, sizeof g_sent_session);
+}
 
 /* crash_log.c's fault handler: this log is sent at the next start (no threads or sockets now) */
 void report_crash(void)

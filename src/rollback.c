@@ -390,6 +390,7 @@ void rollback_tick_end(void)
 #define SSrLock              ((void (ONI_FC *)(void *))0x487070)
 #define SSrUnlock            ((void (ONI_FC *)(void *))0x487060)
 #define RB_SLOTS         12               /* snapshots: ticks t-11..t */
+#define RB_CKPTS         ROLLBACK_CHECKPOINTS   /* older snapshots kept for a resync (net.c "Resync") */
 #define RB_BACK          8                /* the test rewinds this far */
 #define RB_MAX_PAGES     2048             /* pages a snapshot holds (8 MB) */
 #define RB_MAX_RUNS      32768
@@ -464,6 +465,8 @@ typedef struct {
 	u8 endc_have[RB_MAX_PAGES];    /* endc holds this page (it was shared when the last tick ended) */
 	u32 endc_ok;                   /* endc holds the last tick's end (no restore since) */
 	u32 amb_lo[RB_SLOTS], amb_hi[RB_SLOTS];   /* SS2 ambient play ids the slot's tick started: (lo, hi] */
+	u8 *ck;                        /* checkpoints: RB_CKPTS snapshots of RB_MAX_PAGES pages, one allocation (see "Checkpoints") */
+	u32 ck_tick[RB_CKPTS], ck_valid[RB_CKPTS], ck_amb[RB_CKPTS], ck_failed;
 	u32 ex_lo[RB_MAX_EXCL], ex_hi[RB_MAX_EXCL], nex;
 	u32 os_learned;                /* pages of Oni's ambient table made known by rb_os_table_known */
 	u32 ph_learned;                /* pages of Oni's physics contexts made known by rb_physics_known */
@@ -628,6 +631,7 @@ static int rb_candidate(const Region *r)
 }
 
 static u8 *slot_page(u32 slot, u32 i) { return g_e->slot[slot] + i * 0x1000; }
+static u8 *ck_page(u32 c, u32 i) { return g_e->ck + (c * RB_MAX_PAGES + i) * 0x1000; }
 
 static int memcmp_pages(const u8 *a, const u8 *b)
 {
@@ -655,6 +659,8 @@ static void rb_learn(u32 p)
 	memset(e->tmask + i * 128, 0, 128);
 	for (u32 s = 0; s < RB_SLOTS; s++)   /* not written in a tick since any of them */
 		if (e->slot_valid[s]) memcpy(slot_page(s, i), (const void *)(p << PAGE_SHIFT), 0x1000);
+	for (u32 c = 0; c < RB_CKPTS; c++)   /* (nor since the checkpoints') */
+		if (e->ck_valid[c]) memcpy(ck_page(c, i), (const void *)(p << PAGE_SHIFT), 0x1000);
 	e->pages[i] = p;
 	e->index[p] = (u16)(i + 1);
 }
@@ -914,6 +920,7 @@ static void rb_start(void)
 		               "alone write)", n);
 	}
 	for (u32 s = 0; s < RB_SLOTS; s++) e->slot_valid[s] = 0;
+	for (u32 c = 0; c < RB_CKPTS; c++) e->ck_valid[c] = 0;
 	e->os_learned = e->ph_learned = 0;
 	rb_os_table_known();   /* known from the start (see "The ambient table as one") */
 	if (e->os_learned) log_msg("rollback: Oni's ambient table (its array, entries and handles) is known from the start: %u page(s)", e->os_learned);
@@ -3136,6 +3143,81 @@ int rollback_restore_tick(u32 tick)
 	GS_TIME_BASE(ONgGameState) = base;
 	e->last_tick = tick;   /* not "the level restarted" */
 	return 1;
+}
+
+/* ---- Checkpoints (net.c "Resync") ---------------------------------------------------------- *
+ * The ring above reaches RB_SLOTS ticks back, a rollback's depth. A desync is seen a second or more
+ * after it began (the state hash every 60 ticks, then the other PC's packet), so /callvote resync
+ * needs older snapshots: net.c keeps the ring's snapshot of every 120th tick once that tick is
+ * final (every player's real input ran), RB_CKPTS of them, the newest replacing the oldest. A
+ * checkpoint is a whole snapshot (every known page; one learned since gets its page as rb_learn
+ * gives the ring's). Restoring one goes through the ring: the checkpoint is copied into its tick's
+ * slot, the other slots are dropped (the ticks after it run again and are taken anew), and
+ * rollback_restore_tick puts it back as for any rollback, its sound clean-up stopping the ambients
+ * started since that tick (the slot's id range runs to now). Checkpoints after the tick restored
+ * belong to the timeline taken back: dropped. A snapshot never leaves its PC: each PC restores its
+ * own copy of the same tick. */
+static int ck_find(u32 tick)
+{
+	Engine *e = g_e;
+	for (u32 c = 0; c < RB_CKPTS; c++)
+		if (e->ck_valid[c] && e->ck_tick[c] == tick) return (int)c;
+	return -1;
+}
+
+int rollback_checkpoint_take(u32 tick, u32 keep_below)
+{
+	Engine *e = g_e;
+	u32 s = tick % RB_SLOTS;
+	int f, c = -1;
+	if (!e || !e->active || !e->slot_valid[s] || e->slot_tick[s] != tick) return 0;
+	if (!e->ck && !e->ck_failed) {
+		e->ck = alloc_own(RB_CKPTS * RB_MAX_PAGES * 0x1000);
+		if (!e->ck) {
+			e->ck_failed = 1;
+			log_msg("rollback: no memory for checkpoints (%u MB): /callvote resync can't go back", RB_CKPTS * RB_MAX_PAGES / 256);
+		}
+	}
+	if (!e->ck) return 0;
+	if ((f = ck_find(tick)) >= 0) c = f;   /* (taken again: the same tick's) */
+	else
+		for (u32 k = 0; k < RB_CKPTS; k++) {     /* a free one, else the oldest that may go */
+			if (!e->ck_valid[k]) { c = (int)k; break; }
+			if (e->ck_tick[k] < keep_below) continue;
+			if (c < 0 || e->ck_tick[k] < e->ck_tick[c]) c = (int)k;
+		}
+	if (c < 0) return 0;
+	memcpy(ck_page((u32)c, 0), slot_page(s, 0), e->npages * 0x1000);
+	e->ck_tick[c] = tick;
+	e->ck_amb[c] = e->amb_lo[s];
+	e->ck_valid[c] = 1;
+	return 1;
+}
+
+int rollback_checkpoint_has(u32 tick) { return g_e && g_e->active && g_e->ck && ck_find(tick) >= 0; }
+
+void rollback_checkpoints_drop(void)
+{
+	if (g_e)
+		for (u32 c = 0; c < RB_CKPTS; c++) g_e->ck_valid[c] = 0;
+}
+
+int rollback_checkpoint_restore(u32 tick)
+{
+	Engine *e = g_e;
+	u32 s = tick % RB_SLOTS;
+	int c;
+	if (!e || !e->active || !e->ck || (c = ck_find(tick)) < 0) return 0;
+	for (u32 k = 0; k < RB_SLOTS; k++) e->slot_valid[k] = 0;
+	memcpy(slot_page(s, 0), ck_page((u32)c, 0), e->npages * 0x1000);
+	e->slot_tick[s] = tick;
+	e->slot_valid[s] = 1;
+	e->has_action[s] = 0;
+	e->amb_lo[s] = e->ck_amb[c];
+	e->amb_hi[s] = SSgAmbientNextId;   /* every ambient the ticks since started is stopped */
+	for (u32 k = 0; k < RB_CKPTS; k++)
+		if (e->ck_valid[k] && e->ck_tick[k] > tick) e->ck_valid[k] = 0;
+	return rollback_restore_tick(tick);
 }
 
 /* report.c: this run's rollback check file, "" if none */

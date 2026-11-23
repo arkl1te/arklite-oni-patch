@@ -16,7 +16,7 @@ Arklite's aim is to be the Oni update that never came.
 - **Join any time**: a warm-up until everyone is ready (F3), and players can join a match in progress.
 - **Matches** with time and score limits, sudden death on a tie, a kill feed and a scoreboard (F1).
 - **Chat** (Enter) in any language, with commands: type /help.
-- **Votes** to change the map, kick a player or restart (/callvote, then Y or N).
+- **Votes** to change the map, kick a player, restart or resync (/callvote, then Y or N).
 - **Mutators**: Daodan for All, No Weapons, Jamming Guns, One Character and more.
 - **Spectate** any game, a full one too.
 - **Dedicated servers**, run from a console.
