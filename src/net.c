@@ -5948,7 +5948,9 @@ static void over_look(u32 count, const u8 *actions, u32 now)
 	u32 n;
 
 	if (!cam || *(u32 *)cam != 1 || !(who = CAM_TARGET(cam)) || !(act = ONrCharacter_GetActive(who))) return;
-	if (who != g_look_who) {
+	/* a new stand starts from where the character looks now (it kept the last stand's direction
+	 * for the same character, so the camera swung there: the next match's end, a playback) */
+	if (who != g_look_who || now - g_look_at > 250) {
 		g_look_who = who;
 		g_look_yaw = CHR_FACING(who) - CHR_FACING_TURN(who) + ACT_AIM_YAW(act);
 		g_look_pitch = ACT_AIM_PITCH(act);
@@ -7132,7 +7134,13 @@ static u32 catchup_frame(u32 count, void *actions, u32 *ticks_run, u32 now)
 	if (!total) {   /* waiting for the host's inputs: the game stands */
 		players_net_frame(0, 0);
 		err = run_update(0, ticks_run);
-		wait_camera(count, actions, now);
+		/* A playback at the game's speed between two of its ticks stands for nothing: the screen
+		 * draws more often than 60 times a second. The stand's camera turn (over_look) there
+		 * turned the camera to its own old direction in every frame without a tick, and the
+		 * next tick turned it back: at 181 frames a second two frames in three, "the camera
+		 * seems to rotate like crazy between frames" (user, 2026-11-23, a playback on Windows;
+		 * 6 degrees and back, caught writing the camera with the page made read-only) */
+		if (!g_playback) wait_camera(count, actions, now);
 		total = 0;
 	}
 	if (ticks_run) *ticks_run = total;
@@ -9176,6 +9184,11 @@ static void ONI_FC camera_update(u32 ticks, u32 edx, u32 arg)
 {
 	u8 *gs = ONgGameState, *cam = gs ? GS_CAMERA(gs) : 0;
 	if (!ticks) rollback_update_end();   /* the frame's call, after the tick loop: no protection kept past it */
+	/* A rollback's re-run: the camera already went through those ticks in their first run (no restore puts it
+	 * back: its page is never restored), so it moves no more here. It eased once more for every re-run tick,
+	 * a jerk forward on every rollback (8 steps at once for an 8-tick one), and a watcher's click could be
+	 * taken by a re-run's update */
+	if (g_rerun) return;
 	if (photo_owns_camera()) return;   /* photo.c moves it itself (single player only) */
 	watch_keys();
 	if (cam && flying()) {

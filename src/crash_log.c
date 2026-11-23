@@ -126,12 +126,14 @@ static long WINAPI fault_handler(u32 **info)
 	}
 	log_stack(R(0xc4));
 #undef R
+	log_flush();   /* (the process may end in the next handler) */
 	if (g_faults == 1) report_crash();   /* its log goes with the next start's problem report */
 	/* the same access violation again at once: the crash's own handling ran into it (a broken
 	 * heap, its lock held), and the Linux host froze there with the game on screen instead of
 	 * closing. Closing now lets the others see this player gone */
 	if (code == 0xc0000005u && rec[3] == g_last_at && GetTickCount() - g_last_ms < 2000) {
 		log_msg("the same fault came back while handling it: closing Oni");
+		log_flush();
 		TerminateProcess(GetCurrentProcess(), code);
 	}
 	g_last_at = rec[3];
@@ -198,4 +200,5 @@ void crash_log_exit(void)
 	__asm__ volatile("movl %%esp, %0" : "=r"(esp));
 	log_msg("process exiting; stack:");
 	log_stack(esp);
+	log_flush();   /* (Windows ended the log's writer thread before this) */
 }

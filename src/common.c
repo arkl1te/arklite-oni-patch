@@ -95,10 +95,133 @@ HANDLE log_file_create(const char *name, char *path)
 	return CreateFileA(path, 0x40000000 /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, 0, 2 /* CREATE_ALWAYS */, 0x80, 0);
 }
 
+/* ---- Log writes on a thread of their own ------------------------------------------------------ *
+ * A write to a file can stop the thread that makes it for a long time: under Wine on btrfs a
+ * WriteFile of one log line took 50-780 ms now and then (2026-11-19 bench), and the main thread
+ * stood still that long, a freeze every PC of the match waited for (2026-11-23 test build: a
+ * 656 ms frame on one PC while its log wrote, the host waiting ~35 frames on its inputs; a
+ * 131 ms tick in a hidden playback). So log_msg and log_write only queue the line (one copy in
+ * memory), and a writer thread writes the queue out in order. Two buffers: lines go into one
+ * while the writer writes the other. log_flush writes everything queued before it returns: Arklite
+ * calls it before a log file is closed or read (problem reports), on a fault and at the process's
+ * exit (where Windows has already ended the writer). */
+__declspec(dllimport) void   WINAPI Sleep(u32);
+__declspec(dllimport) HANDLE WINAPI CreateThread(void *, u32, u32 (WINAPI *)(void *), void *, u32, u32 *);
+__declspec(dllimport) u32    WINAPI GetCurrentThreadId(void);
+
+#define LOGQ_SIZE (256u * 1024)   /* each of the two (a match logs ~10 KB a minute) */
+typedef struct { HANDLE h; u32 n; } LogRec;   /* then n bytes, padded to 4 */
+static u8 g_lq[2][LOGQ_SIZE];
+static u32 g_lq_used[2], g_lq_fill;          /* the buffer lines go into: g_lq_fill */
+static volatile u32 g_lq_lock, g_lq_busy;    /* g_lq_busy: the writer is writing the other buffer */
+static volatile u32 g_lq_lock_tid, g_lq_thread_tid;
+static int g_lq_started;
+
+static void lq_lock(void)
+{
+	u32 me = GetCurrentThreadId(), spins = 0;
+	while (__sync_lock_test_and_set(&g_lq_lock, 1)) {
+		if (g_lq_lock_tid == me) return;   /* (a fault while this thread held it: the crash's lines still go in) */
+		if (++spins > 64) Sleep(spins > 128 ? 1 : 0);
+		if (spins > 640) break;   /* held ~0.5 s: its thread is gone (ended by the process's exit) */
+	}
+	g_lq_lock_tid = me;
+}
+
+static void lq_unlock(void)
+{
+	g_lq_lock_tid = 0;
+	__sync_lock_release(&g_lq_lock);
+}
+
+static void lq_write_buffer(u32 b)
+{
+	u32 at = 0, written;
+	while (at + sizeof(LogRec) <= g_lq_used[b]) {
+		const LogRec *r = (const LogRec *)(g_lq[b] + at);
+		if (r->h != INVALID_HANDLE_VALUE && r->h) WriteFile(r->h, r + 1, r->n, &written, 0);
+		at += sizeof(LogRec) + ((r->n + 3) & ~3u);
+	}
+	g_lq_used[b] = 0;
+}
+
+static u32 WINAPI lq_thread(void *unused)
+{
+	g_lq_thread_tid = GetCurrentThreadId();
+	for (;;) {
+		u32 b;
+		Sleep(15);
+		lq_lock();
+		b = g_lq_fill;
+		if (!g_lq_used[b]) {
+			lq_unlock();
+			continue;
+		}
+		g_lq_fill = b ^ 1;   /* (empty: the writer always leaves the buffer it took empty) */
+		g_lq_busy = 1;
+		lq_unlock();
+		lq_write_buffer(b);
+		g_lq_busy = 0;
+	}
+	return 0;
+}
+
+/* Everything queued, written now by this thread, in order */
+void log_flush(void)
+{
+	if (GetCurrentThreadId() == g_lq_thread_tid) return;
+	for (u32 i = 0; i < 400 && g_lq_busy; i++) Sleep(1);   /* the writer's buffer first (a writer ended by the process's exit never clears it) */
+	lq_lock();
+	if (g_lq_busy) lq_write_buffer(g_lq_fill ^ 1);   /* (what the ended writer had: some lines may come twice) */
+	g_lq_busy = 0;
+	lq_write_buffer(g_lq_fill);
+	lq_unlock();
+}
+
+/* n bytes for the file h, in order with every other log line */
+void log_write(HANDLE h, const void *bytes, u32 n)
+{
+	u32 need = sizeof(LogRec) + ((n + 3) & ~3u), written;
+	if (h == INVALID_HANDLE_VALUE || !h || !n) return;
+	if (need > LOGQ_SIZE) {   /* (never: a line is at most a few KB) */
+		log_flush();
+		WriteFile(h, bytes, n, &written, 0);
+		return;
+	}
+	if (!g_lq_started) {
+		g_lq_started = 1;
+		if (!CreateThread(0, 0x10000, lq_thread, 0, 0, 0)) g_lq_started = 2;
+	}
+	for (;;) {
+		lq_lock();
+		u32 b = g_lq_fill;
+		if (g_lq_used[b] + need <= LOGQ_SIZE && g_lq_started == 1) {
+			LogRec *r = (LogRec *)(g_lq[b] + g_lq_used[b]);
+			r->h = h;
+			r->n = n;
+			memcpy(r + 1, bytes, n);
+			g_lq_used[b] += need;
+			lq_unlock();
+			return;
+		}
+		if (g_lq_started != 1) {   /* no writer thread: as before, at once */
+			lq_unlock();
+			WriteFile(h, bytes, n, &written, 0);
+			return;
+		}
+		lq_unlock();
+		if (GetCurrentThreadId() == g_lq_thread_tid) return;   /* (never) */
+		Sleep(1);   /* both buffers full: the writer is behind, wait for it */
+	}
+}
+
 void log_open(const char *name)
 {
 	char path[MAX_PATH];
-	if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
+	if (g_log != INVALID_HANDLE_VALUE) {
+		log_flush();
+		CloseHandle(g_log);
+	}
 	g_log = log_file_create(name, path);
 	if (g_log != INVALID_HANDLE_VALUE) str_cpy(g_log_path, sizeof g_log_path, path);
 }
@@ -109,7 +232,6 @@ void log_msg(const char *f, ...)
 {
 	char buf[1100];
 	va_list ap;
-	u32 written;
 
 	if (g_log == INVALID_HANDLE_VALUE) return;
 	va_start(ap, f);
@@ -122,7 +244,7 @@ void log_msg(const char *f, ...)
 	}
 	buf[n++] = '\r';
 	buf[n++] = '\n';
-	WriteFile(g_log, buf, n, &written, 0);
+	log_write(g_log, buf, (u32)n);
 }
 
 /* ---- Patching -------------------------------------------------------------------------- */

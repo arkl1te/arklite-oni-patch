@@ -181,13 +181,13 @@ static void out(const char *f, ...)
 {
 	char line[1100];
 	va_list ap;
-	u32 n = 0, written;
+	u32 n = 0;
 	va_start(ap, f);
 	n = (u32)wvsprintfA(line, f, ap);
 	va_end(ap);
 	line[n++] = '\r';
 	line[n++] = '\n';
-	if (g_out != INVALID_HANDLE_VALUE) WriteFile(g_out, line, n, &written, 0);
+	if (g_out != INVALID_HANDLE_VALUE) log_write(g_out, line, n);
 }
 
 static const char *owner(const Region *r, char *buf, u32 size)
@@ -269,6 +269,7 @@ static void report(void)
 	}
 	out("");
 	for (u32 t = 0; t < 5; t++) out("total %s: %d KB", names[t], totals[t]);
+	log_flush();
 	CloseHandle(g_out);
 	g_out = INVALID_HANDLE_VALUE;
 	log_msg("memsurvey: wrote Arklite-memsurvey.txt: ticks only %d KB, both %d KB, frames only %d KB, other threads %d KB",
@@ -958,7 +959,10 @@ static void rb_reset(const char *why)
 	e_os_repairs = 0;
 	g_pool_used_max = 0;
 	g_e->active = 0;
-	if (g_e->vout && g_e->vout != INVALID_HANDLE_VALUE) CloseHandle(g_e->vout);
+	if (g_e->vout && g_e->vout != INVALID_HANDLE_VALUE) {
+		log_flush();
+		CloseHandle(g_e->vout);
+	}
 	g_e->vout = 0;
 }
 
@@ -2454,6 +2458,7 @@ static void rb_rewind_test(u32 tick, void (*body)(void *))
 		out("");
 		out("total: %d samples; game state differences %d; differing pages %d", e->samples_done, e->total_game_bad,
 		    e->total_bad);
+		log_flush();
 		CloseHandle(e->out);
 		e->out = g_out = INVALID_HANDLE_VALUE;
 		log_msg("rollbacktest: done, %d samples; game state differences: %d%s (Arklite-rollbacktest.txt)",
@@ -2555,14 +2560,22 @@ int rollback_test_tick(void *action, void (*body)(void *))
 		rb_start();
 		e->next_sample = tick + 60;
 	}
-	rb_check_allocs();
+	/* An update's next tick, the last one's protection still on (a rollback's re-run, mostly): only
+	 * the camera's tick step and Arklite's own code ran since the last tick, nothing that frees
+	 * Oni's memory or breaks a particle list (a restore does: every restore checks the allocations
+	 * itself, and its re-run's first tick is no such tick). So both checks wait for the update's
+	 * first tick. They were ~45 VirtualQuery calls and a walk over every live particle on every
+	 * re-run tick: 0.3-1.1 ms a tick on a 2026-11-23 Windows host, more with glass shards and SMG
+	 * shells about */
+	int next_in_update = e->gap && !e->reprot_over && e->layout == e->gap_layout;
+	if (!next_in_update) rb_check_allocs();
 	t1 = ph_now(); g_ph[PH_ALLOCS] += t1 - t0; t0 = t1; g_phq[PH_ALLOCS] += g_vq - q0; q0 = g_vq;
 	{
 		u32 grew = e->grow;
 		if (grew) rb_grow();
 		if (grew || !e->heap_walked || !(e->ticks_protected % 60)) rb_heaps_guard();
 	}
-	rb_particles_check(tick);
+	if (!next_in_update) rb_particles_check(tick);
 	rb_os_table_known();   /* the entries moved if the array grew */
 	rb_physics_known();    /* (a level loaded since: made again) */
 	t1 = ph_now(); g_ph[PH_BEFORE] += t1 - t0; t0 = t1; g_phq[PH_BEFORE] += g_vq - q0; q0 = g_vq;

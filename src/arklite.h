@@ -64,6 +64,8 @@ HANDLE log_file_create(const char *name, char *path);   /* path: MAX_PATH, gets 
 void log_open(const char *name);
 const char *log_path(void);                   /* this session's log, e.g. logs\Arklite_2026-10-29_01-00-27.log */
 void log_msg(const char *f, ...);              /* one line, CRLF appended */
+void log_write(HANDLE h, const void *bytes, u32 n);   /* n bytes for a log file, queued in order with log_msg's (written by a thread) */
+void log_flush(void);                          /* everything queued, written now (before a log file is closed or read) */
 
 /* Rewrite an instruction after checking its current bytes; logs and returns 0 on a mismatch. */
 int patch_push_imm32(u32 addr, u32 expected, u32 value);

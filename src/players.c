@@ -242,13 +242,18 @@ static u8 *character(int index)
 	return GS_CHARACTERS(ONgGameState) + index * CHR_SIZE;
 }
 
-/* Slot s (1..) has its character: a player character (charType 0) that isn't Konoko */
+/* Slot s (1..) has its character: a player character (charType 0) that isn't Konoko. Konoko is the
+ * one net.c's display put aside while it draws for another player (that player sits in gs+0xac then):
+ * against gs+0xac, a watcher's player was no player during the drawing, and the watch the click
+ * had just started went back to free flight the next frame ("the camera only follows your
+ * coordinates once", /bug 2026-11-23: the host watching a joiner; any watcher watching anyone but
+ * the host) */
 static int slot_valid(int s)
 {
-	u8 *c;
+	u8 *c, *konoko = net_swapped_konoko() ? net_swapped_konoko() : GS_PLAYER(ONgGameState);
 	if (s < 1 || s >= PL || g_pl[s] < 0) return 0;
 	c = character(g_pl[s]);
-	return (CHR_FLAGS(c) & CHR_INUSE) && CHR_TYPE(c) == 0 && c != GS_PLAYER(ONgGameState);
+	return (CHR_FLAGS(c) & CHR_INUSE) && CHR_TYPE(c) == 0 && c != konoko;
 }
 
 /* A player character no slot has (charType 0, not Konoko), in index order, or -1: for a slot

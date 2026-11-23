@@ -449,6 +449,7 @@ void report_net(u32 reason, const char *session, int slot, u32 tick, const char 
 	j->slot = (u32)slot;
 	j->tick = tick;
 	str_cpy(j->session, sizeof j->session, session);
+	log_flush();   /* (the lines queued so far are in the file) */
 	job_add(j, log_path());
 	job_add(j, sysinfo_path());   /* the machine and setup dump (sysinfo.c) */
 	job_add(j, dump1);
@@ -465,6 +466,7 @@ void report_bug(const char *session, int slot, u32 tick, const char *note, const
 	j->slot = (u32)slot;
 	j->tick = tick;
 	str_cpy(j->session, sizeof j->session, session);
+	log_flush();   /* (the lines queued so far are in the file) */
 	job_add(j, log_path());
 	job_add(j, sysinfo_path());
 	job_add(j, note);
