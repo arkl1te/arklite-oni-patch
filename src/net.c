@@ -172,8 +172,9 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           28   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
-                                 28: and a sequence number with the receiver's counts ("Lost input packets") */
+#define PROTO           29   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+                                 28: and a sequence number with the receiver's counts ("Lost input packets");
+                                 29: their inputs as changes ("Inputs as changes") */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -355,8 +356,8 @@ typedef struct {
 /* Inputs. A joiner sends its own player's to the host; the host sends each joiner everyone
  * else's (its own and the other joiners' as they came in), so every PC gets every player's input
  * for every tick. Each stream is one player's inputs for ticks first..first+count-1 (0x30 bytes
- * each, after the Stream). */
-typedef struct { u32 first; u16 slot, count; } Stream;
+ * each, sent as their changes after the Stream: "Inputs as changes"). */
+typedef struct { u32 first; u16 slot, count; } Stream;   /* then count records, each as rec_put writes it */
 typedef struct {
 	PktHead h;
 	u32 ack[NPL];          /* the sender has player p's inputs for ticks < ack[p] */
@@ -2319,11 +2320,54 @@ static u32 sig_for(int l)
 	return s;
 }
 
+/* Inputs as changes (protocol 29, roadmap step 1 C, 2026-11-23). The 2/3/4-player lab (docs "Roadmap step 1 A"):
+ * PKT_INPUT was 99.7% of the traffic, and the host's upload grew 13x from 2 to 4 players (334 KB/s), mostly 48-byte
+ * records sent again in every packet until acknowledged. A tick's record is mostly the one before it (recorded
+ * matches: 0.2-0.3 of its 12 words change a tick), so a stream's records go as changes: a 16-bit mask of the words
+ * that differ from the record before it in the same stream of the same packet (the first: from all zeros), then
+ * those words. Nothing refers to another packet, so a lost or reordered packet can't make two PCs read a record
+ * differently: the receiver gets exactly the 48 bytes the sender has. A 5-record stream: 240 bytes before, ~15 on
+ * average after (54 at the 99th percentile). */
+#define REC_MAX_BYTES   (2 + 0x30)   /* a record changed in every word */
+#define PKT_INPUT_MAX   1400         /* send_inputs stops adding records here (one IP packet, no fragments) */
+
+static u8 *rec_put(u8 *out, const u32 *rec, const u32 *prev)
+{
+	u8 *m = out;
+	u16 mask = 0;
+	out += 2;
+	for (int w = 0; w < 12; w++)
+		if (rec[w] != (prev ? prev[w] : 0)) {
+			mask |= (u16)(1u << w);
+			memcpy(out, &rec[w], 4);
+			out += 4;
+		}
+	memcpy(m, &mask, 2);
+	return out;
+}
+
+/* rec: the record before (zeros for a stream's first), made the next one; 0 if the bytes run out or don't fit */
+static const u8 *rec_get(const u8 *data, const u8 *end, u32 *rec)
+{
+	u16 mask;
+	if (data + 2 > end) return 0;
+	memcpy(&mask, data, 2);
+	data += 2;
+	if (mask >> 12) return 0;
+	for (int w = 0; w < 12; w++)
+		if (mask >> w & 1) {
+			if (data + 4 > end) return 0;
+			memcpy(&rec[w], data, 4);
+			data += 4;
+		}
+	return data;
+}
+
 /* Every input link l's PC hasn't acknowledged (at most MAX_SEND in all, shared between the
  * players): a joiner's own, or on the host every player's but the joiner's */
 static void send_inputs(int l)
 {
-	static u8 buf[sizeof(PktInput) + 2 * NPL * sizeof(Stream) + MAX_SEND * 0x30];   /* (two streams a player at most) */
+	static u8 buf[sizeof(PktInput) + 2 * NPL * sizeof(Stream) + MAX_SEND * REC_MAX_BYTES];   /* (two streams a player at most) */
 	PktInput *p = (PktInput *)buf;
 	Link *k = &g_link[l];
 	u8 *out = buf + sizeof *p;
@@ -2387,13 +2431,24 @@ static void send_inputs(int l)
 		k->sent_hi[q] = to;
 		for (u32 r = 0; r < parts; r++) {
 			Stream *st = (Stream *)out;
+			const u32 *prev = 0;
+			u32 j;
 			if (!part[r][1]) continue;
+			if (out + sizeof *st + REC_MAX_BYTES > buf + PKT_INPUT_MAX) break;
 			st->first = part[r][0];
 			st->slot = (u16)q;
-			st->count = (u16)part[r][1];
 			out += sizeof *st;
-			for (u32 j = 0; j < part[r][1]; j++, out += 0x30) memcpy(out, g_in[q][(part[r][0] + j) % RING], 0x30);
+			for (j = 0; j < part[r][1] && out + REC_MAX_BYTES <= buf + PKT_INPUT_MAX; j++) {   /* "Inputs as changes" */
+				const u32 *rec = g_in[q][(part[r][0] + j) % RING];
+				out = rec_put(out, rec, prev);
+				prev = rec;
+			}
+			st->count = (u16)j;
 			p->nstreams++;
+			if (j < part[r][1]) {   /* (full: the rest goes in the next packet, the newest ones as new) */
+				if (k->sent_hi[q] > part[r][0] + j) k->sent_hi[q] = part[r][0] + j;
+				break;
+			}
 		}
 	}
 	p->seq = ++k->out_seq;
@@ -2956,10 +3011,16 @@ static void on_input(int l, const PktInput *p, u32 size)
 	}
 	for (u32 i = 0; i < p->nstreams; i++) {
 		const Stream *st = (const Stream *)data;
+		static u32 recs[MAX_SEND][12];
 		int q;
 		if (data + sizeof *st > end) return;
 		data += sizeof *st;
-		if (st->count > MAX_SEND || data + st->count * 0x30 > end) return;
+		if (st->count > MAX_SEND || st->slot >= NPL) return;
+		for (u32 j = 0; j < st->count; j++) {   /* "Inputs as changes" */
+			if (j) memcpy(recs[j], recs[j - 1], 0x30);
+			else memset(recs[0], 0, 0x30);
+			if (!(data = rec_get(data, end, recs[j]))) return;
+		}
 		q = st->slot;
 		/* joining: its own inputs before it's in only tell how far it is */
 		if (g_mode == NET_HOST && q == l && absent(q) && k->joining == 2 && st->first <= k->spect_gen &&
@@ -2970,18 +3031,17 @@ static void on_input(int l, const PktInput *p, u32 size)
 			for (u32 j = 0; j < st->count; j++) {
 				u32 t = st->first + j, slot = t % RING;
 				if (t < g_have[q] || t >= g_ticks + RING - 8) continue;
-				memcpy(g_in[q][slot], data + j * 0x30, 0x30);
+				memcpy(g_in[q][slot], recs[j], 0x30);
 				strip(g_in[q][slot]);
 				g_in_at[q][slot] = t + 1;
 			}
 			while (g_in_at[q][g_have[q] % RING] == g_have[q] + 1) g_have[q]++;
 			{   /* (one sample a player: its newest stream, the last of its two) */
-				const Stream *nx = (const Stream *)(data + st->count * 0x30);
+				const Stream *nx = (const Stream *)data;
 				int more = (const u8 *)(nx + 1) <= end && nx->slot == st->slot;
 				if (st->count && g_rb_started && !more) lagometer_packet(q, (int)g_ticks - (int)(st->first + st->count - 1));
 			}
 		}
-		data += st->count * 0x30;
 	}
 	if (g_mode == NET_JOIN && l == 0) g_rs_floor = p->rs_floor;   /* (which checkpoints to keep: the host's say) */
 	if (g_mode == NET_JOIN && l == 0 && p->rs_gen > g_rs_gen && !g_rs_want) {   /* the host resynced ("Resync") */

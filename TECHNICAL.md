@@ -641,6 +641,10 @@ players 2, 3 and 4 (the next IsPlayer characters) in the order they joined, and 
 between them. Each joiner talks only to the host, which passes every player's input on to the
 others, so only the host needs an open port. A game takes up to the host's **Max players**, and no
 more than the map has spawn points; anyone past that hears the server is full.
+Inputs travel as changes: each tick's input record carries only the words that differ from the tick
+before it in the same packet, so a 4-player host uploads about 89 KB/s (it was 333 KB/s). Known limit: an input
+packet holds at most 1400 bytes, and when one is full, a player's newest inputs can wait for the next packet
+(about a frame later) instead of going at once; in tests packets averaged 257 bytes, far from full.
 Every PC needs the same Arklite, the same AE and the same map, and must start it the same way.
 The host checks this when someone joins: if a joiner's Arklite, Daodan, `daodan.ini`
 gameplay settings, `level0_Final` files or map folder (`GameDataFolder/CustomLevels/<map>`) aren't
