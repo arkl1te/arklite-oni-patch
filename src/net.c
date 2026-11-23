@@ -172,9 +172,9 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           29   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+#define PROTO           30   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
                                  28: and a sequence number with the receiver's counts ("Lost input packets");
-                                 29: their inputs as changes ("Inputs as changes") */
+                                 29: their inputs as changes ("Inputs as changes"); 30: packed ("Compact input packets") */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -377,7 +377,8 @@ typedef struct {
 	u32 rs_floor;          /* host: checkpoints before this tick are kept for the next resync (0: none) */
 	u32 seq;               /* the sender's PKT_INPUTs to this receiver, counted from 1 ("Lost input packets", protocol 28) */
 	u32 rx_got, rx_lost;   /* the sender's count of the receiver's PKT_INPUTs this level: came, lost on the way */
-	u32 sum;               /* input_sum: the packet's bytes after the header, this field left out ("Damaged input packets") */
+	u32 sum;               /* input_wire_sum: the packet's bytes after the header, this field left out ("Damaged input packets"; on
+	                          the wire in WireIn: "Compact input packets") */
 } PktInput;
 typedef struct {
 	PktHead h;
@@ -2299,13 +2300,93 @@ static void send_lobby_all(int go)
  * bytes but the header's; one that doesn't add up is dropped whole (the next packet resends everything not
  * acknowledged) and counted: `net: a damaged input packet from ...` (the first 8 a session) and
  * the count at the level's end. */
-static u32 input_sum(const PktInput *p, u32 size)
+/* Compact input packets (protocol 30, roadmap step 1 C part 2, 2026-11-23). PktInput stays the in-memory form; on
+ * the wire it was the whole struct, 172 bytes before any input: once the inputs went as changes it was two thirds of
+ * the host's upload (docs "Roadmap step 1 C"). Now a fixed part (WireIn), then the loss counts in every 8th packet,
+ * then ack[] up to the last place that has one, then, from the host only, its own fields (who left, who's absent,
+ * the resync's, base[] and ping[] up to the last place in use): joiners' packets never carried anything the host
+ * reads there. input_unpack makes the full PktInput again, with what isn't sent as the sender had it (zeros; ping
+ * 0xffff, "not known"), so on_input reads the same values as before. The sum (input_wire_sum) covers every byte
+ * after the PktHead but its own. */
+#define WIRE_HOST  1   /* the host's fields follow */
+#define WIRE_LOSS  2   /* rx_got, rx_lost follow */
+typedef struct {
+	PktHead h;
+	u8 flags, nack, nstreams, nplaces;
+	u32 sum;
+	u32 hash_tick, hash, stamp, echo, held, seq, rs_gen;
+	int adv;
+} WireIn;
+#define WIRE_HOST_U32S 8   /* gone, left, nplayers, absent, oos, rs_tick, rs_secs, rs_floor */
+#define WIRE_MAX   (sizeof(WireIn) + 8 + NPL * 4 + WIRE_HOST_U32S * 4 + NPL * 6)
+
+static u32 input_wire_sum(const u8 *b, u32 size)
 {
-	u32 at = (u32)((const u8 *)&p->sum - (const u8 *)p), h = 0x811c9dc5u;
+	u32 at = (u32)__builtin_offsetof(WireIn, sum), h = 0x811c9dc5u;
 	/* (not the header: send_addr writes the receiver's key into it after this; magic, protocol and
 	 * key are checked on their own) */
-	h = fnv(h, (const u8 *)p + sizeof p->h, at - sizeof p->h);
-	return fnv(h, (const u8 *)p + at + 4, size - at - 4);
+	h = fnv(h, b + sizeof(PktHead), at - sizeof(PktHead));
+	return fnv(h, b + at + 4, size - at - 4);
+}
+
+static u8 *put32(u8 *o, u32 v) { memcpy(o, &v, 4); return o + 4; }
+static const u8 *get32(const u8 *i, u32 *v) { memcpy(v, i, 4); return i + 4; }
+
+/* p's header packed into out (WIRE_MAX at most); returns the end */
+static u8 *input_pack(const PktInput *p, int loss, u8 *out)
+{
+	WireIn w;
+	u32 nack = 0, nplaces = 0;
+	u8 *o = out + sizeof w;
+	int host = g_mode == NET_HOST;
+	for (u32 q = 0; q < NPL; q++) if (p->ack[q]) nack = q + 1;
+	for (u32 q = 0; q < NPL; q++) if (p->base[q] || p->ping[q] != 0xffff) nplaces = q + 1;
+	memset(&w, 0, sizeof w);
+	w.h = p->h;
+	w.flags = (u8)((host ? WIRE_HOST : 0) | (loss ? WIRE_LOSS : 0));
+	w.nack = (u8)nack;
+	w.nstreams = (u8)p->nstreams;
+	w.nplaces = (u8)(host ? nplaces : 0);
+	w.hash_tick = p->hash_tick, w.hash = p->hash, w.stamp = p->stamp, w.echo = p->echo, w.held = p->held;
+	w.seq = p->seq, w.rs_gen = p->rs_gen, w.adv = p->adv;
+	if (loss) o = put32(put32(o, p->rx_got), p->rx_lost);
+	for (u32 q = 0; q < nack; q++) o = put32(o, p->ack[q]);
+	if (host) {
+		const u32 f[WIRE_HOST_U32S] = { p->gone, p->left, p->nplayers, p->absent, p->oos, p->rs_tick, p->rs_secs, p->rs_floor };
+		for (int i = 0; i < WIRE_HOST_U32S; i++) o = put32(o, f[i]);
+		for (u32 q = 0; q < nplaces; q++) o = put32(o, p->base[q]);
+		for (u32 q = 0; q < nplaces; q++, o += 2) memcpy(o, &p->ping[q], 2);
+	}
+	memcpy(out, &w, sizeof w);
+	return o;
+}
+
+/* The full PktInput from a packet's bytes; *data: where its streams start. 0: too short or doesn't fit. *loss: it
+ * carried rx_got/rx_lost */
+static int input_unpack(const u8 *b, u32 size, PktInput *p, const u8 **data, int *loss)
+{
+	WireIn w;
+	const u8 *i = b + sizeof w, *end = b + size;
+	if (size < sizeof w) return 0;
+	memcpy(&w, b, sizeof w);
+	if (w.nack > NPL || w.nplaces > NPL || w.nstreams > 2 * NPL) return 0;   /* (send_inputs: two streams a player at most) */
+	if (i + ((w.flags & WIRE_LOSS) ? 8 : 0) + w.nack * 4 + ((w.flags & WIRE_HOST) ? WIRE_HOST_U32S * 4 + w.nplaces * 6 : 0) > end) return 0;
+	memset(p, 0, sizeof *p);
+	for (int q = 0; q < NPL; q++) p->ping[q] = 0xffff;
+	p->h = w.h;
+	p->hash_tick = w.hash_tick, p->hash = w.hash, p->stamp = w.stamp, p->echo = w.echo, p->held = w.held;
+	p->seq = w.seq, p->rs_gen = w.rs_gen, p->adv = w.adv, p->sum = w.sum, p->nstreams = w.nstreams;
+	*loss = (w.flags & WIRE_LOSS) != 0;
+	if (*loss) i = get32(get32(i, &p->rx_got), &p->rx_lost);
+	for (u32 q = 0; q < w.nack; q++) i = get32(i, &p->ack[q]);
+	if (w.flags & WIRE_HOST) {
+		u32 *f[WIRE_HOST_U32S] = { &p->gone, &p->left, &p->nplayers, &p->absent, &p->oos, &p->rs_tick, &p->rs_secs, &p->rs_floor };
+		for (int k = 0; k < WIRE_HOST_U32S; k++) i = get32(i, f[k]);
+		for (u32 q = 0; q < w.nplaces; q++) i = get32(i, &p->base[q]);
+		for (u32 q = 0; q < w.nplaces; q++, i += 2) memcpy(&p->ping[q], i, 2);
+	}
+	*data = i;
+	return 1;
 }
 
 /* What a PKT_INPUT to link l carries: if it changes, a new one goes at once */
@@ -2367,10 +2448,12 @@ static const u8 *rec_get(const u8 *data, const u8 *end, u32 *rec)
  * players): a joiner's own, or on the host every player's but the joiner's */
 static void send_inputs(int l)
 {
-	static u8 buf[sizeof(PktInput) + 2 * NPL * sizeof(Stream) + MAX_SEND * REC_MAX_BYTES];   /* (two streams a player at most) */
-	PktInput *p = (PktInput *)buf;
+	static u8 buf[WIRE_MAX + 2 * NPL * sizeof(Stream) + MAX_SEND * REC_MAX_BYTES];   /* (two streams a player at most) */
+	static u8 sbuf[2 * NPL * sizeof(Stream) + MAX_SEND * REC_MAX_BYTES];   /* the streams, before the header ("Compact input packets") */
+	static PktInput pk;
+	PktInput *p = &pk;
 	Link *k = &g_link[l];
-	u8 *out = buf + sizeof *p;
+	u8 *out = sbuf, *const send_end = sbuf + (PKT_INPUT_MAX - WIRE_MAX);   /* (the streams' room: the packet less the largest header) */
 	int send[NPL], nsend = 0;
 	u32 per;
 
@@ -2434,11 +2517,14 @@ static void send_inputs(int l)
 			const u32 *prev = 0;
 			u32 j;
 			if (!part[r][1]) continue;
-			if (out + sizeof *st + REC_MAX_BYTES > buf + PKT_INPUT_MAX) break;
+			if (out + sizeof *st + REC_MAX_BYTES > send_end) {   /* (full: none of this part's went) */
+				if (k->sent_hi[q] > part[r][0]) k->sent_hi[q] = part[r][0];
+				break;
+			}
 			st->first = part[r][0];
 			st->slot = (u16)q;
 			out += sizeof *st;
-			for (j = 0; j < part[r][1] && out + REC_MAX_BYTES <= buf + PKT_INPUT_MAX; j++) {   /* "Inputs as changes" */
+			for (j = 0; j < part[r][1] && out + REC_MAX_BYTES <= send_end; j++) {   /* "Inputs as changes" */
 				const u32 *rec = g_in[q][(part[r][0] + j) % RING];
 				out = rec_put(out, rec, prev);
 				prev = rec;
@@ -2454,8 +2540,14 @@ static void send_inputs(int l)
 	p->seq = ++k->out_seq;
 	p->rx_got = k->in_got;
 	p->rx_lost = k->in_lost;
-	p->sum = input_sum(p, (u32)(out - buf));
-	send_link(l, buf, (u32)(out - buf));
+	{   /* "Compact input packets": the header, the streams after it, the sum over both */
+		u8 *e = input_pack(p, !(k->out_seq & 7), buf);
+		u32 n = (u32)(out - sbuf), size = (u32)(e - buf) + n, sum;
+		memcpy(e, sbuf, n);
+		sum = input_wire_sum(buf, size);
+		memcpy(buf + __builtin_offsetof(WireIn, sum), &sum, 4);
+		send_link(l, buf, size);
+	}
 	k->sent_sig = sig_for(l);
 }
 
@@ -2944,31 +3036,36 @@ static void loss_text(char *out, u32 size, int since)
 
 /* A PKT_INPUT came: 0 if it's damaged (dropped). Counted as come in any state ("Lost input packets": one that
  * comes while this PC isn't running the match yet, or any more, isn't taken, but it isn't lost either) */
-static int input_arrived(int l, const PktInput *p, u32 size)
+static int input_arrived(int l, const u8 *b, u32 size, PktInput *p, const u8 **data)
 {
 	Link *k = &g_link[l];
 	u32 lost;
-	if (size < sizeof *p || p->nstreams > 2 * NPL) return 0;   /* (send_inputs: two streams a player at most) */
-	if (input_sum(p, size) != p->sum) {   /* "Damaged input packets" */
+	int loss;
+	if (!input_unpack(b, size, p, data, &loss)) return 0;   /* ("Compact input packets") */
+	if (input_wire_sum(b, size) != p->sum) {   /* "Damaged input packets" */
 		if (g_bad_input_packets++ < 8)
 			log_msg("net: a damaged input packet from %s (player %d, %u bytes, its sum %08x, its bytes' %08x): dropped, the next one "
-			        "resends its inputs", g_mode == NET_HOST ? mp_name(l) : "the host", l + 1, size, p->sum, input_sum(p, size));
+			        "resends its inputs", g_mode == NET_HOST ? mp_name(l) : "the host", l + 1, size, p->sum, input_wire_sum(b, size));
 		return 0;
 	}
 	lost = seq_note(k, p->seq);
-	k->their_got = p->rx_got;
-	k->their_lost = p->rx_lost;
+	if (loss) {   /* (in every 8th packet) */
+		k->their_got = p->rx_got;
+		k->their_lost = p->rx_lost;
+	}
 	if (g_rb_started) lagometer_link(lost);
 	return 1;
 }
 
-static void on_input(int l, const PktInput *p, u32 size)
+static void on_input(int l, const u8 *b, u32 size)
 {
+	static PktInput pk;
+	const PktInput *p = &pk;
 	Link *k = &g_link[l];
-	const u8 *data = (const u8 *)(p + 1), *end = (const u8 *)p + size;
+	const u8 *data, *end = b + size;
 	u32 now = GetTickCount();
 
-	if (!input_arrived(l, p, size)) return;
+	if (!input_arrived(l, b, size, &pk, &data)) return;
 	for (int q = 0; q < NPL && q < (int)g_nplayers; q++) {
 		if (p->ack[q] > k->ack[q] && p->ack[q] <= have_of(q)) k->ack[q] = p->ack[q];
 		if (g_mode == NET_HOST && p->ack[q] >= g_base[q]) k->knows |= 1u << q;
@@ -6907,9 +7004,11 @@ static void receive(void)
 		} else if (h->type == PKT_INPUT && (g_state == S_RUN || g_state == S_OVER)) {
 			g_link[l].last_recv = GetTickCount();
 			if (!g_ninputs_recv++) log_msg("net: first input from %s", g_mode == NET_HOST ? "a joiner" : "the host");
-			on_input(l, (const PktInput *)buf, n);
+			on_input(l, (const u8 *)buf, (u32)n);
 		} else if (h->type == PKT_INPUT) {
-			input_arrived(l, (const PktInput *)buf, (u32)n);   /* (not taken in this state, but not lost: "Lost input packets") */
+			static PktInput pk;
+			const u8 *d;
+			input_arrived(l, (const u8 *)buf, (u32)n, &pk, &d);   /* (not taken in this state, but not lost: "Lost input packets") */
 		} else if (h->type == PKT_NAME && g_mode == NET_HOST && (u32)n >= sizeof(PktName)) {
 			const PktName *p = (const PktName *)buf;
 			char name[MP_NAME_MAX];
@@ -8611,6 +8710,49 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 		g_fr_rb_us = 0;
 	}
 	if (g_rs_want) rs_rewind(now);   /* a resync ("Resync") */
+	/* This frame's own input first, sent before the rollback below (2026-11-23, roadmap step 1 C part 2): its
+	 * restore and re-run took 1-5 ms (more on slow PCs) between the inputs coming in and this PC's going out, and the
+	 * host sent each joiner two packets a frame (the inputs it passed on at once after receive(), then its own after
+	 * the rollback): now one, with both. Nothing here depends on the rollback: the clock, the inputs that came, and
+	 * g_ticks, which the re-run brings back to where it was; make_input reads only this PC's menus and bookkeeping. */
+	/* this frame's ticks: as many as the clock asks, one fewer now and then while ahead of the
+	 * others (time sync), and never further past the last real input of any player than the
+	 * snapshots reach */
+	u32 n = wanted, avail = remote_min();
+	/* a spectator half the ring behind the host (a long stall, or inputs lost past what the host keeps
+	 * for it): it catches up again from the session's history, quietly (no one waits for it anyway) */
+	if (g_mode == NET_JOIN && spect_place(g_slot) && g_link[0].adv_known && g_link[0].adv > RING / 2) {
+		log_msg("net: this spectator is %d ticks behind the host: catching up again", g_link[0].adv);
+		g_quiet_end = 1;
+		back_to_lobby("a spectator far behind: catching up again");
+		g_quiet_end = 0;
+		if (ticks_run) *ticks_run = 0;
+		return 0;
+	}
+	if (g_joining == 2 && g_ticks + 2 < avail) n = avail - g_ticks;   /* just caught up: through the inputs that came */
+	if (n > 6) n = 6;
+	if (n && ahead() >= 2 && (int)(g_ticks - g_sync_skip_at) >= SYNC_EVERY) {
+		n--;
+		g_sync_skip_at = g_ticks;
+		g_sync_skipped++;
+	}
+	if (g_ticks + n > avail + RB_AHEAD) {
+		u32 can = avail + RB_AHEAD > g_ticks ? avail + RB_AHEAD - g_ticks : 0;
+		g_lag_waited = 1;
+		g_stall_frames++;
+		g_stall_ticks += n - can;
+		n = can;
+		for (int p = 0; p < (int)g_nplayers; p++)   /* whose input held it (remote_min's) */
+			if (remote(p) && g_have[p] == avail) {
+				g_wait_by[p]++;
+				break;
+			}
+	}
+	if ((count & 0xffff) && actions) take_record((const u32 *)actions);
+	while (g_gen < g_ticks + n) make_input();
+	if (g_mode == NET_HOST) joining_frame();
+	hist_append();   /* every PC: the host's history for joiners, everyone's recording */
+	send_inputs_due(now);
 	for (int p = 0; p < (int)g_nplayers; p++) {
 		if (!remote(p)) continue;
 		u32 upto = g_have[p] < g_ticks ? g_have[p] : g_ticks;
@@ -8672,44 +8814,6 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 	publish_verified();
 	ck_frame();
 
-	/* this frame's ticks: as many as the clock asks, one fewer now and then while ahead of the
-	 * others (time sync), and never further past the last real input of any player than the
-	 * snapshots reach */
-	u32 n = wanted, avail = remote_min();
-	/* a spectator half the ring behind the host (a long stall, or inputs lost past what the host keeps
-	 * for it): it catches up again from the session's history, quietly (no one waits for it anyway) */
-	if (g_mode == NET_JOIN && spect_place(g_slot) && g_link[0].adv_known && g_link[0].adv > RING / 2) {
-		log_msg("net: this spectator is %d ticks behind the host: catching up again", g_link[0].adv);
-		g_quiet_end = 1;
-		back_to_lobby("a spectator far behind: catching up again");
-		g_quiet_end = 0;
-		if (ticks_run) *ticks_run = 0;
-		return 0;
-	}
-	if (g_joining == 2 && g_ticks + 2 < avail) n = avail - g_ticks;   /* just caught up: through the inputs that came */
-	if (n > 6) n = 6;
-	if (n && ahead() >= 2 && (int)(g_ticks - g_sync_skip_at) >= SYNC_EVERY) {
-		n--;
-		g_sync_skip_at = g_ticks;
-		g_sync_skipped++;
-	}
-	if (g_ticks + n > avail + RB_AHEAD) {
-		u32 can = avail + RB_AHEAD > g_ticks ? avail + RB_AHEAD - g_ticks : 0;
-		g_lag_waited = 1;
-		g_stall_frames++;
-		g_stall_ticks += n - can;
-		n = can;
-		for (int p = 0; p < (int)g_nplayers; p++)   /* whose input held it (remote_min's) */
-			if (remote(p) && g_have[p] == avail) {
-				g_wait_by[p]++;
-				break;
-			}
-	}
-	if ((count & 0xffff) && actions) take_record((const u32 *)actions);
-	while (g_gen < g_ticks + n) make_input();
-	if (g_mode == NET_HOST) joining_frame();
-	hist_append();   /* every PC: the host's history for joiners, everyone's recording */
-	send_inputs_due(now);
 	if (now - g_last_stall_log >= STALL_LOG_MS) {
 		char pings[200], lost[800];
 		ping_log(pings, sizeof pings);
@@ -8883,9 +8987,8 @@ static u32 net_update_frame(u32 count, void *actions, u32 *ticks_run)
 
 	receive();
 	now = GetTickCount();   /* after receive(), which stamps last_recv: now - last_recv mustn't wrap */
-	/* the host passes the inputs that just came on at once: before, they left after this frame's
-	 * rollback and ticks (20-60 ms with 4 players), on every joiner's inputs to every other joiner */
-	if (g_mode == NET_HOST && g_state == S_RUN && ROLLING) send_inputs_due(now);
+	/* (the host passes the inputs that just came on in rolling_frame's send, before its rollback: one packet a
+	 * joiner a frame with its own; this used to be a send of its own here, 2026-11-23) */
 	vote_keys();
 	vote_frame(now);   /* (a passed map vote reloads the level: S_IDLE below) */
 	send_names(now);
