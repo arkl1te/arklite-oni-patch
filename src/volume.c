@@ -21,6 +21,12 @@
  * in 0x488000..0x489800) follow the Music volume. The master volume itself (0x5eb71c) is
  * left alone, since the engine uses it for its own fades.
  *
+ * The music player (music.c) starts its own plays here (volume_music_start: Music, never the
+ * level's) and silences the level's music, the plays sound_music_start started, only at
+ * DirectSound: the scripts' plays run on unheard (volume_level_mute). It pauses
+ * either kind's channels (volume_music_pause) as the pause menu does each channel (0x484620, and
+ * 0x4849a0 to play it again), and reads which level music plays now (volume_level_music_now).
+ *
  * Options dialog (0x98, proc 0x4d25c0). The stock item 102 (Overall Volume) becomes Sound
  * Volume; Music (111) and Voice (112) are cloned from it below, and the three rows are
  * spread over the Sound box. Values (0..100) are saved in Arklite.ini, [volume]. */
@@ -58,6 +64,16 @@ enum { CAT_SOUND, CAT_MUSIC, CAT_VOICE, CAT_COUNT };
 #define DSrBuffer_SetVolume(b) (*(long (__stdcall **)(void *, long))(*(u8 **)(b) + 0x3c))
 #define DSBVOLUME_MIN        (-10000)
 #define SSrPlay_Update       ((u32 (ONI_FC *)(u8 *, u32))0x480c20)
+/* ECX channel: IDirectSoundBuffer::Stop with the channel marked paused (+0x1b bit 4), and Play again
+ * (both only for a channel playing, +0x1b bit 0: the pause menu's 0x4835d0 and 0x483660 loops) */
+#define SSrChannel_Pause     ((void (ONI_FC *)(u8 *))0x484620)
+#define SSrChannel_Resume    ((void (ONI_FC *)(u8 *))0x4849a0)
+#define SSmChannel_Playing(c) ((c)[0x1b] & 1)
+#define SSmChannel_Paused(c)  ((c)[0x1b] >> 4 & 1)
+/* A play's stage (+4): 0 none, 1 done, 2 start, 3-4 in sound, 5-6 body, 7 body stopping, 8-9 out
+ * sound, 10 not audible, 11 detail only (BFW_SoundSystem2.c SScPAStage_*) */
+#define SS_STAGE_STOPPING    7
+#define SS_STAGE_OUT_PLAYING 9
 /* ECX ambient, EDX &volume; returns the play id or -1 */
 #define SSrAmbient_Start2D   ((u32 (ONI_FC *)(void *, float *))0x4823a0)
 /* ECX ambient, EDX position, 4 optional pointers on the stack (ret 0x10) */
@@ -217,10 +233,12 @@ static int play_category(u8 *play)
 	return CAT_SOUND;
 }
 
-static int channel_category(u8 *channel)
+/* The channel's category, and the play that owns it (0 if none found) */
+static int channel_category_play(u8 *channel, u8 **owner)
 {
 	u8 *play = g_play;
 
+	*owner = play;
 	if (play && g_starting != CAT_SOUND) return g_starting;
 	if (!play && SSgPlays) {
 		for (u32 i = 0; i < SSgPlayCount; i++) {
@@ -231,7 +249,15 @@ static int channel_category(u8 *channel)
 			}
 		}
 	}
+	*owner = play;
+	if (play && music_play_owned(SSmPlay_ID(play))) return CAT_MUSIC;   /* (the player's: never left untagged) */
 	return play ? play_category(play) : CAT_SOUND;
+}
+
+static int channel_category(u8 *channel)
+{
+	u8 *play;
+	return channel_category_play(channel, &play);
 }
 
 int volume_channel_is_music(u8 *channel) { return channel_category(channel) == CAT_MUSIC; }
@@ -253,6 +279,133 @@ u32 volume_music_playing(u32 *ids, u32 max, u32 except)
 	return n;
 }
 
+/* ---- The music player (music.c) ---------------------------------------------------------- */
+
+static volatile int g_levelMute;   /* the level's music silent (volume_level_mute) */
+static int g_levelStarting;        /* sound_music_start's play is starting: the same */
+#define MAX_LEVEL_PLAYS 16         /* a level starts one or two (a rollback's re-run may start one again) */
+static u32 g_levelPlays[MAX_LEVEL_PLAYS] = { 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
+                                             0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
+                                             0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
+                                             0xffffffffu };
+static u32 g_nlevelPlays;
+
+/* A play of the level's music: one sound_music_start started (ids are never reused) */
+static int level_music(u8 *play)
+{
+	u32 id = SSmPlay_ID(play);
+	for (u32 i = 0; i < MAX_LEVEL_PLAYS; i++)
+		if (g_levelPlays[i] == id) return 1;
+	return 0;
+}
+
+static int stage_alive(u32 stage)   /* meant to sound on: neither ended nor stopping */
+{
+	return stage >= 2 && (stage < SS_STAGE_STOPPING || stage > SS_STAGE_OUT_PLAYING);
+}
+
+/* The player's own play of ambient, at full volume as the menus' music starts (OSrMusic_Start
+ * 0x512750): its play id, or 0xffffffff */
+u32 volume_music_start(void *ambient)
+{
+	float volume = 1.0f;
+	u32 id;
+
+	if (!SSgEnabled) return 0xffffffffu;
+	g_starting = CAT_MUSIC;   /* (its channels are Music before music.c knows the id) */
+	id = SSrAmbient_Start2D(ambient, &volume);
+	g_starting = CAT_SOUND;
+	return id;
+}
+
+/* The play still meant to sound (not ended, not stopping) */
+int volume_play_alive(u32 id)
+{
+	int alive = 0;
+
+	if (!SSgEnabled || !SSgPlays || id == 0xffffffffu) return 0;
+	SSrLock(SSgLock);
+	for (u32 i = 0; i < SSgPlayCount; i++) {
+		u8 *p = SSgPlays + i * SScPlaySize;
+		if (SSmPlay_ID(p) == id && SSmPlay_State(p)) {
+			alive = stage_alive(SSmPlay_State(p));
+			break;
+		}
+	}
+	SSrUnlock(SSgLock);
+	return alive;
+}
+
+/* The play is still there (sounding, or its out sound) */
+int volume_play_alive_or_ending(u32 id)
+{
+	int there = 0;
+
+	if (!SSgEnabled || !SSgPlays || id == 0xffffffffu) return 0;
+	SSrLock(SSgLock);
+	for (u32 i = 0; i < SSgPlayCount; i++) {
+		u8 *p = SSgPlays + i * SScPlaySize;
+		if (SSmPlay_ID(p) == id && SSmPlay_State(p) >= 2) {
+			there = 1;
+			break;
+		}
+	}
+	SSrUnlock(SSgLock);
+	return there;
+}
+
+/* The level's music that plays now: the newest of its plays still meant to sound (its id, and its
+ * ambient's name into name[32]); 0 if none */
+int volume_level_music_now(u32 *id, char *name)
+{
+	u8 *best = 0;
+
+	*id = 0xffffffffu;
+	name[0] = 0;
+	if (!SSgEnabled || !SSgPlays) return 0;
+	SSrLock(SSgLock);
+	for (u32 i = 0; i < SSgPlayCount; i++) {
+		u8 *p = SSgPlays + i * SScPlaySize;
+		if (!stage_alive(SSmPlay_State(p)) || !level_music(p)) continue;
+		if (!best || SSmPlay_ID(p) - SSmPlay_ID(best) < 0x80000000u) best = p;   /* (ids count up) */
+	}
+	if (best) {
+		*id = SSmPlay_ID(best);
+		if (SSmPlay_Ambient(best)) str_cpy(name, 32, (const char *)SSmPlay_Ambient(best));   /* SStAmbient +0: its name */
+	}
+	SSrUnlock(SSgLock);
+	return best != 0;
+}
+
+/* Every channel of the player's plays (own) or of the level's music paused, or played again */
+void volume_music_pause(int own, int pause)
+{
+	if (!SSgEnabled || !SSgPlays) return;
+	SSrLock(SSgLock);
+	for (u32 i = 0; i < SSgPlayCount; i++) {
+		u8 *p = SSgPlays + i * SScPlaySize, *ch[2] = { SSmPlay_Chan1(p), SSmPlay_Chan2(p) };
+		if (!SSmPlay_State(p) || (own ? !music_play_owned(SSmPlay_ID(p)) : !level_music(p))) continue;
+		for (int k = 0; k < 2; k++) {
+			u8 *c = ch[k];
+			if (!c || !SSmChannel_Playing(c)) continue;
+			if (pause && !SSmChannel_Paused(c)) SSrChannel_Pause(c);
+			else if (!pause && SSmChannel_Paused(c)) SSrChannel_Resume(c);
+		}
+	}
+	SSrUnlock(SSgLock);
+}
+
+static void refresh_channels(void);
+
+/* The level's music silent (on) or heard again: its plays go on, unheard */
+void volume_level_mute(int on)
+{
+	on = on != 0;
+	if (g_levelMute == on) return;
+	g_levelMute = on;
+	refresh_channels();
+}
+
 /* ---- Hooks -------------------------------------------------------------------------------- */
 
 /* net.c's one loading popup while joining: every channel silent until it ends (volume_hush) */
@@ -263,8 +416,12 @@ static volatile long g_musicFade;
 /* The engine's own dB for the channel, plus the slider's attenuation */
 static void ONI_FC channel_set_volume(u8 *channel, u32 unused, float volume)
 {
-	int cat = channel_category(channel), v = g_hush ? 0 : g_volume[cat];
+	u8 *play;
+	int cat = channel_category_play(channel, &play), v = g_hush ? 0 : g_volume[cat];
 	long db, fade = cat == CAT_MUSIC ? g_musicFade : 0;
+
+	/* the music player's choice: the level's music unheard (a starting play of its own isn't) */
+	if (g_levelMute && cat == CAT_MUSIC && play && ((g_levelStarting && play == g_play) || level_music(play))) v = 0;
 
 	if (v >= 100 && !fade) {
 		SSrChannel_SetVolume(channel, unused, volume);
@@ -305,7 +462,9 @@ static u32 ONI_FC menu_music_start(void *ambient, float *volume) { return start_
 static u32 ONI_FC dialog_start(void *ambient, float *volume)     { return start_tagged(ambient, volume, CAT_VOICE); }
 static u32 ONI_FC script_ambient_start(void *ambient, float *volume)
 {
-	return start_tagged(ambient, volume, g_scriptCat);
+	u32 id = start_tagged(ambient, volume, g_scriptCat);
+	if (g_levelStarting && id != 0xffffffffu) g_levelPlays[g_nlevelPlays++ % MAX_LEVEL_PLAYS] = id;
+	return id;
 }
 
 static u32 ONI_FC speech_start(void *ambient, void *position, void *a, void *b, void *c, void *d)
@@ -316,10 +475,14 @@ static u32 ONI_FC speech_start(void *ambient, void *position, void *a, void *b, 
 
 static u16 ONI_FC sound_music_start(u32 ecx, u32 edx, u32 a, u32 b, u32 c, u32 d)
 {
+	const char *name = ((const char **)a)[1];
 	u16 result;
 
+	if (name) music_level_track(name);   /* the player lists it, whatever its name */
 	g_scriptCat = CAT_MUSIC;
+	g_levelStarting = 1;
 	result = SLrSound_AmbientStart(ecx, edx, a, b, c, d);
+	g_levelStarting = 0;
 	g_scriptCat = CAT_SOUND;
 	return result;
 }

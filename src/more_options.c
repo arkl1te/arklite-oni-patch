@@ -236,10 +236,18 @@ int menu_scale_percent(void) { return g_menuScale; }
 int menu_redraw(void) { return g_menuRedraw; }
 int menu_smooth_pictures(void) { return g_menuSmooth; }
 
+/* The menus' arrow over the game (char_menu.c, music.c, fx_menu.c) at (x, y) on the screen, as the
+ * menus draw theirs: inside WMrDisplay the arrow gets the Menu UI Scale's projection (and its
+ * smoothed copy) on top of the cursor scale, so here it's drawn the same way, at the point of the
+ * menus' pixels that the scale puts on (x, y) */
 void cursor_draw(void *partspec, int x, int y)
 {
-	float at[4] = { (float)(x - 16), (float)(y - 16), 0.5f, 2.0f };
+	float s, cx, cy;
+	int kind = menu_scale_overlay_begin(&s, &cx, &cy);
+	float mx = (x - cx) / s + cx, my = (y - cy) / s + cy;
+	float at[4] = { mx - 16.0f, my - 16.0f, 0.5f, 2.0f };
 	cursor_part(partspec, 0x10, at, 32, 32, 255);
+	menu_scale_overlay_end(kind);
 }
 
 /* ---- Mouse sensitivity --------------------------------------------------------------------- */

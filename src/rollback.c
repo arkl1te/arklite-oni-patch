@@ -278,7 +278,13 @@ static void report(void)
 
 /* ---- Hooks (lockstep.c) ------------------------------------------------------------------- */
 
-void rollback_frame(void) { g_frames++; }
+static void rb_amb_flush(void);
+
+void rollback_frame(void)
+{
+	g_frames++;
+	rb_amb_flush();   /* ("Ambient plays a restore takes") */
+}
 
 void rollback_tick_begin(void)
 {
@@ -472,7 +478,7 @@ typedef struct {
 	u32 os_learned;                /* pages of Oni's ambient table made known by rb_os_table_known */
 	u32 ph_learned;                /* pages of Oni's physics contexts made known by rb_physics_known */
 	u32 note_page[RB_MAX_NOTES], note_tid[RB_MAX_NOTES], nnotes, notes_logged;
-	u32 amb_stopped;
+	u32 amb_stopped, amb_kept;    /* ambient plays a restore stopped; taken over by the next start (rb_amb_take) */
 	u32 acm_hits, acm_logs;        /* rb_acm_guard: ACM memory found in known pages */
 	u32 probe_faults;              /* rb_read8: reads of memory gone after rb_readable said yes */
 	u32 grow, grown, grow_logs;    /* rb_grow: Oni took memory the snapshots don't cover; pages added; logged */
@@ -929,7 +935,7 @@ static void rb_start(void)
 	if (e->ph_learned) log_msg("rollback: Oni's physics contexts are known from the start: %u page(s)", e->ph_learned);
 	e->endc_ok = 0;
 	e->nnotes = e->notes_logged = 0;
-	e->amb_stopped = e->acm_hits = e->acm_logs = e->probe_faults = 0;
+	e->amb_stopped = e->amb_kept = e->acm_hits = e->acm_logs = e->probe_faults = 0;
 	e->grow = e->grown = e->grow_logs = e->plist_logs = e->plist_cuts = e->freed = e->freed_logs = 0;
 	e->reused = e->heap_pages = e->heap_logs = e->heap_walked = e->ndropped = e->seg_kept = 0;
 	e->vchecks = e->vbad = e->vlogs = 0;
@@ -947,6 +953,7 @@ static void rb_start(void)
 static void rb_reset(const char *why)
 {
 	if (!g_e->active) return;
+	rb_amb_flush();
 	rb_unwatch();
 	if (g_e->nruns) rb_unprotect();
 	g_e->gap = g_e->nreprot = g_e->reprot_over = 0;
@@ -955,6 +962,8 @@ static void rb_reset(const char *why)
 	        "other heaps dropped, %d reads of memory freed under the lock test caught", why, g_e->npages, g_e->grown * 4,
 	        g_e->freed * 4, g_e->plist_cuts, g_e->acm_hits, g_e->reused, g_e->heap_pages * 4, g_e->probe_faults);
 	if (g_pool) log_msg("rollback: the pool for Oni's big blocks: at most %d of %d slots in use at once this match", g_pool_used_max, POOL_SLOTS);
+	if (g_e->amb_kept) log_msg("rollback: %u ambient plays a restore took played on (the run after it started them again), %u stopped",
+	                           g_e->amb_kept, g_e->amb_stopped);
 	if (e_os_repairs) log_msg("rollback: Oni's ambient handles were made again from its array after %u restores this match", e_os_repairs);
 	e_os_repairs = 0;
 	g_pool_used_max = 0;
@@ -2884,6 +2893,80 @@ static void rb_acm_guard(u32 h)
 	rb_acm_range(w[11], 0x40, "converter's data");
 }
 
+/* ---- Ambient plays a restore takes ---------------------------------------------------------- *
+ * A restore takes from Oni's ambient table the plays the ticks taken back started (below), and
+ * any the table started between ticks that the put-back table no longer holds (rb_os_orphans).
+ * Stopping them at once, as before, made the re-run (or the next frame's table update) start the
+ * same ambient again from its beginning: its out sound, then its in sound and the loop anew. A
+ * VDG turret's hum (vdg_hum) that came on in tick 12741 of a 2026-11-26 test (build 4ecf545,
+ * Condemned, ~18 rollbacks a second from a player's late inputs) was stopped and started again
+ * by 8 restores in a row (plays 34-41), 72 such stops in the minute after: the hum cut and
+ * begun again every few frames while one player's inputs came late.
+ * So a taken play keeps playing until the end of the frame (the next frame's rollback_frame):
+ * the first start of the same ambient by the table meanwhile (a re-run tick's, or the frame's
+ * table update) gets that play back instead of a new one (rb_amb_take), and the table holds it
+ * as before. One no start took over by then is stopped, as before: the corrected run didn't
+ * start it. Not game state: play ids are each PC's own (the sound card decides which plays run),
+ * and Oni times speech from the ambient, not the play (OSiAmbient_GetSimpleDuration). */
+#define AMB_TAKEN_MAX 64
+static struct { u32 id; const void *ambient; } g_amb_taken[AMB_TAKEN_MAX];
+static u32 g_amb_ntaken, g_amb_kept_logs;
+
+void lockstep_ambient_kept(void);   /* lockstep.c: counts it as the tick's sound start it stands for */
+
+static u32 *rb_ss_play(u32 id)   /* SS2's entry of a play still sounding, or 0 */
+{
+	u32 *t = SSgAmbients, n = SSgAmbientCount;
+	if (!t || n > 4096 || !rb_readable((u32)t) || !rb_readable((u32)t + n * 0x58 - 1)) return 0;
+	for (u32 i = 0; i < n; i++) {
+		u32 *a = t + i * 0x16;
+		if (a[0] == id) return a[1] && a[1] != SS_STATE_STOPPING ? a : 0;
+	}
+	return 0;
+}
+
+static void rb_amb_taken(u32 id, const void *ambient)
+{
+	for (u32 i = 0; i < g_amb_ntaken; i++)
+		if (g_amb_taken[i].id == id) return;
+	if (g_amb_ntaken == AMB_TAKEN_MAX || !ambient) {   /* (no room: stopped now, as before) */
+		SSrAmbient_Stop(id);
+		g_e->amb_stopped++;
+		return;
+	}
+	g_amb_taken[g_amb_ntaken].id = id;
+	g_amb_taken[g_amb_ntaken].ambient = ambient;
+	g_amb_ntaken++;
+}
+
+/* The table starts ambient: a taken play of it that still sounds, given back (its id), or 0xffffffff */
+static u32 rb_amb_take(const void *ambient, u32 tick)
+{
+	for (u32 i = 0; i < g_amb_ntaken; i++) {
+		u32 id = g_amb_taken[i].id;
+		if (g_amb_taken[i].ambient != ambient) continue;
+		g_amb_taken[i] = g_amb_taken[--g_amb_ntaken];
+		if (!rb_ss_play(id)) return 0xffffffffu;   /* (it ended meanwhile: a new one) */
+		if (g_e) g_e->amb_kept++;
+		if (g_amb_kept_logs++ < 8)
+			log_msg("rollback: tick %d: %.32s (play %u) plays on: the run after a restore started it again", tick,
+			        rb_readable((u32)ambient) ? (const char *)ambient : "?", id);
+		return id;
+	}
+	return 0xffffffffu;
+}
+
+/* Taken plays no start took over by the frame's end (or the match's): stopped */
+static void rb_amb_flush(void)
+{
+	if (!g_amb_ntaken) return;
+	for (u32 i = 0; i < g_amb_ntaken; i++) {
+		SSrAmbient_Stop(g_amb_taken[i].id);
+		if (g_e) g_e->amb_stopped++;
+	}
+	g_amb_ntaken = 0;
+}
+
 static void rb_sound_before_restore(u32 tick)
 {
 	Engine *e = g_e;
@@ -2915,12 +2998,11 @@ static void rb_sound_before_restore(u32 tick)
 	rb_add_excl((u32)t, (u32)t + n * 0x58);
 	for (u32 i = 0; i < n; i++) {
 		u32 *a = t + i * 0x16;
-		if (!a[1]) continue;
+		if (!a[1] || music_play_owned(a[0])) continue;   /* (the music player's: never game state) */
 		for (u32 s = 0; s < RB_SLOTS; s++) {
 			if (!e->slot_valid[s] || e->slot_tick[s] < tick) continue;
 			if (a[0] - e->amb_lo[s] - 1 < e->amb_hi[s] - e->amb_lo[s]) {   /* lo < id <= hi */
-				SSrAmbient_Stop(a[0]);
-				e->amb_stopped++;
+				rb_amb_taken(a[0], (const void *)a[2]);
 				break;
 			}
 		}
@@ -2950,7 +3032,9 @@ static u32 (ONI_FC *g_ss_ambient_start)(void *, void *, u32, u32, u32, u32, u32)
 
 static u32 ONI_FC os_ambient_start(void *ambient, void *pos, u32 dir, u32 vel, u32 maxd, u32 mind, u32 vol)
 {
-	u32 id = g_ss_ambient_start(ambient, pos, dir, vel, maxd, mind, vol);
+	u32 id = rb_amb_take(ambient, ONgGameState ? GS_TICK(ONgGameState) : 0);
+	if (id != 0xffffffffu) lockstep_ambient_kept();
+	else id = g_ss_ambient_start(ambient, pos, dir, vel, maxd, mind, vol);
 	if (id != 0xffffffffu) g_os_started[id & 1023] = id;
 	return id;
 }
@@ -2959,7 +3043,6 @@ static void rb_os_orphans(u32 tick)
 {
 	static u32 held[OScPlayingHandles];
 	static int logs;
-	Engine *e = g_e;
 	u32 *t = SSgAmbients, n = SSgAmbientCount, nheld = 0;
 	u8 **h = OSgPlayingHandles;
 
@@ -2977,12 +3060,11 @@ static void rb_os_orphans(u32 tick)
 		if (k < nheld) continue;
 		if (logs++ < 8) {
 			const char *name = a[2] && rb_readable(a[2]) && rb_readable(a[2] + 31) ? (const char *)a[2] : "?";
-			log_msg("rollback: tick %d: stopped %.32s (play %u), which Oni's ambient table started and no longer holds",
+			log_msg("rollback: tick %d: took %.32s (play %u), which Oni's ambient table started and no longer holds",
 			        tick, name, id);
 		}
-		SSrAmbient_Stop(id);
+		rb_amb_taken(id, (const void *)a[2]);
 		g_os_started[id & 1023] = 0;
-		e->amb_stopped++;
 	}
 }
 

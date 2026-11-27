@@ -27,6 +27,9 @@ RENDER |= {CHR_SIZE + 0x1CA8 + 16 * i + 4 for i in range(16)}
 RENDER |= {CHR_SIZE + 0x1CA8 + 16 * i + 8 for i in range(16)} | {CHR_SIZE + 0x1DA8}
 RENDER |= {CHR_SIZE + 0x1DB0 + 16 * i + k for i in range(16) for k in (4, 8)}
 MASKS = {4: ~0x4000 & 0xFFFFFFFF, 0x1604: 0xFF, 0x161C: 0xFF}
+# the stun counters (active +0x1c94 dizzy/block, +0x1c98 stagger/staggerStun, u16 each) are never pointers:
+# staggerStun 0x0023 against 0 (0x00230000 / 0) passed the pointer test and hid a desync's cause (2026-11-26)
+MASKS.update({CHR_SIZE + 0x1C94: 0xFFFFFFFF, CHR_SIZE + 0x1C98: 0xFFFFFFFF})
 
 
 def pointer(v):

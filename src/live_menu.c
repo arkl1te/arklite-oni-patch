@@ -79,7 +79,8 @@
  * so no rewind can bring it back; the cheat-code hook goes on and off around it as the main loop does.
  *
  * The F2 character menu (char_menu.c) is handled here too: its keys after every frame's update,
- * and utility input is skipped while it's open, so Esc closes it rather than pausing. */
+ * and utility input is skipped while it's open, so Esc closes it rather than pausing. The same
+ * for the music player (music.c, P). */
 #include "arklite.h"
 
 #define ONrPauseMenu_Run        0x4bec00                   /* the whole Esc sequence, replaced */
@@ -368,12 +369,14 @@ static void main_loop_sound(void)
 {
 	/* before chat_frame and char_menu_frame: the Esc that closes them isn't a pause (the chat
 	 * blocks until it's up again, the F2 menu closes when it's let go) */
-	if (esc_pressed() && net_active() && live_wanted() && !g_open && !chat_blocking() && !char_menu_open() && !fx_menu_open())
+	if (esc_pressed() && net_active() && live_wanted() && !g_open && !chat_blocking() && !char_menu_open() && !fx_menu_open() &&
+	    !music_menu_open())
 		g_pending = 1;   /* the action records may not be coming: the game stands waiting */
 	SSrUpdate();
 	if (multiplayer_active()) *gs_field(GS_PAUSED) = 0;
 	char_menu_frame();
 	fx_menu_frame();
+	music_frame();
 	chat_frame();
 	text_frame();
 	vertex_light_frame();
@@ -385,7 +388,7 @@ static void main_loop_sound(void)
 	if (g_notice_pending) {   /* before the pause menu: OK opens it (and the Join page) */
 		g_notice_pending = 0;
 		g_menu_level = ONrLevel_GetCurrent();   /* (level_running compares with it) */
-		if (level_running() && !g_open && !char_menu_open()) net_join_notice_run();
+		if (level_running() && !g_open && !char_menu_open() && !music_menu_open()) net_join_notice_run();
 		else net_join_notice_skip();   /* (asked again next frame) */
 	}
 	if (g_pending) {
@@ -396,7 +399,7 @@ static void main_loop_sound(void)
 	if (g_help_pending) {
 		g_help_pending = 0;
 		g_menu_level = ONrLevel_GetCurrent();
-		if (level_running() && !g_open && !char_menu_open() && !chat_blocking()) run_help();
+		if (level_running() && !g_open && !char_menu_open() && !music_menu_open() && !chat_blocking()) run_help();
 	}
 	if (g_console.pending) {
 		g_console.pending = 0;
@@ -544,7 +547,7 @@ static void console_ui_leave(void)
 
 static void ONI_FC utility_input(void *action)
 {
-	if (!g_open && !char_menu_open() && !fx_menu_open() && !chat_blocking()) g_utility_input(action);
+	if (!g_open && !char_menu_open() && !fx_menu_open() && !music_menu_open() && !chat_blocking()) g_utility_input(action);
 }
 
 /* The help screen's volume down: kept in multiplayer games */

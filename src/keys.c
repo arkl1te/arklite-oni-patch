@@ -119,6 +119,7 @@ static const struct { const char *ini, *label; u8 def; } g_ak[AK_COUNT] = {
 	[AK_READY]      = { "ready",          "Ready",            0x83 },
 	[AK_VOTE_YES]   = { "vote_yes",       "Vote yes",         'y'  },
 	[AK_VOTE_NO]    = { "vote_no",        "Vote no",          'n'  },
+	[AK_MUSIC]      = { "music_player",   "Music player",     'p'  },
 };
 static u8 g_akKey[AK_COUNT];
 static u32 g_akVk[AK_COUNT];

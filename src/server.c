@@ -779,7 +779,7 @@ static void server_frame(void)
 	}
 	quiet();
 	term_poll();
-	if (g_term && !g_term_had && g_term_launched && GetTickCount() - g_term_launched > TERM_WAIT_MS && !g_out) {
+	if (g_term && !g_term_had && g_term_launched && (int)(GetTickCount() - g_term_launched) > (int)TERM_WAIT_MS && !g_out) {
 		wine_console();
 		EnterCriticalSection(g_lock);   /* what was printed so far, first */
 		for (u32 k = g_nback > BACKLOG ? g_nback - BACKLOG : 0; k < g_nback; k++) out_raw(g_back[k % BACKLOG], str_len(g_back[k % BACKLOG]));

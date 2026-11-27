@@ -16,7 +16,7 @@
  * isn't Tahoma, nothing is made and the text keeps Oni's sizes (log line "big font").
  *
  * The sizes (mp_hud.c): the HUD text's, plain and bold; "FIGHT!"'s, bold; a vote's first line's,
- * bold (SLOTS, one font each).
+ * bold; "Name is ready"'s, bold (SLOTS, one font each).
  *
  * A family picks a font by exact size and style (0x42ed50 -> GetBestFont: the size asked, then
  * smaller ones, plain if the style is missing). mp_hud.c puts a copy of the context's family
@@ -128,7 +128,7 @@ typedef struct {
 	Cell  *cell;
 } Private;   /* TStFont_PrivateData */
 
-#define SLOTS     4        /* the size's plain and bold, the big size's bold ("FIGHT!"), the vote's bold */
+#define SLOTS     5        /* the size's plain and bold, the big size's bold ("FIGHT!"), the vote's bold, "is ready"'s bold */
 #define SPARE     256      /* empty cells for characters beyond ASCII (text.c), drawn when first used */
 #define MAX_SIDE  1024     /* Arklite's upload limit (texture_clamp.c) */
 
@@ -525,6 +525,302 @@ done:
 	return ok;
 }
 
+/* ---- The big clock (mp_hud.c draw_final_seconds) ------------------------------------------- *
+ * The match clock's last seconds grow to half the screen's height (UT's SuperDomination finale) in
+ * Forsaken's countdown digits (user, 2026-11-27: "find how Forsaken draws them ... and copy it"). Its
+ * engine (ForsakenX screenpolys.c UpdateDigit/CreateDigit) draws each digit as seven sprites, frames
+ * 0-6 of offsets/num2.off: one horizontal bar (19x5 units) and one vertical bar (5x19) of the texture
+ * page SPLAT, reused with flips, a middle bar (19x6) and, for the colon, two 6x6 squares; a lit
+ * segment tinted pure red, an unlit one not drawn. The bars are bevelled at 45 degrees: the top and
+ * bottom ones and the side ones wide on the digit's outside, the middle one pointed at both ends. Their
+ * texels are a soft edge, a bright border band and a darker inside (CLOCK_PROFILE, measured across the
+ * bar). The geometry and that profile are drawn here by signed distance (no Forsaken texels are
+ * shipped); the layout is theirs too: a digit 23x46 units, the next one 32 units on, a colon taking 16.
+ * Drawn on the CPU at CLOCK_LODS sizes made for this screen's height, each half the one before, into
+ * textures of their own (up to 1024 x 1024, as many as a size needs). A size between two is drawn from
+ * the next bigger one, scaled down by at most half; at rest in the middle the clock is the biggest
+ * size as it was made. Texels are white, the coverage in alpha, and the draw's colour tints them.
+ * The TXMPs are made before a networked match (big_font_prepare), their pixels for a screen
+ * height then too (mp_hud_prepare) or, when the height changed, at the next draw;
+ * a rewind never puts them back (rollback_keep). */
+#define M3rDraw_State_Push      ((void (ONI_FC *)(void))0x41e1f0)
+#define M3rDraw_State_Pop       ((void (ONI_FC *)(void))0x41e2b0)
+#define M3rDraw_State_SetPtr    ((void (ONI_FC *)(u32, const void *))0x41e1b0)
+#define M3rDraw_State_SetInt    ((void (ONI_FC *)(u32, u32))0x41e170)
+#define M3rDraw_State_Commit    ((void (ONI_FC *)(void))0x41e340)
+#define M3rDraw_Sprite          ((u32 (ONI_FC *)(const float *, const float *))0x41a5e0)
+#define CLOCK_CHARS     11
+#define CLOCK_LODS      6
+#define CLOCK_TEXTURES  16
+#define CLOCK_MIN_INK   12        /* px: no smaller size is made */
+#define CLOCK_MARGIN    2         /* texels of margin above and below the digits */
+#define DIGIT_INK_EM    0.727f    /* Tahoma's digits are this much of its em: the corner clock's digit height */
+/* (music.c's LCD lays its digits out with these same numbers, copied there: change both together) */
+#define FS_DIGIT_H      46.0f     /* Forsaken's num2 digit: 46 units tall (y -22..24 about its point) */
+#define FS_DIGIT_W      23.0f     /* ...23 wide (x -11..12) */
+#define FS_ADVANCE      32.0f     /* one digit's point to the next's */
+#define FS_COLON_ADV    16.0f     /* a colon puts the digits 48 apart */
+#define FS_COLON_W      6.0f      /* its squares' width */
+
+static const char g_clock_chars[CLOCK_CHARS + 1] = "0123456789:";
+/* the lit segments of "0".."9", bit 0 top (a), then b top right, c bottom right, d bottom, e bottom
+ * left, f top left, g middle */
+static const u8 g_seg_on[10] = { 0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f };
+static struct { u8 *tex, *texels; int w, h; } g_ctex[CLOCK_TEXTURES];
+typedef struct { int tex, x, y, cell_w, adv, lead; float u0, v0, u1, v1; } ClockGlyph;
+static struct { int ink, cell_h, first_tex; ClockGlyph g[CLOCK_CHARS]; } g_clod[CLOCK_LODS];
+static int g_clods, g_clock_for, g_clock_failed_for, g_clock_textures;
+
+/* The TXMPs (before a networked match) */
+static void clock_textures(void)
+{
+	for (int i = g_clock_textures; i < CLOCK_TEXTURES; i++) {
+		char name[32];
+		fmt(name, "arklite_clock_%d", i);
+		if (M3rTextureMap_New(8, 8, PIXEL_ARGB4444, 1, 0, name, &g_ctex[i].tex) || !g_ctex[i].tex) {
+			log_msg("big clock: can't make texture %s", name);
+			g_ctex[i].tex = 0;
+			return;
+		}
+		rollback_keep(g_ctex[i].tex - 8, 8 + 0xa4);
+		g_clock_textures = i + 1;
+	}
+}
+
+static float clock_abs(float v) { return v < 0 ? -v : v; }
+static float clock_min(float a, float b) { return a < b ? a : b; }
+#define R2 0.70710678f
+
+/* Forsaken's bar across its thickness, from its edge (0) to its middle (19), as its texels' brightness
+ * (splat.png, ForsakenX's 2048 copy of SPLAT, the num2 bar's middle column): the border band peaks a
+ * quarter of the way in, the inside is darker */
+static const u8 g_fs_profile[20] = { 87, 98, 108, 116, 121, 123, 122, 119, 114, 108, 103, 98, 93, 90, 86, 83, 80, 78, 77, 76 };
+
+/* A bar's coverage at depth (units in from its nearest edge, below 0 outside) for a bar thick units
+ * thick, unit px a unit: the profile (1 at the border band), cut off a pixel outside the edge */
+static float fs_bar(float depth, float thick, float unit)
+{
+	float f = depth / (thick * 0.5f) * 20.0f - 0.5f, edge = 0.5f + depth * unit, v;
+	int k;
+	if (edge <= 0) return 0;
+	if (edge > 1) edge = 1;
+	if (f < 0) f = 0;
+	if (f > 19) f = 19;
+	k = (int)f;
+	v = k >= 19 ? g_fs_profile[19] : g_fs_profile[k] + (g_fs_profile[k + 1] - g_fs_profile[k]) * (f - (float)k);
+	return v / 123.0f * edge;
+}
+
+/* Depth (units, below 0 outside) of (x, y) in a bar of the box x0..x1, y0..y1 (units, y down): wide side
+ * at the top (side 0), bottom (1), left (2) or right (3), the other bevelled at 45 degrees; side 4: the
+ * middle bar, pointed at both ends; 5: a square */
+static float fs_depth(float x, float y, float x0, float y0, float x1, float y1, int side)
+{
+	float d = clock_min(clock_min(x - x0, x1 - x), clock_min(y - y0, y1 - y));
+	float t, a;
+	switch (side) {
+	case 0: case 1:   /* the narrow side's ends come in by the thickness */
+		a = side == 0 ? y - y0 : y1 - y;
+		d = clock_min(d, clock_min(x - (x0 + a), (x1 - a) - x) * R2);
+		break;
+	case 2: case 3:
+		a = side == 2 ? x - x0 : x1 - x;
+		d = clock_min(d, clock_min(y - (y0 + a), (y1 - a) - y) * R2);
+		break;
+	case 4:
+		t = (y1 - y0) * 0.5f;
+		a = clock_abs(y - (y0 + t));
+		d = clock_min(clock_min(y - y0, y1 - y), clock_min(x - (x0 + a), (x1 - a) - x) * R2);
+		break;
+	}
+	return d;
+}
+
+/* A character's coverage at (x, y) of its box (x from its left edge, y from the digit's top, ink px
+ * tall; a digit's box is FS_DIGIT_W wide in units of ink / FS_DIGIT_H, the colon's FS_COLON_W): 1 at a
+ * lit bar's border band, 0 where nothing is drawn (an unlit segment is nothing, as in Forsaken) */
+static float clock_cover(int c, float x, float y, float ink)
+{
+	/* num2's frames about the digit's point (units, y down): {x0, y0, x1, y1, wide side}; a flipped
+	 * frame's offset is its far corner (ForsakenX screenpolys.c's flips), so these are the boxes drawn */
+	static const signed char seg[7][5] = {
+		{ -9, -22, 10, -17, 0 },   /* a: top, frame 0 */
+		{  7, -19, 12,   0, 3 },   /* b: top right, frame 1 */
+		{  7,   2, 12,  21, 3 },   /* c: bottom right, frame 2 (y flip) */
+		{ -9,  19, 10,  24, 1 },   /* d: bottom, frame 3 (y flip) */
+		{ -11,  2, -6,  21, 2 },   /* e: bottom left, frame 4 (both flips) */
+		{ -11, -19, -6,  0, 2 },   /* f: top left, frame 5 (x flip) */
+		{ -9,  -2, 10,   4, 4 },   /* g: middle, frame 6 (19x6) */
+	};
+	float unit = ink / FS_DIGIT_H, best = 0;
+	float ux = x / unit, uy = y / unit - 22.0f;   /* units about the digit's point */
+	if (c == 10) {   /* frame 7: two 6x6 squares at (-2,-13) and (-2,8) */
+		ux -= 2.0f;
+		for (int k = 0; k < 2; k++) {
+			float y0 = k ? 8.0f : -13.0f;
+			float v = fs_bar(fs_depth(ux, uy, -2, y0, 4, y0 + 6, 5), 6.0f, unit);
+			if (v > best) best = v;
+		}
+		return best;
+	}
+	ux -= 11.0f;
+	for (int k = 0; k < 7; k++) {
+		const signed char *b = seg[k];
+		float thick = clock_min((float)(b[2] - b[0]), (float)(b[3] - b[1])), v;
+		if (!(g_seg_on[c] >> k & 1)) continue;
+		v = fs_bar(fs_depth(ux, uy, b[0], b[1], b[2], b[3], b[4]), thick, unit);
+		if (v > best) best = v;
+	}
+	return best;
+}
+
+/* music.c's LCD: the same digits (c 0-9, 10 the colon) */
+float big_clock_cover(int c, float x, float y, float ink) { return c >= 0 && c <= 10 ? clock_cover(c, x, y, ink) : 0; }
+
+/* The characters for a clock whose digits are ink px tall at most, every size; 0 if it can't */
+static int clock_make(int ink)
+{
+	int tex = 0, made = 0;
+
+	if (ink > 1024 - 2 * CLOCK_MARGIN) ink = 1024 - 2 * CLOCK_MARGIN;   /* (a cell must fit a texture) */
+	g_clods = 0;
+	for (int k = 0; k < CLOCK_LODS && tex < g_clock_textures; k++) {
+		int h = ink >> k, cell_h = h + 2 * CLOCK_MARGIN, lead = 2, adv[CLOCK_CHARS], box[CLOCK_CHARS];
+		if (h < CLOCK_MIN_INK) break;
+		for (int c = 0; c < CLOCK_CHARS; c++) {   /* Forsaken's layout: a character's box centred in its advance */
+			adv[c] = (int)(h * (c == 10 ? FS_COLON_ADV : FS_ADVANCE) / FS_DIGIT_H + 0.5f);
+			box[c] = (int)(h * (c == 10 ? FS_COLON_W : FS_DIGIT_W) / FS_DIGIT_H + 0.5f);
+		}
+
+		/* placed in textures: rows left to right, a new texture when one is full */
+		int x = 0, y = 0, row_h = 0, first = tex, w_used[CLOCK_TEXTURES] = { 0 }, h_used[CLOCK_TEXTURES] = { 0 };
+		for (int c = 0; c < CLOCK_CHARS; c++) {
+			ClockGlyph *g = &g_clod[k].g[c];
+			int cw = adv[c] + 2 * lead;
+			if (x + cw > MAX_SIDE) { x = 0; y += row_h; row_h = 0; }
+			if (y + cell_h > MAX_SIDE) {
+				if (++tex >= g_clock_textures) break;
+				x = y = row_h = 0;
+			}
+			g->tex = tex; g->x = x; g->y = y; g->cell_w = cw; g->adv = adv[c]; g->lead = lead;
+			if (x + cw > w_used[tex]) w_used[tex] = x + cw;
+			if (y + cell_h > h_used[tex]) h_used[tex] = y + cell_h;
+			x += cw;
+			if (cell_h > row_h) row_h = cell_h;
+		}
+		if (tex >= g_clock_textures) break;   /* (no room: the bigger sizes are drawn smaller) */
+		for (int t = first; t <= tex; t++) {   /* each texture's pixels at its new size */
+			int tw = pow2(w_used[t]), th = pow2(h_used[t]);
+			u8 *px = VirtualAlloc(0, (u32)(tw * th * 2), 0x3000, 4), *was = g_ctex[t].texels;
+			if (!px) { g_clods = 0; return 0; }
+			TXMP_W(g_ctex[t].tex) = (u16)tw;
+			TXMP_H(g_ctex[t].tex) = (u16)th;
+			TXMP_TEXELS(g_ctex[t].tex) = px;
+			TXMP_DIRTY(g_ctex[t].tex) = 1;
+			g_ctex[t].texels = px;
+			g_ctex[t].w = tw;
+			g_ctex[t].h = th;
+			if (was) VirtualFree(was, 0, 0x8000);
+		}
+		for (int c = 0; c < CLOCK_CHARS; c++) {
+			ClockGlyph *g = &g_clod[k].g[c];
+			u16 *px = (u16 *)g_ctex[g->tex].texels;
+			int tw = g_ctex[g->tex].w, th = g_ctex[g->tex].h;
+			float box_x = (float)lead + (float)(adv[c] - box[c]) * 0.5f;   /* the box's left in the cell */
+			for (int yy = 0; yy < cell_h; yy++) {
+				float dy = (float)yy + 0.5f - CLOCK_MARGIN;
+				for (int xx = 0; xx < g->cell_w; xx++) {
+					float a = clock_cover(c, (float)xx + 0.5f - box_x, dy, (float)h);
+					u32 v = (u32)(a * 15.0f + 0.5f);
+					px[(g->y + yy) * tw + g->x + xx] = (u16)(v << 12 | 0xfff);
+				}
+			}
+			g->u0 = (float)g->x / tw;
+			g->v0 = (float)g->y / th;
+			g->u1 = (float)(g->x + g->cell_w) / tw;
+			g->v1 = (float)(g->y + cell_h) / th;
+		}
+		g_clod[k].ink = h;
+		g_clod[k].cell_h = cell_h;
+		g_clod[k].first_tex = first;
+		g_clods = k + 1;
+		made += tex - first + 1;
+		tex++;
+	}
+	if (g_clods) log_msg("big clock: Forsaken digits %d px tall at %d sizes (down to %d px) in %d textures", g_clod[0].ink, g_clods,
+	                     g_clod[g_clods - 1].ink, made);
+	return g_clods > 0;
+}
+
+/* mp_hud.c: the characters for this screen height (the clock's digits half of it at most) */
+int big_clock_prepare(int screen_h)
+{
+	if (screen_h <= 0) return 0;
+	if (screen_h == g_clock_for && g_clods) return 1;
+	if (screen_h == g_clock_failed_for) return 0;
+	if (!g_clock_textures || !clock_make(screen_h / 2)) {
+		g_clock_failed_for = screen_h;
+		return 0;
+	}
+	g_clock_for = screen_h;
+	return 1;
+}
+
+/* The corner clock's digits' height over the HUD font's em (Oni's line height is the em: its ascender):
+ * the finale starts at the size of the line it takes over */
+float big_clock_ink_per_em(void) { return DIGIT_INK_EM; }
+
+/* The size drawn from for digits ink px tall: the smallest made that's at least as tall */
+static int clock_lod(float ink)
+{
+	int k = 0;
+	while (k + 1 < g_clods && (float)g_clod[k + 1].ink >= ink) k++;
+	return k;
+}
+
+/* s's width (only the clock's characters count) with digits ink px tall; 0 when there's no clock */
+float big_clock_width(const char *s, float ink)
+{
+	int k;
+	float w = 0;
+	if (!g_clods || ink <= 0) return 0;
+	k = clock_lod(ink);
+	for (; *s; s++)
+		for (int c = 0; c < CLOCK_CHARS; c++)
+			if (*s == g_clock_chars[c]) w += g_clod[k].g[c].adv;
+	return w * ink / (float)g_clod[k].ink;
+}
+
+/* s centred on (cx, cy), its digits ink px tall, in rgb (0xRRGGBB) at alpha (0..255) */
+void big_clock_draw(const char *s, float cx, float cy, float ink, u32 rgb, u32 alpha)
+{
+	int k;
+	float scale, x;
+	if (!g_clods || ink <= 0 || !alpha) return;
+	k = clock_lod(ink);
+	scale = ink / (float)g_clod[k].ink;
+	x = cx - big_clock_width(s, ink) * 0.5f;
+	for (; *s; s++)
+		for (int c = 0; c < CLOCK_CHARS; c++) {
+			const ClockGlyph *g = &g_clod[k].g[c];
+			if (*s != g_clock_chars[c]) continue;
+			float x0 = x - g->lead * scale, y0 = cy - g_clod[k].cell_h * scale * 0.5f;
+			float pts[8] = { x0, y0, 0.5f, 2.0f, x0 + g->cell_w * scale, y0 + g_clod[k].cell_h * scale, 0.5f, 2.0f };
+			float uv[8] = { g->u0, g->v0, g->u1, g->v0, g->u0, g->v1, g->u1, g->v1 };
+			M3rDraw_State_Push();
+			M3rDraw_State_SetPtr(4, g_ctex[g->tex].tex);   /* texture */
+			M3rDraw_State_SetInt(0, 3);                    /* appearance: texture, unlit */
+			M3rDraw_State_SetInt(1, 0);                    /* interpolation: none */
+			M3rDraw_State_SetInt(7, 0xff000000u | rgb);    /* constant colour */
+			M3rDraw_State_SetInt(9, alpha);
+			M3rDraw_State_SetInt(2, 2);                    /* fill: solid */
+			M3rDraw_State_Commit();
+			M3rDraw_Sprite(pts, uv);
+			M3rDraw_State_Pop();
+			x += g->adv * scale;
+		}
+}
+
 /* ---- The family ---------------------------------------------------------------------------- */
 
 static u8 *family_font(u8 *family, int points, int style)
@@ -536,10 +832,10 @@ static u8 *family_font(u8 *family, int points, int style)
 	return 0;
 }
 
-void *big_font_family(void *family_in, int points, int big_points, int vote_points)
+void *big_font_family(void *family_in, int points, int big_points, int vote_points, int ready_points)
 {
 	u8 *family = family_in, *header = 0;
-	int want_points[SLOTS] = { points, points, big_points, vote_points }, want_style[SLOTS] = { 0, 1, 1, 1 };
+	int want_points[SLOTS] = { points, points, big_points, vote_points, ready_points }, want_style[SLOTS] = { 0, 1, 1, 1, 1 };
 	int changed = 0, ours = 0;
 
 	if (!family || g_failed || FAMILY_COUNT(family) == 0 || FAMILY_COUNT(family) > 256) return family;
@@ -594,6 +890,7 @@ void *big_font_family(void *family_in, int points, int big_points, int vote_poin
 void big_font_prepare(void)
 {
 	for (int i = 0; i < SLOTS; i++) texture_make(&g_slot[i], i);
+	clock_textures();
 }
 
 void big_font_install(void)

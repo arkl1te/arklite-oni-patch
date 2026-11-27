@@ -59,7 +59,8 @@
  *   - Lens flares without stalls (flare_depth.c): on NVIDIA every flare read the depth buffer on its
  *     own, waiting for the GPU each time (Muro's combo: 170 FPS to 15); now one read a frame.
  *   - Photo mode (photo.c): F4 in single player stops the game, frees the camera (free fly or
- *     orbiting a character) and opens a settings panel on Tab; leaving puts everything back. */
+ *     orbiting a character) and opens a settings panel on Tab; leaving puts everything back.
+ *   - Music player (music.c): P in a multiplayer level picks the music this PC hears. */
 
 #include "arklite.h"
 
@@ -258,6 +259,7 @@ int WINAPI DllMain(void *instance, u32 reason, void *reserved)
 	}
 	custom_game_install();
 	volume_install();
+	music_install();
 	hud_scale_install();
 	random_class_install();
 	texture_clamp_install();

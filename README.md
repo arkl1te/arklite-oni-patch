@@ -19,6 +19,7 @@ Arklite's aim is to be the Oni update that never came.
 - **Votes** to change the map, kick a player, restart or resync (/callvote, then Y or N).
 - **Mutators**: Daodan for All, No Weapons, Jamming Guns, One Character and more.
 - **Spectate** any game, a full one too.
+- **Music player** (P): pick your own music for the map, in a Winamp-style player only you hear.
 - **Dedicated servers**, run from a console.
 - **Maps download by themselves**, and a modded level0 comes as a small patch.
 

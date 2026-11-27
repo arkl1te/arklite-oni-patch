@@ -430,7 +430,8 @@ void mp_names_draw(int width, int height)
 		u8 *c = players_char(i);
 		int who = other_player(c, me), x, y, talking, named, icon, top;
 		if (who < 0) continue;
-		talking = g_say_at[who] && now - g_say_at[who] < SAY_MS && seen(&v, c, 1.0f, -1.0f, SAY_RANGE);
+		talking = g_say_at[who] && (int)(now - g_say_at[who]) < SAY_MS &&   /* (signed: said in this very ms reads -1) */
+		           seen(&v, c, 1.0f, -1.0f, SAY_RANGE);
 		named = c == g_target || talking;
 		icon = status_icon_shown(who) && (talking || seen(&v, c, 1.0f, -1.0f, SAY_RANGE));
 		if ((!named && !icon) || !name_point(&v, c, width, height, &x, &y)) continue;

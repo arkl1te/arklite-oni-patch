@@ -390,6 +390,6 @@ void fx_menu_draw(int width, int height)
 
 	if (g_in_window) {   /* the menus' arrow, as WMrCursor_Draw (0x468770) draws it */
 		const u8 *cursor = WMrCursor_Get(WM_CURSOR_ARROW);
-		if (cursor && *(void **)(cursor + 4)) cursor_draw(*(void **)(cursor + 4), g_mx, g_my);   /* (scaled as the menus' is) */
+		if (cursor && *(void **)(cursor + 4)) cursor_draw(*(void **)(cursor + 4), g_mx, g_my);   /* (scaled as the menus' is: cursor and Menu UI Scale) */
 	}
 }

@@ -24,15 +24,16 @@
  * other sizes from the system's Tahoma (Windows', or Wine's) and puts them in a copy of the
  * context's family while we draw (corner_begin/corner_end). Without Tahoma the context falls back
  * to Oni's nearest smaller size. "FIGHT!" is its own size, 3 times that (at most FIGHT_MAX_POINTS),
- * and a vote's first line too, 1.35 times it (VOTE_SCALE). Margins and gaps follow
+ * and a vote's first line too, 1.35 times it (VOTE_SCALE), and "Name is ready", 2 times it (READY_SCALE). Margins and gaps follow
  * the screen too (mp_hud_px), and so does everything that lays out by the line height (chat.c,
  * char_menu.c, obituary.c, mp_names.c, photo.c).
  *
  * Lobby: "Press F3 to be ready" in red, or "Press F3 to be unready" in green, and under it who
- * is ready or the countdown, until the match starts; in red under that, what keeps a joiner out
+ * is ready or the countdown, until the match starts ("Name is ready" in big green letters for a
+ * moment when someone readies, draw_ready_said); in red under that, what keeps a joiner out
  * (the two PCs' files differ, net.c). Match (or a two-player game on one PC): the score in the
- * top right corner with the players' names (mp_names.c), this PC's player in yellow, the match's
- * time left under it when it has a time limit (red in the last 30 s), the result once a limit
+ * top right corner with the players' names (mp_names.c), best score first, this PC's player in yellow, the match's
+ * time left under it when it has a time limit (red in the last 30 s; from 15 s left it grows to the middle of the screen, draw_final_seconds), the result once a limit
  * was reached ("Press fire to go back to the lobby", after net.c's END_GUARD_MS: until then the fire
  * button does nothing and the line counts down in gray), "FIGHT!" for 2 s as a match begins and
  * "SUDDEN DEATH!" (as big, as long) when its time runs out with the lead tied, a vote
@@ -77,6 +78,7 @@
 #define ONcConsole_DisplayCall 0x4fbe7c
 
 __declspec(dllimport) int WINAPI QueryPerformanceCounter(unsigned long long *);
+__declspec(dllimport) u32 WINAPI GetTickCount(void);
 __declspec(dllimport) int WINAPI QueryPerformanceFrequency(unsigned long long *);
 
 #define RED     0xffff4040u
@@ -97,7 +99,7 @@ __declspec(dllimport) int WINAPI QueryPerformanceFrequency(unsigned long long *)
 
 static int g_line_height;         /* on screen, set by corner_begin */
 static float g_screen = 1.0f;     /* the screen's height / REFERENCE_HEIGHT, set by corner_begin */
-static int g_points, g_fight_points, g_vote_points;   /* the text's size, "FIGHT!"'s and a vote's first line's */
+static int g_points, g_fight_points, g_vote_points, g_ready_points;   /* the text's size, "FIGHT!"'s, a vote's first line's, "Name is ready"'s */
 static u8 *g_shade;               /* a vote's panel: black, drawn see-through (hud_solid) */
 static void *g_family_was;        /* the context's family, put back by corner_end */
 
@@ -156,6 +158,7 @@ static void text(const char *s, int x, int y, int align, u32 color)
 #define FIGHT_MAX_POINTS 96     /* (a glyph's cell must fit big_font.c's 1024 x 1024 texture) */
 #define FIGHT_FADE_MS    500
 #define VOTE_SCALE       1.35f
+#define READY_SCALE      2.0f   /* "Name is ready": between the text and "FIGHT!" (user, 2026-11-26) */
 
 static int draw_fight(const char *what, int ms, int width, int y)
 {
@@ -193,6 +196,8 @@ static void sizes(void)
 	g_fight_points = (int)(g_points * FIGHT_SCALE + 0.5f);
 	if (g_fight_points > FIGHT_MAX_POINTS) g_fight_points = FIGHT_MAX_POINTS;
 	g_vote_points = (int)(g_points * VOTE_SCALE + 0.5f);
+	g_ready_points = (int)(g_points * READY_SCALE + 0.5f);
+	if (g_ready_points > FIGHT_MAX_POINTS) g_ready_points = FIGHT_MAX_POINTS;
 }
 
 /* Between corner_begin and corner_end the context has the family with this screen's sizes and
@@ -204,7 +209,7 @@ static u32 corner_begin(void *ctx)
 	sizes();
 	text_multibyte_begin();   /* names and chat beyond ASCII (text.c) */
 	g_family_was = CONTEXT_FAMILY(ctx);
-	CONTEXT_FAMILY(ctx) = big_font_family(g_family_was, g_points, g_fight_points, g_vote_points);
+	CONTEXT_FAMILY(ctx) = big_font_family(g_family_was, g_points, g_fight_points, g_vote_points, g_ready_points);
 	TSrContext_SetSize(ctx, (u32)g_points);   /* that size, else Oni's nearest smaller one */
 	g_line_height = font_height(ctx);
 	return size;
@@ -227,7 +232,8 @@ void mp_hud_prepare(void)
 	if (!g_shade) g_shade = hud_solid(0x8000, "arklite_vote_shade");   /* (made now: none while rollback may rewind) */
 	if (!ctx) return;
 	sizes();
-	big_font_family(CONTEXT_FAMILY(ctx), g_points, g_fight_points, g_vote_points);
+	big_font_family(CONTEXT_FAMILY(ctx), g_points, g_fight_points, g_vote_points, g_ready_points);
+	big_clock_prepare(M3rScreen_Height());   /* (the finale's digits: made now, not as it starts) */
 }
 
 int mp_hud_px(int px)
@@ -390,6 +396,52 @@ static int draw_problem(const NetHud *h, int width, int y)
 	return y + g_line_height + LINE_GAP;
 }
 
+/* The match clock's finale, as UT's SuperDomination draws it (DrawFinale; the user's pick, 2026-11-26):
+ * from FINAL_GROW_FROM seconds left to FINAL_GROW_TO the time left (the line under the score, M:SS)
+ * leaves its corner for the middle of the screen, its centre and its size going straight from the
+ * corner's to the middle's (digits half the screen's height, the clock at most 90% of its width),
+ * no easing, never shrinking back; in red, as Forsaken's countdown digits (big_font.c; user), its
+ * opacity going from full to FINAL_OPACITY as it grows, at rest until FINAL_FADE seconds are left,
+ * then fading out to nothing at 0. No sound, nothing each second: only the digits change. Not in
+ * sudden death (the corner says so) or a warm-up. The seconds left are the game's ticks, so it moves
+ * smoothly and a rewind shows what the game has. Drawn by big_font.c's big clock (GDI Tahoma Bold at
+ * sizes made for this screen); without one, the corner line stays. */
+#define FINAL_GROW_FROM 15.0f
+#define FINAL_GROW_TO   10.0f
+#define FINAL_FADE      3.0f
+#define FINAL_OPACITY   0.35f   /* grown: an LCD mostly see-through (user, 2026-11-26: 20%, 40%, then 35%) */
+static int g_fin_right, g_fin_top, g_fin_frame, g_frame_no;   /* where draw_score's time line would be */
+
+static int final_on(const NetHud *h, int left)
+{
+	return left >= 0 && left <= (int)(FINAL_GROW_FROM * 60) && h->state == NETHUD_MATCH && !h->over && !h->warmup &&
+	       !players_sudden_tick() && big_clock_prepare(M3rScreen_Height());
+}
+
+static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+static void draw_final_seconds(const NetHud *h, int width, int height)
+{
+	int left = players_time_left(), t;
+	char line[16];
+
+	if (g_fin_frame != g_frame_no || !final_on(h, left)) return;   /* (no corner this frame: the O menu) */
+	t = (left + 59) / 60;
+	fmt(line, "%d:%02d", t / 60, t % 60);
+	float secs = (float)left / 60.0f, a = clamp01((FINAL_GROW_FROM - secs) / (FINAL_GROW_FROM - FINAL_GROW_TO));
+	float bright = clamp01(secs / FINAL_FADE);
+	float ink0 = (float)g_line_height * big_clock_ink_per_em(), ink1 = (float)height * 0.5f;
+	float w1 = big_clock_width(line, ink1);
+	if (w1 > width * 0.9f) ink1 *= width * 0.9f / w1;
+	float cx0 = (float)g_fin_right - big_clock_width(line, ink0) * 0.5f, cy0 = (float)(g_fin_top + g_line_height) - ink0 * 0.5f;
+	float ink = ink0 + (ink1 - ink0) * a, cx = cx0 + (width * 0.5f - cx0) * a, cy = cy0 + (height * 0.5f - cy0) * a;
+	/* opaque in the corner, FINAL_OPACITY once grown (the shadow gone with the growing), then the fade */
+	float opacity = (1.0f - (1.0f - FINAL_OPACITY) * a) * bright;
+	u32 alpha = (u32)(255.0f * opacity + 0.5f), shadow = (u32)(255.0f * opacity * (1.0f - a) + 0.5f), sh = (u32)mp_hud_px(2);
+	big_clock_draw(line, cx + sh, cy + sh, ink, SHADOW & 0xffffff, shadow);
+	big_clock_draw(line, cx, cy, ink, 0xff0000, alpha);   /* Forsaken's pure red (UpdateDigit) */
+}
+
 /* The players listed: a network game's still in it (one who left isn't: the F1 Scoreboard keeps their
  * score, marked "(left)"), or the ones on this PC */
 static u32 players_shown(const NetHud *h)
@@ -401,20 +453,26 @@ static u32 players_shown(const NetHud *h)
 	return mask;
 }
 
-/* The score's lines in the top right; the kill feed (obituary.c) in the top left */
+/* The score's lines in the top right, best score first (ties in slot order; 2026-11-26, a player:
+ * "shouldn't the player list sort itself by score?"), anyone watching (/spectate) after them; the
+ * kill feed (obituary.c) in the top left */
 static void draw_score(const NetHud *h, int local, int width)
 {
 	char line[64];
-	int x = width - MARGIN, y = MARGIN, left = players_time_left();
+	int x = width - MARGIN, y = MARGIN, left = players_time_left(), order[PLAYERS_MAX], n;
+	u32 shown = players_shown(h);
 
+	n = players_ranking(shown, order);
+	for (int who = 0; who < PLAYERS_MAX; who++)
+		if ((shown >> who & 1) && players_spectating(who)) order[n++] = who;
 	for (int pass = 0; pass < 2 && !fx_menu_open(); pass++) {   /* measured, then drawn (the O menu has the corner: none) */
 		if (pass) {
 			g_right_shift = hud_center_shift(width, 0, MARGIN + g_right_width, MARGIN / 2);
 			x = width - MARGIN + g_right_shift;
 		}
 		if (show_fps()) y += g_line_height + GAP2;
-		for (int who = 0; who < PLAYERS_MAX; who++) {
-			if (!(players_shown(h) >> who & 1)) continue;
+		for (int i = 0; i < n; i++) {
+			int who = order[i];
 			if (players_spectating(who)) fmt(line, local == who ? "%s (you, watching)" : "%s (watching)", mp_name(who));
 			else fmt(line, local == who ? "%s (you)   %d" : "%s   %d", mp_name(who), players_score(who));
 			if (pass) text(line, x, y, RIGHT, local == who ? YELLOW : WHITE);
@@ -425,7 +483,11 @@ static void draw_score(const NetHud *h, int local, int width)
 			int t = (left + 59) / 60;
 			if (players_sudden_tick() && !h->over) str_cpy(line, sizeof line, "Sudden death");
 			else fmt(line, "%d:%02d", t / 60, t % 60);
-			if (pass) text(line, x, y, RIGHT, t <= 30 ? RED : WHITE);
+			if (pass && final_on(h, left)) {   /* the finale draws it (draw_final_seconds) */
+				g_fin_right = x;
+				g_fin_top = y;
+				g_fin_frame = g_frame_no;
+			} else if (pass) text(line, x, y, RIGHT, t <= 30 ? RED : WHITE);
 			else { int w = mp_hud_text_width(line, -1); if (w > g_right_width) g_right_width = w; }
 			y += g_line_height + GAP2;
 		}
@@ -573,6 +635,65 @@ static void draw_connection(const NetHud *h, int width, int y)
 	 * line here) */
 }
 
+/* "Name is ready" (net.c ready_said, through chat.c's server line) under the lobby's or the warm-up's
+ * lines for READY_SAID_MS, in green at READY_SCALE times the text's size, fading out over its last
+ * FIGHT_FADE_MS; a few at once go one under the other, the newest last. Only shown, never game state. */
+#define READY_SAID_MS  2500
+#define READY_SAID_MAX 4
+static struct { char name[MP_NAME_MAX + 1]; u32 at; u8 on; } g_ready_said[READY_SAID_MAX];
+
+/* ms since slot i's line came, never below 0: a line can come in the millisecond the draw read the
+ * clock, and Windows' tick count moves only every ~16 ms */
+static u32 ready_said_age(int i, u32 now)
+{
+	int age = (int)(now - g_ready_said[i].at);
+	return age > 0 ? (u32)age : 0;
+}
+
+void mp_hud_ready_said(const char *name, int len)
+{
+	u32 now = GetTickCount();
+	int k = 0;
+	if (len <= 0) return;
+	if (len > MP_NAME_MAX) len = MP_NAME_MAX;
+	for (int i = 0; i < READY_SAID_MAX; i++) {   /* a free slot, else the oldest line's */
+		if (!g_ready_said[i].on) { k = i; break; }
+		if (ready_said_age(i, now) > ready_said_age(k, now)) k = i;
+	}
+	for (int i = 0; i < len; i++) g_ready_said[k].name[i] = name[i];
+	g_ready_said[k].name[len] = 0;
+	g_ready_said[k].at = now;
+	g_ready_said[k].on = 1;
+}
+
+static int draw_ready_said(int width, int y)
+{
+	void *ctx = ONgTextContext;
+	u32 now = GetTickCount();
+	int idx[READY_SAID_MAX], n = 0, h;
+
+	for (int i = 0; i < READY_SAID_MAX; i++) {
+		if (!g_ready_said[i].on) continue;
+		if (ready_said_age(i, now) >= READY_SAID_MS) { g_ready_said[i].on = 0; continue; }
+		int k = n++;   /* oldest first */
+		while (k > 0 && ready_said_age(i, now) > ready_said_age(idx[k - 1], now)) { idx[k] = idx[k - 1]; k--; }
+		idx[k] = i;
+	}
+	if (!n || !ctx) return y;
+	TSrContext_SetSize(ctx, (u32)g_ready_points);
+	h = font_height(ctx);
+	for (int j = 0; j < n; j++) {
+		char line[MP_NAME_MAX + 16];
+		u32 left = READY_SAID_MS - ready_said_age(idx[j], now);
+		u32 alpha = left >= FIGHT_FADE_MS ? 255u : left * 255 / FIGHT_FADE_MS;
+		fmt(line, "%s is ready", g_ready_said[idx[j]].name);
+		text(line, width / 2, y, CENTER, alpha << 24 | (GREEN & 0xffffff));
+		y += h + LINE_GAP;
+	}
+	TSrContext_SetSize(ctx, (u32)g_points);
+	return y;
+}
+
 static void ONI_FC timer_display(void *timer)
 {
 	NetHud h;
@@ -588,6 +709,7 @@ static void ONI_FC timer_display(void *timer)
 
 	width = M3rScreen_Width();
 	height = M3rScreen_Height();
+	g_frame_no++;
 	color = *(u32 *)((u8 *)ctx + 0xc);   /* the timer's color, put back after */
 	size = corner_begin(ctx);
 	y = height / 5;
@@ -610,7 +732,10 @@ static void ONI_FC timer_display(void *timer)
 	} else if (h.state == NETHUD_STARTING) {
 		text(h.warmup ? "Starting the warm-up..." : "Starting the match...", width / 2, y, CENTER, WHITE);
 		y += g_line_height + LINE_GAP;
-	} else draw_score(&h, h.state == NETHUD_MATCH ? h.local_player : -1, width);
+	} else {
+		draw_score(&h, h.state == NETHUD_MATCH ? h.local_player : -1, width);
+		draw_final_seconds(&h, width, height);
+	}
 	if (h.state == NETHUD_MATCH && !h.over && sudden_ms() > 0) y = draw_fight("SUDDEN DEATH!", sudden_ms(), width, y);
 	if (h.state == NETHUD_MATCH && h.fight_ms > 0 && !h.over) {
 		y = draw_fight("FIGHT!", h.fight_ms, width, y);
@@ -628,6 +753,8 @@ static void ONI_FC timer_display(void *timer)
 		}
 	}
 	if (h.state == NETHUD_MATCH && h.warmup && !char_menu_open()) y = draw_lobby(&h, width, y);
+	if ((h.state == NETHUD_LOBBY || (h.state == NETHUD_MATCH && h.warmup && !h.over)) && !char_menu_open())
+		y = draw_ready_said(width, y);
 	if (h.state == NETHUD_MATCH && h.joining == 2) {   /* in sync, its player comes in a moment later */
 		text("Joining the game...", width / 2, y, CENTER, WHITE);
 		y += g_line_height + LINE_GAP;
@@ -712,6 +839,7 @@ static void ONI_FC console_display(void)
 		start = (u32)now;
 		frames = 0;
 	}
+	music_draw();   /* the music player (P), over all of it */
 	if (show_fps() && fps && ctx && ONgGameState && ONrLevel_GetCurrent() && !fx_menu_open()) {
 		u32 color = *(u32 *)((u8 *)ctx + 0xc);
 		char line[16];

@@ -455,6 +455,14 @@ static u32 ambient_start(void)
 	return SSgDriverOn;
 }
 
+/* rollback.c: the table started an ambient again and got back the play a restore took
+ * ("Ambient plays a restore takes"): a sound start of the tick all the same, so the tick's later
+ * sounds pick as on a PC whose run started it anew */
+void lockstep_ambient_kept(void)
+{
+	if (sound_in_tick()) g_tick_sounds++;
+}
+
 /* In place of the 5-byte mov al,[0x5eb757]: AL as it would read, every other register kept */
 #define DRIVER_READ_STUB(name, fn) \
 	__attribute__((naked)) static void name(void) \
@@ -1596,9 +1604,7 @@ static void glass_install(void)
  * chr_all_active); put back as they were when networking stops. Single player is as stock.
  * Players were never deactivated and are always made active at their creation.
  *
- * Still drawn-dependent, not seen to matter: a dead AI's body at Dead_3 becomes "gone" (0x4dc480)
- * once its body isn't drawn or drawn at the lowest detail (0x4dcee4, active +0x221c). In the test
- * the killed AIs were deleted by their class's death delay on both PCs alike. */
+ * Dead AIs' corpses: see "Dead AIs in network games" below. */
 #define ONgCharactersAllActive  (*(volatile u8 *)0x5ecbac)   /* chr_all_active (registered at 0x4d89ff) */
 #define ONgDisableVisActive     (*(volatile u8 *)0x5ecbad)   /* chr_disable_visactive (0x4d89de) */
 static int g_ai_on;
@@ -1621,6 +1627,93 @@ static void ai_rules(int on)
 		g_ai_on = 0;
 		log_msg("AIs: network rules off (single player as stock)");
 	}
+}
+
+/* ---- Dead AIs in network games ------------------------------------------------------------ *
+ * A dead AI at Dead_3 (lying still) whose class has no death delay left becomes a corpse and its
+ * character is deleted (0x4ef340, 0x4dc480; OniFoxed ONrCharacter_Die_4_Gone_Hook) on the first
+ * tick its body isn't drawn or is drawn at the lowest detail: the tick's character update
+ * (0x4dccf0) reads active +0x221c (curBody, 6 not drawn, 0 super low) at 0x4dcee8, and the draw pass
+ * sets it from this PC's camera. 2026-11-25, test build 4ecf545, two Onis on one PC on a map with
+ * 40 AIs: a warm-up in sync for 109 minutes desynced at tick 391620 with one dead thug_air on the
+ * joiner that the host had deleted (every other value equal), and each later session the same way
+ * within a minute (5 desyncs, a different dead AI each time). The killed AIs of the 2026-11-21 test
+ * had a death delay, which deletes them on every PC alike, so it didn't show then.
+ * In network games (and their playback: g_ai_on) the check reads "not drawn" on every PC: a dead AI
+ * turns into its corpse as soon as it lies still, as stock Oni does whenever the player isn't looking
+ * (the corpse keeps the body's pose). A pending death delay still wins (0x4dcefb's test of the
+ * timer). Single player is as stock. */
+__attribute__((naked)) static void corpse_detail_stub(void)
+{
+	__asm__ volatile(
+		"cmpl $0, %c0\n\t"
+		"jne 1f\n\t"
+		"movl 0x221c(%%edi), %%edi\n\t"   /* Oni's: this PC's body detail */
+		"ret\n"
+		"1:\n\t"
+		"movl $6, %%edi\n\t"              /* TRcBody_NotDrawn */
+		"ret\n" :: "i"(&g_ai_on));
+}
+
+static void corpse_install(void)
+{
+	/* cmp edi,ebp; je +0x13; mov edi,[edi+0x221c]; cmp edi,6 */
+	static const u8 site[] = { 0x3b, 0xfd, 0x74, 0x13, 0x8b, 0xbf, 0x1c, 0x22, 0x00, 0x00, 0x83, 0xff, 0x06 };
+	u8 code[6] = { 0xe8, 0, 0, 0, 0, 0x90 };   /* call corpse_detail_stub; nop */
+	if (!code_matches(0x4dcee4, site, sizeof site)) {
+		log_msg("dead AIs: 0x4dcee4 changed, skipped (corpses still follow each PC's camera)");
+		return;
+	}
+	*(u32 *)(code + 1) = (u32)corpse_detail_stub - (0x4dcee8 + 5);
+	patch_write(0x4dcee8, code, sizeof code);
+	log_msg("dead AIs: in network games a dead AI becomes its corpse when it lies still, on every PC alike");
+}
+
+/* ---- A staggered character's stun outside a stagger animation ---------------------------- *
+ * Oni's stun handling (Oni.exe 0x4f727d-0x4f73b5, in the action update 0x4f6ad0; OniFoxed
+ * Oni_GameState.c HandleStun) asks, for a character with staggerStun (active +0x1c9a), for the
+ * stagger animation it plays (Stagger 0xc6 / Stagger_Behind 0xd5, active +0x1b00); when it plays
+ * neither, Bungie's `animation` is never set and the stun is kept or dropped by whatever it holds.
+ * In the build it is EDI, loaded at 0x4f72ba from [esp+0x50], a stack slot whose low half the
+ * function filled with active +0x1b02 (0x4f6df4) and whose high half is whatever an earlier call
+ * left there: each PC's own. With +0x1b02 at 0 (a staggered character thrown: 2026-11-26, test
+ * build 4ecf545, PowerPlant, tick 5312) one PC kept the stun (the host, 0x042a0000 here) and one
+ * dropped it, which cleared the thrown character's BeingThrown flag in the same update; the game
+ * hashes parted at the next check (5340). Replaying the session with the slot's high half 0
+ * gives that PC's hash, 695e08a2, and with it kept the host's. The 2026-11-20 desync (v0.6.0,
+ * StalwartXL, tick 16500: a thrown character's stun and flag cleared on one joiner) was the same:
+ * that joiner's recording replays to its own hashes with the high half 0, to the server's without.
+ * In network games (and their playback: g_ai_on) the call below gives EDI a fixed non-zero value
+ * there: the stun holds, as it did on most PCs (the host's, and wherever +0x1b02 isn't 0, as Oni
+ * always did). A block stun's (blockStun +0x1c96) or a dizzy stun's lookup still sets EDI first.
+ * Single player is as stock. */
+__attribute__((naked)) static void stun_animation_stub(void)
+{
+	__asm__ volatile(
+		"cmpl $0, %c0\n\t"
+		"jne 1f\n\t"
+		"movl 0x54(%%esp), %%edi\n\t"   /* Oni's: the slot (0x50 from the caller's esp) */
+		"jmp 2f\n"
+		"1:\n\t"
+		"movl $1, %%edi\n"               /* never read as a pointer: only tested for 0 (0x4f73a4) */
+		"2:\n\t"
+		"cmpw %%bx, 0x1c96(%%ebp)\n\t"  /* the instruction the call replaces (EBX is 0 here) */
+		"ret" :: "i"(&g_ai_on));
+}
+
+static void stun_animation_install(void)
+{
+	/* cmp [ebp+0x1c96],bx (blockStun) ... mov edi,[esp+0x50] (0x4f72ba, where blockStun is 0) */
+	static const u8 cmp[] = { 0x66, 0x39, 0x9d, 0x96, 0x1c, 0x00, 0x00 }, load[] = { 0x8b, 0x7c, 0x24, 0x50 };
+	u8 call[7] = { 0xe8, 0, 0, 0, 0, 0x90, 0x90 }, nops[4] = { 0x90, 0x90, 0x90, 0x90 };
+	if (!code_matches(0x4f727d, cmp, sizeof cmp) || !code_matches(0x4f72ba, load, sizeof load)) {
+		log_msg("stagger stun: 0x4f727d changed, skipped (a staggered character's stun outside a stagger animation follows each PC's stack)");
+		return;
+	}
+	*(u32 *)(call + 1) = (u32)stun_animation_stub - (0x4f727d + 5);
+	patch_write(0x4f727d, call, sizeof call);   /* EDI set before the block-stun test, as Oni reads it */
+	patch_write(0x4f72ba, nops, sizeof nops);
+	log_msg("stagger stun: in network games a staggered character outside a stagger animation keeps the stun on every PC alike");
 }
 
 /* Logged once a level: how many classes were worked out so far (in a network game: since the
@@ -2540,6 +2633,8 @@ void lockstep_install(void)
 	frame_state_install();
 	col_install();
 	glass_install();
+	corpse_install();
+	stun_animation_install();
 	/* the tick hook tells the local RNG when a tick is running, so it's always in */
 	if (tick_ok) {
 		patch_call(ONcGameState_TickCall, (u32)ONrGameState_Tick, (u32)tick_hook);

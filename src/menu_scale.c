@@ -45,6 +45,8 @@ __declspec(dllimport) void * WINAPI GetProcAddress(HANDLE, const char *);
 #define LIrInputEvent_Get    ((u32 (ONI_FC *)(u8 *))0x403eb0)   /* ECX the event: type, x, y (shorts at +4) */
 #define LIrMouse_Get         ((u32 (ONI_FC *)(u8 *))0x403f50)   /* ECX: the same, the mouse now */
 #define M3gEngine            (*(u8 **)0x560a30)                 /* +0x20 triangle, +0x24 sprite */
+#define M3rScreen_Width      ((u16 (ONI_FC *)(void))0x41e0f0)
+#define M3rScreen_Height     ((u16 (ONI_FC *)(void))0x41e130)
 #define M3rDraw_BigBitmap    ((void (ONI_FC *)(void *, void *, u32, u32, u32, u32))0x41f6e0)
 #define ONcSplash_PictureCall 0x4f5314
 typedef u32 (ONI_FC *PrimFn)(const float *, const void *);
@@ -166,6 +168,30 @@ void ONI_FC menu_scale_display(void)
 	int mode = 0, scaled = scale_begin(&mode, 0, 0);
 	WMrDisplay();
 	if (scaled) scale_end(mode, scaled);
+}
+
+/* An overlay drawn like the menus over the running game (music.c, from the console display hook):
+ * the menus' scale on the projection about their middle, their pictures' copies and Tahoma text at
+ * the size, until menu_scale_overlay_end. *scale and the middle (*cx, *cy) put a point of the
+ * menus' pixels on the screen: (p - c) * scale + c. Returns what menu_scale_overlay_end takes. */
+static int g_overlayMode;
+int menu_scale_overlay_begin(float *scale, float *cx, float *cy)
+{
+	int kind;
+	if (!WMgDesktop) {   /* (no desktop to center on: the screen's middle) */
+		g_cx = (float)((M3rScreen_Width() - 640) / 2 + 320);
+		g_cy = (float)((M3rScreen_Height() - 480) / 2 + 240);
+	}
+	kind = scale_begin(&g_overlayMode, 0, 0);
+	*scale = kind == 1 ? g_scale : 1.0f;
+	*cx = g_cx;
+	*cy = g_cy;
+	return kind;
+}
+
+void menu_scale_overlay_end(int kind)
+{
+	if (kind) scale_end(g_overlayMode, kind);
 }
 
 /* A level's splash screen (ONrGameState_SplashScreen: the chapter's picture as the level starts,

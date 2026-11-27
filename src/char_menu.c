@@ -1259,7 +1259,8 @@ void char_menu_tag(u32 count, void *actions)
 
 static int allowed(void)
 {
-	return ONgGameState && ONrLevel_GetCurrent() && screen_on() && !live_menu_open() && !chat_blocking() && !fx_menu_open();
+	return ONgGameState && ONrLevel_GetCurrent() && screen_on() && !live_menu_open() && !chat_blocking() && !fx_menu_open() &&
+	       !music_menu_open();
 }
 
 static void close_menu(void)
@@ -1267,6 +1268,7 @@ static void close_menu(void)
 	if (!g_open) return;
 	mp_name_edit_end(0);
 	g_open = 0;
+	hud_menu_events_drop();   /* (the keys it queued: the next dialog would read them) */
 	LIrMode_SetGameInput(g_saved_input);
 }
 
@@ -1454,6 +1456,7 @@ void hud_textures_prepare(void)
 	done = 1;
 	obit_textures_prepare();   /* the kill feed's icons */
 	status_icons_prepare();    /* the players' status icons */
+	music_prepare();           /* the music player's symbols */
 	mp_hud_prepare();          /* the text's fonts (big_font.c) */
 	if (!g_resolved) roster_resolve();
 	places = g_count > 48 ? g_count : 48;   /* room for a level0 with more mods later */
@@ -1768,7 +1771,7 @@ void char_menu_draw(int width, int height)
 	}
 	if (g_in_window) {   /* the menus' arrow, as WMrCursor_Draw (0x468770) draws it */
 		const u8 *cursor = WMrCursor_Get(WM_CURSOR_ARROW);
-		if (cursor && *(void **)(cursor + 4)) cursor_draw(*(void **)(cursor + 4), g_mx, g_my);   /* (scaled as the menus' is) */
+		if (cursor && *(void **)(cursor + 4)) cursor_draw(*(void **)(cursor + 4), g_mx, g_my);   /* (scaled as the menus' is: cursor and Menu UI Scale) */
 	}
 }
 

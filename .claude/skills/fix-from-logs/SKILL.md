@@ -17,9 +17,12 @@ repo).
 Look in each place, and say which ones you read:
 
 - **Problem reports**: `mp-logs/reports/<tag>-<commit>/<day>-<players>/<session>/<slot>-<reason>-<time>-<n>/`.
-  To get new ones, run `mp-logs/pull-reports.sh`. It connects to the AWS server, so quote the AWS
-  transfer line it prints (KB, and the share of the 1 TB plan) in the reply. Never estimate that
-  figure.
+  To get new ones, run `mp-logs/pull-reports.sh` (and `mp-logs/pull-reports.sh dev` for the test
+  builds' helper). It connects to the AWS server, so quote the AWS transfer line it prints (KB, and the
+  share of the 1 TB plan) in the reply. Never estimate that figure. Save the whole output to a file
+  (`> tmp/<dir>/pull.txt 2>&1`) and never pipe it through `tail`, `head` or `grep`: that lost the line
+  before (2026-11-26). The line is the output's last one, and every pull also appends it to
+  `mp-logs/aws-transfer.log`.
 - **Archived matches**: `mp-logs/<date>_<opponent>/<host-…|joiner-…>/`, described in `mp-logs/README.md`.
 - **The user's own game**: `~/Games/oni-x/drive_c/Program Files (x86)/Oni/AE/logs/`. Arklite keeps
   only the newest 50 logs of each kind there (10 desync dumps; until 2026-11-21: 3). Before reading them or running any test, copy

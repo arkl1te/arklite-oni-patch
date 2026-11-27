@@ -47,7 +47,7 @@
  * so they draw from this PC's own sound RNG stream (lockstep.c) and can't desync anything.
  * Messages go through net.c (PKT_CHAT, resent until acknowledged); they're only shown, never
  * game state. Another player's message also shows over their head (mp_names.c). The server's
- * lines ("Name entered the game", "Name left the game", chat_server) come from the host the same
+ * lines ("Name entered the game", "Name left the game", "Name is ready", chat_server) come from the host the same
  * way, without a name, in green and without a sound.
  *
  * Commands: a line starting with / isn't sent but done (command()). /help lists them; /name New
@@ -323,6 +323,9 @@ void chat_server(const char *text)
 		bold(m, 0, i);
 	} else if ((i = find(m->line, " left the game")) > 0 && i + 14 == len) {
 		bold(m, 0, i);
+	} else if ((i = find(m->line, " is ready")) > 0 && i + 9 == len) {   /* net.c ready_said: on screen too */
+		bold(m, 0, i);
+		mp_hud_ready_said(m->line, i);
 	} else if ((i = find(m->line, " and the server are out of sync")) > 0 && i + 31 == len) {   /* net.c compare_hash */
 		bold(m, 0, i);
 	} else if ((i = find(m->line, " called a vote: ")) > 0) {   /* net.c "Votes" */
@@ -1384,7 +1387,8 @@ static int send(void)
 static int allowed(void)
 {
 	NetHud h;
-	if (!ONgGameState || !ONrLevel_GetCurrent() || char_menu_open() || fx_menu_open() || live_menu_open() || mp_name_editing()) return 0;
+	if (!ONgGameState || !ONrLevel_GetCurrent() || char_menu_open() || fx_menu_open() || music_menu_open() || live_menu_open() ||
+	    mp_name_editing()) return 0;
 	net_hud(&h);
 	return h.state != NETHUD_OFF;
 }

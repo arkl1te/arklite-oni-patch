@@ -1,8 +1,11 @@
 /* What a player is doing, as an animated icon over their head (network games only): typing in
  * the chat (three dots pulsing left to right), typing a chat command, a line starting with "/"
  * (lines scrolling down as on a computer screen, no characters), picking a character in the F2
- * menu (a rocking question mark), or on the F1 screen or the pause menu (pie, bars and a ring
- * gauge moving at once).
+ * menu (a rocking question mark), on the F1 screen or the pause menu (pie, bars and a ring
+ * gauge moving at once), in the music player (P, music.c: music notes rising and swaying, user
+ * request 2026-11-27), or away: this Oni's window not in front for AWAY_MS (alt-tabbed or
+ * minimized; Zs rising and growing, as sleep is drawn; a player's idea, 2026-11-26). Away comes
+ * before the others, and like them it sets the busy flag (players.c "Busy": the busy animation).
  *
  * Status: each PC works out its own player's (status_local) and net.c sends it (PKT_STATUS: a
  * joiner its own to the host, the host every player's to every joiner, at once on a change and
@@ -35,6 +38,9 @@
 void *memset(void *, int, unsigned);
 
 __declspec(dllimport) u32 WINAPI GetTickCount(void);
+__declspec(dllimport) void *WINAPI GetForegroundWindow(void);
+__declspec(dllimport) u32 WINAPI GetWindowThreadProcessId(void *, u32 *);
+__declspec(dllimport) u32 WINAPI GetCurrentProcessId(void);
 
 #define TAG_PSpc                0x50537063
 #define TMrInstance_GetDataPtr  ((u16 (ONI_FC *)(u32, const char *, void *))0x4232e0)
@@ -72,6 +78,7 @@ __declspec(dllimport) u32 WINAPI GetTickCount(void);
 #define POP_FADE_MS     90
 #define HIDE_MS         140
 #define STATUS_STALE_MS 2000
+#define AWAY_MS         3000         /* not in front this long: away (a quick look elsewhere isn't) */
 
 enum { L_BACK, L_FRAME, L_KIND };   /* textures: the inside's mask, the frame, then a picture per status */
 #define LAYERS (L_KIND + STATUS_KINDS - 1)
@@ -85,10 +92,24 @@ static int g_prepared;
 static u8 g_status[NET_SLOTS];
 static u32 g_status_at[NET_SLOTS];
 
+/* This Oni's window (or a dialog of its own) not in front for AWAY_MS; two Onis may share a PC */
+static int away(void)
+{
+	static u32 front_at;
+	u32 pid = 0, now = GetTickCount();
+	void *w = GetForegroundWindow();
+
+	if (w) GetWindowThreadProcessId(w, &pid);
+	if (pid == GetCurrentProcessId() || !front_at) front_at = now;
+	return now - front_at >= AWAY_MS;
+}
+
 int status_local(void)
 {
+	if (away()) return STATUS_AWAY;
 	if (live_menu_screen()) return STATUS_STATS;
 	if (char_menu_open()) return STATUS_CHARACTER;
+	if (music_menu_open()) return STATUS_MUSIC;
 	if (chat_typing()) return chat_typing_command() ? STATUS_COMMAND : STATUS_CHAT;
 	return STATUS_NONE;
 }
@@ -472,6 +493,67 @@ static void draw_stats(u32 now, const float *a)
 	}
 }
 
+/* Away: three Zs rising from the lower left to the upper right, each growing as it goes and fading
+ * in at the bottom and out at the top, one after another */
+static void draw_away(u32 now, const float *a)
+{
+	float w = a[2] - a[0], h = a[3] - a[1];
+	for (int i = 0; i < 3; i++) {
+		float p = frac((float)(now % 2400) / 2400.0f + i / 3.0f);   /* 0 born .. 1 gone */
+		float zs = h * (0.15f + 0.19f * p);                       /* the Z's height */
+		float cx = a[0] + w * (0.2f + 0.6f * p), cy = a[3] - h * (0.2f + 0.6f * p);   /* along the diagonal, apart */
+		float level = sat(p / 0.15f) * sat((1 - p) / 0.3f);
+		float hw = zs * 0.36f, hh = zs * 0.5f, t = fmax_(1.0f, zs * 0.13f) * 0.5f;
+		EACH_PIXEL(cx - hw - t - 1, cy - hh - t - 1, cx + hw + t + 1, cy + hh + t + 1) {
+			float d = sd_seg(px, py, cx - hw, cy - hh, cx + hw, cy - hh, t);
+			d = fmin_(d, sd_seg(px, py, cx + hw, cy - hh, cx - hw, cy + hh, t));
+			d = fmin_(d, sd_seg(px, py, cx - hw, cy + hh, cx + hw, cy + hh, t));
+			put(out, cov(d) * level);
+		}
+	}
+}
+
+/* The music player (P, music.c): music notes rising and swaying, an eighth note, a beamed pair, an
+ * eighth note, each growing as it rises, fading in at the bottom and out at the top, one after another */
+static float note_head(float px, float py, float cx, float cy, float rx, float ry)   /* a tilted oval */
+{
+	const float c = 0.9129f, s = -0.4078f;   /* cos and sin of -0.42 rad */
+	float qx = (px - cx) * c + (py - cy) * s, qy = -(px - cx) * s + (py - cy) * c;
+	return (hypot_(qx / rx, qy / ry) - 1) * fmin_(rx, ry);
+}
+
+static float note_dist(float px, float py, float x, float y, float s, int beamed, float ang)
+{
+	float c = fcos(ang), sn = fsin(ang), t = 0.055f * s, d;
+	float qx = (px - x) * c + (py - y) * sn, qy = -(px - x) * sn + (py - y) * c;   /* the note turned by its sway */
+	d = note_head(qx, qy, 0, 0, 0.17f * s, 0.12f * s);
+	d = fmin_(d, sd_seg(qx, qy, 0.145f * s, -0.03f * s, 0.145f * s, -0.78f * s, t));   /* stem */
+	if (beamed) {
+		d = fmin_(d, note_head(qx, qy, 0.46f * s, -0.1f * s, 0.17f * s, 0.12f * s));
+		d = fmin_(d, sd_seg(qx, qy, 0.605f * s, -0.13f * s, 0.605f * s, -0.88f * s, t));
+		d = fmin_(d, sd_seg(qx, qy, 0.145f * s, -0.74f * s, 0.605f * s, -0.84f * s, 0.075f * s));   /* beam */
+	} else {
+		d = fmin_(d, sd_seg(qx, qy, 0.145f * s, -0.76f * s, 0.33f * s, -0.56f * s, t));   /* flag */
+		d = fmin_(d, sd_seg(qx, qy, 0.33f * s, -0.56f * s, 0.31f * s, -0.4f * s, t));
+	}
+	return d;
+}
+
+static void draw_music(u32 now, const float *a)
+{
+	float w = a[2] - a[0], h = a[3] - a[1];
+	for (int i = 0; i < 3; i++) {
+		float p = frac((float)(now % 3000) / 3000.0f + i / 3.0f);   /* 0 born .. 1 gone */
+		float s = h * (0.37f + 0.08f * p);                          /* the note's height */
+		float x = a[0] + w * (0.16f + 0.3f * i) + w * 0.07f * fsin(2 * PI * (p * 1.3f + i * 0.37f)) - 0.2f * s;
+		float y = a[1] + h * (1.05f - 0.75f * p) - 0.1f * s;        /* the (first) head's middle */
+		float ang = 0.22f * fsin(2 * PI * (p * 1.6f + i * 0.5f));
+		float level = sat(p / 0.18f) * sat((1 - p) / 0.3f);
+		EACH_PIXEL(x - 0.5f * s, y - 1.1f * s, x + 1.1f * s, y + 0.5f * s)
+			put(out, cov(note_dist(px, py, x, y, s, i == 1, ang)) * level);
+	}
+}
+
 /* Status kind's picture as it is now, in its texture (once a frame) */
 static void picture(int kind, u32 now, u32 frame)
 {
@@ -486,6 +568,8 @@ static void picture(int kind, u32 now, u32 frame)
 	case STATUS_COMMAND:   draw_command(now, g_area); break;
 	case STATUS_CHARACTER: draw_question(now, g_area); break;
 	case STATUS_STATS:     draw_stats(now, g_area); break;
+	case STATUS_AWAY:      draw_away(now, g_area); break;
+	case STATUS_MUSIC:     draw_music(now, g_area); break;
 	}
 	for (int y = 0; y < g_h; y++)
 		for (int x = 0; x < g_w; x++) {
@@ -503,7 +587,8 @@ static u32 g_frame;
 void status_icons_prepare(void)
 {
 	static const char *const names[LAYERS] = { "arklite_status_back", "arklite_status_frame", "arklite_status_chat",
-	                                            "arklite_status_command", "arklite_status_character", "arklite_status_stats" };
+	                                            "arklite_status_command", "arklite_status_character", "arklite_status_stats",
+	                                            "arklite_status_away", "arklite_status_music" };
 	if (g_prepared) return;
 	for (int i = 0; i < LAYERS; i++) {
 		u8 *t = 0;

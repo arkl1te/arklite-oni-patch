@@ -80,7 +80,7 @@ Display tab; **Reset All** puts every default back. The rest is only in the file
 | | `cursor_scale` | 100 | The menus' mouse arrow, 50–400% in steps of 25 (Options > More... > Display), around its tip |
 | | `mouse_sensitivity` | 1.000 | Multiplies the mouse's aiming and turning, 0.001–99.99 (the slider covers 0.10–4.00). Daodan's own `[windows] mousesensitivity` in `daodan.ini` multiplies on top when Daodan reads the mouse (raw input) |
 | `[volume]` | `sound`, `music`, `voice` | Overall Volume | 0–100 each; a missing key starts at your old Overall Volume |
-| `[keys]` | `screenshot`, `photo_mode`, `chat`, `character_menu`, `ready`, `vote_yes`, `vote_no` | `fkey12`, `fkey4`, `enter`, `fkey2`, `fkey3`, `y`, `n` | Arklite's own keys, by Oni's key names (as in `key_config.txt`: `fkey9`, `leftshift`, `t`...); `none`: no key. Keyboard keys only. Oni's actions stay in `key_config.txt` |
+| `[keys]` | `screenshot`, `photo_mode`, `chat`, `character_menu`, `ready`, `vote_yes`, `vote_no`, `music_player` | `fkey12`, `fkey4`, `enter`, `fkey2`, `fkey3`, `y`, `n`, `p` | Arklite's own keys, by Oni's key names (as in `key_config.txt`: `fkey9`, `leftshift`, `t`...); `none`: no key. Keyboard keys only. Oni's actions stay in `key_config.txt` |
 | `[screenshots]` | `format` | `png` | `png`, `jpeg` or `bmp`: F12, the screenshot key and record_screen's frames (a `/bug` report's shot is always a PNG) |
 | | `quality` | 9 | JPEG quality, 1–10 (GDI+'s 10–100) |
 | `[players]` | `p2` | 1 | 0: no player 2 |
@@ -127,6 +127,8 @@ Display tab; **Reset All** puts every default back. The rest is only in the file
 | `[reports]` | `send` | 1 | 0: never send problem reports (see "Problem reports" under Troubleshooting). Only here, not in Options: Arklite writes a warning above it, since in a 2-player match one PC that doesn't send leaves a bug without its data |
 | `[multiplayer]` | `original_cloak_shader` | 0 | 1 (Options > More... > Gameplay, "Use original invisibility shader"): in network games a cloaked player sees their own body as Oni draws it (fading out, the shimmer) instead of Arklite's 30% body. Other cloaked players look the same either way |
 | `[singleplayer]` | `use_new_cloak_shader` | 0 | 1: a phase cloak shows its wearer the same look off the network (single player, local Custom Game) as in network games, instead of Oni's shimmer |
+| `[music]` | `shuffle`, `repeat`, `playlist` | 0, 1, 1 | The music player's (P) Shuffle, Repeat and playlist buttons, saved as you press them |
+| | `placed`, `x`, `y` | 0 | 1: the player's window where you last dragged it (`x`, `y`: its offset in the menus' 640 x 480 area); 0: centered |
 | `[chat]` | `fade` | 10 | Seconds a chat message stays on screen while the chat is closed; 0: they stay |
 | `[photo]` | `speed` | 100 | Photo mode's flight speed in hundredths (100 = 1.00 times, 160 units a second), 10–2000 (the panel saves it) |
 | | `stop_at_walls`, `pause_sounds` | 1 | Photo mode's panel toggles (it saves them) |
@@ -142,7 +144,7 @@ Environment variables, for testing (set them before starting `Oni.exe`):
 | `ARKLITE_RECORD=<file>` | Records the first level played into `AE/<file>` |
 | `ARKLITE_REPLAY=<file>` | Replays `AE/<file>` and writes `MATCHED` or `DESYNCED` to the newest `AE/logs/Arklite_<date>_<time>.log` |
 | `ARKLITE_HOST=1` | Hosts a network game on UDP port 27777 (or `ARKLITE_HOST=<port>`) |
-| `ARKLITE_JOIN=<ip>[:port]` | Joins the host at that address |
+| `ARKLITE_JOIN=<ip>[:port]` | Joins the host at that address. With `ARKLITE_AUTOSTART` naming a map this PC doesn't have, the host's map is downloaded first, as Join's Play does |
 | `ARKLITE_LOG=<file>` | Names the log: `AE/logs/<name>_<date>_<time>.log` (with `ARKLITE_JOIN` the default name is `Arklite-join.log`). Give each extra Oni on one PC its own, e.g. `Arklite-join3.log` |
 | `ARKLITE_FLARE_DEPTH=0` | Lens flares test their visibility as stock Oni does (one depth read each, which stalls NVIDIA cards), for comparing |
 | `ARKLITE_DECOR_FIX=0` | Decorative particles that only look draw from the game tick's shared effects random numbers again, as before 0.5.0 (two PCs whose particle quality differs then desync at once), for comparing |
@@ -195,7 +197,9 @@ enters or leaves the game. With the chat closed, messages stay on screen for 10 
 **Status icons**: an animated icon pops up over another player's head while they type in the chat
 (three dots pulsing left to right), type a command, a line starting with `/` (lines scrolling down
 like a computer screen), pick a character in the F2 menu (a rocking question mark), or have the F1
-screen or the pause menu open (pie, bar and ring charts). Each sits in Oni's blue menu frame at 80%
+screen or the pause menu open (pie, bar and ring charts), have the music player (P) open (music notes
+rising and swaying), or are away: their Oni hasn't been the window
+in front for 3 seconds (Zs rising, as sleep is drawn; their character plays its busy animation too). Each sits in Oni's blue menu frame at 80%
 opacity over 25% black, read from the game's own art. Network games only, and only for players you
 could see (on screen, no wall in between, not cloaked); a muted player's typing doesn't show. Above
 their name and message when those show. The PCs send each other what their player is doing, never
@@ -379,7 +383,7 @@ game from the same address (one router, or a provider's shared address) stay.
 With Oni's developer mode on (the `thedayismine` cheat), Arklite's keys that are developer keys too
 do nothing, so the developer keys work: F2 (the character menu), F3 (ready), F4 (photo mode) and
 Enter (the chat; the hint says so). Y and N (votes) still work, but not
-while Ctrl is held (Ctrl+Shift or Ctrl+Alt with a letter is a developer key). F1 and F12 aren't
+while Ctrl is held (Ctrl+Shift or Ctrl+Alt with a letter is a developer key). P (the music player) does nothing in developer mode either. F1 and F12 aren't
 developer keys and keep working. `/` commands need the chat, so they wait until developer mode is off, and
 so does readying up for a match (the lobby says "Developer mode: F3 is off").
 
@@ -421,6 +425,36 @@ The panel (Tab, Esc or Resume close it; the game stays frozen behind it and the 
 - **Reset Camera** puts the camera back where photo mode began. **Exit Photo** leaves photo mode.
 
 A cutscene's letterbox bars are hidden in photo mode (Cinema bars draws your own). The panel's toggles and the flight speed are kept in `[photo]`; the field of view and tilt start from the game's every time.
+
+## Music player
+
+P in a multiplayer level (a network game, its lobby and warm-up included, or a player 2 on a
+multiplayer map) opens a music player over the game, in the layout of Winamp's main window and
+playlist. It changes the music only for you: nothing goes to the other players. P does nothing
+in developer mode, and your character stands still while the player is open, as with F2.
+
+- **Playlist**: "Level music" (whatever the map plays, as without the player) and every music
+  track loaded: Oni's soundtrack and atmospheres (`mus_` and `atm_` names), the main theme
+  (`main_menu_win`), and any other track a map played this session. Tracks whose sound isn't in
+  your level0 (cut content) aren't listed. Each shows its length: its intro and every part of its
+  loop once.
+- **Playing a track** silences the map's own music, which goes on unheard, so the map's scripts
+  run as on every other PC. **Eject** (or "Level music") gives you the map's music back.
+- **Repeat** (on by default) loops the track, as Oni does; off, the next track starts when one
+  has played its length (with **Shuffle**, a random one), so the playlist plays on.
+- **Stop** silences the music, the map's too; **Pause** stops it where it is.
+- The **volume** is Options' Music volume.
+- The choice stays for the rest of the session, through restarts and map changes.
+
+| Key or mouse | What |
+| --- | --- |
+| Z / X / C / V / B | Previous, Play, Pause, Stop, Next (Winamp's keys) |
+| S / R | Shuffle / Repeat |
+| Arrows, Page Up/Down, Home, End | Select in the playlist; Enter plays it |
+| Double click | Play that track |
+| Wheel, scroll bar | Scroll the playlist |
+| Drag a title row | Move the window |
+| P or Esc | Close |
 
 ## Player 2
 
@@ -703,10 +737,13 @@ Use the host's IP. On one PC, join `127.0.0.1`; `-noswitch` keeps both in window
 Until a second player comes, you play the map alone (a joiner's first moments too, as player 2).
 Then the level reloads on every PC into the **warm-up**: everyone sees each other and fights, in
 step, with no limits. Kills are counted, but the match starts from 0. Press **F3** to be ready ("Press F3 to be ready"
-turns from red to green; F3 again to be unready). When more than half of the players are ready, a
+turns from red to green; F3 again to be unready). Everyone sees "*Name* is ready", in the chat and for
+a moment in big green letters under the ready line. When more than half of the players are ready, a
 7-second countdown starts (it stops if someone unreadies). At 0 the level reloads on every PC and
 the match begins. The score (kills; dying on your own costs a point) is in the top right corner,
-with the time left under it during the match.
+best first, with the time left under it during the match. From 15 seconds left the time left turns into
+Forsaken's countdown digits (red bevelled bars) and moves to the middle of the screen, growing until it's half the screen tall at 10
+seconds and see-through (35%) as it grows, and fades out over the last 3 (as UT's SuperDomination moves it).
 
 With rollback (`delay=0`, the default), the host doesn't wait for a second player: it starts the
 warm-up alone at once. Anyone who joins a warm-up or a match then comes in without a reload. Their
@@ -743,7 +780,7 @@ into the warm-up, where F3 starts the next match.
 
 **F1** opens the help screen as usual, with the game still running. In a multiplayer game its
 first tab is the **Scoreboard**: the time left (before the match, the time limit) and the score limit
-on top, then every player's name, score and ping to the host. The host is marked. A player who
+on top, then every player's name, score and ping to the host, best score first. The host is marked. A player who
 left keeps their score there, in blue and marked "(left)", with no ping or Mute box; the score in
 the top right corner lists only the players still in the game. Tick **Mute** next to a player to hide their chat messages (until you untick it
 or close Oni). The **Objective** tab says in one sentence how to win the match. The Diary tab is the

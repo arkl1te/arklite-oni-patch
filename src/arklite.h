@@ -177,7 +177,7 @@ enum { MO_HUD_SCALE, MO_HUD_CENTER, MO_PAUSE_BG, MO_SHOW_FPS, MO_PAUSE_MUSIC, MO
 #define MO_CURSOR_MIN     50       /* the menu cursor's scale, percent */
 #define MO_CURSOR_MAX     400
 #define MO_CURSOR_STEP    25
-void  cursor_draw(void *partspec, int x, int y);   /* the menus' arrow at the cursor, scaled (char_menu.c, fx_menu.c) */
+void  cursor_draw(void *partspec, int x, int y);   /* the menus' arrow at screen (x, y), at the cursor and Menu UI Scales (char_menu.c, fx_menu.c, music.c) */
 int   mo_skip_stock(void);                 /* Options opens Arklite's page straight away ([options] skip_stock_options) */
 int   menu_scale_percent(void);            /* Menu UI Scale, percent ([options] menu_scale; menu_scale.c) */
 int   menu_redraw(void);                   /* scaled menu pictures redrawn, not just doubled ([options] menu_redraw) */
@@ -205,7 +205,7 @@ int  options_slider(WMtWindow *w);         /* one of the dialog's sliders (volum
 
 /* ---- keys.c: Arklite's keys (Arklite.ini [keys]) and Oni's (key_config.txt) ----------------- */
 
-enum { AK_SCREENSHOT, AK_PHOTO, AK_CHAT, AK_CHAR_MENU, AK_READY, AK_VOTE_YES, AK_VOTE_NO, AK_COUNT };
+enum { AK_SCREENSHOT, AK_PHOTO, AK_CHAT, AK_CHAR_MENU, AK_READY, AK_VOTE_YES, AK_VOTE_NO, AK_MUSIC, AK_COUNT };
 void keys_install(void);
 u32  ak_vk(int k);                         /* its VK_ code, for GetAsyncKeyState */
 u8   ak_key(int k);                        /* its Oni key code */
@@ -469,6 +469,7 @@ void server_chat_line(const char *line);   /* chat.c: what the chat shows reache
 /* Joining without the host's map: downloads its CustomLevels\<folder> from the host (after
  * net_menu_join, from the menu, in the loading popup); 1 when it's here. Else why not: */
 int  net_map_fetch(char *folder, u32 size, u32 level);   /* folder: the host's map, changed when it's on another now */
+int  net_join_fetch_host_map(char *folder, u32 size);    /* ARKLITE_JOIN + a missing ARKLITE_AUTOSTART map: the host's */
 const char *net_map_fetch_error(void);
 void net_load_file(const char *ref, u32 count);   /* custom_game.c open hook: the loading popup's file line and bar */
 void net_join_level0(const u32 *l0);   /* Join's Play, after net_menu_join: the host's level0 from the first load when it's here */
@@ -749,14 +750,20 @@ u32  mp_hud_style(u32 style);   /* the HUD text style from here on (0 plain, the
 int  mp_hud_line_height(void);
 int  mp_hud_px(int px);         /* px at the reference height (1050), at this screen's height */
 void mp_hud_prepare(void);      /* hud_textures_prepare: the fonts' textures and this screen's fonts */
+void mp_hud_ready_said(const char *name, int len);   /* chat.c: the server's "Name is ready", on screen a moment */
 
 /* ---- big_font.c --------------------------------------------------------------------------- */
 
 void  big_font_install(void);   /* from mp_hud_install */
 void  big_font_prepare(void);   /* every font texture made (before rollback starts) */
+int   big_clock_prepare(int screen_h);   /* the big clock's digits for this screen height; 0: none */
+float big_clock_ink_per_em(void);      /* the digits' height over the font's em */
+float big_clock_width(const char *s, float ink);   /* the clock's characters only, digits ink px tall */
+float big_clock_cover(int c, float x, float y, float ink);   /* a clock character's coverage (c 0-9, 10 ':') at (x, y) of its box (music.c) */
+void  big_clock_draw(const char *s, float cx, float cy, float ink, u32 rgb, u32 alpha);   /* centred */
 /* The family to draw with: family itself, or a copy with Tahoma points (plain and bold),
- * big_points and vote_points (bold) appended where family lacks them, made from the system's Tahoma */
-void *big_font_family(void *family, int points, int big_points, int vote_points);
+ * big_points, vote_points and ready_points (bold) appended where family lacks them, made from the system's Tahoma */
+void *big_font_family(void *family, int points, int big_points, int vote_points, int ready_points);
 void *big_font_private(void *font);   /* a font's private data: big_font.c's own, or Oni's */
 u16   big_font_unicode(int code);      /* a byte of Oni's text (its font's code page) as Unicode, 0: none */
 int  mp_hud_text_width(const char *s, int n);   /* the first n characters (n < 0: all), trailing spaces included */
@@ -782,7 +789,7 @@ void mp_names_say(int who, const char *text);   /* chat.c: a message over that p
 /* ---- status_icon.c ------------------------------------------------------------------------ */
 
 /* What a player is doing, as an animated icon over their head (network games) */
-enum { STATUS_NONE, STATUS_CHAT, STATUS_COMMAND, STATUS_CHARACTER, STATUS_STATS, STATUS_KINDS };
+enum { STATUS_NONE, STATUS_CHAT, STATUS_COMMAND, STATUS_CHARACTER, STATUS_STATS, STATUS_AWAY, STATUS_MUSIC, STATUS_KINDS };
 int  status_local(void);                  /* this PC's player's now (STATUS_*) */
 void status_set(int who, int status);     /* net.c: a player's, as their PC said */
 int  status_of(int who);                  /* STATUS_NONE once nothing was heard of it for a while */
@@ -801,7 +808,7 @@ int  smooth_read_rgba(u8 *texture, u8 *rgba, int max_texels, int *w, int *h);   
 void mp_sound(const char *impulse);   /* a level 0 impulse by name, no position; outside a tick */
 void chat_install(void);              /* Arklite.ini [chat] */
 void menu_wheel_install(void);        /* menu_wheel.c: the mouse wheel in Oni's menus */
-int  menu_wheel_hud_take(void);       /* notches turned while the F2 menu is up (up is positive) */
+int  menu_wheel_hud_take(void);       /* notches turned while the F2 menu (or another over the game) is up (up is positive) */
 void screenshot_install(void);       /* screenshot.c: F12 saves the frame to screenshots\ */
 void screenshot_request(void);       /* save the next frame drawn, as F12 does */
 int  screenshot_pending(void);       /* the next frame drawn will be saved */
@@ -1126,6 +1133,27 @@ void float_text(char *out, u32 size, float v, int decimals);
 void fx_menu_frame(void);               /* every frame after the update (live_menu.c) */
 void fx_menu_draw(int width, int height);   /* inside mp_hud.c's text setup */
 int  fx_menu_open(void);
+
+/* ---- music.c: the music player (P), multiplayer levels only, this PC alone ----------------- */
+void music_install(void);
+void music_frame(void);                 /* every frame after the update (live_menu.c): keys, mouse, the music */
+void music_draw(void);                  /* mp_hud.c's console display hook: the window over everything */
+int  music_menu_open(void);             /* its window is up: this PC's player gets no input */
+void hud_menu_events_drop(void);        /* a menu over the game closes: the input events Oni queued meanwhile dropped */
+void music_prepare(void);               /* hud_textures_prepare: its texture, before a match */
+void music_level_spawns(void);          /* players.c: a level's characters spawn, before its main() */
+void music_level_track(const char *name);   /* volume.c: a level started that music (listed from now on) */
+int  music_play_owned(u32 id);          /* an SS2 play the player started (rollback never takes it) */
+/* volume.c: the player's plays and the level's music */
+u32  volume_music_start(void *ambient); /* our play of that ambient (Music): its id, 0xffffffff if none */
+int  volume_play_alive(u32 id);         /* still meant to sound (not ended or stopping) */
+int  volume_play_alive_or_ending(u32 id);   /* still there (sounding or its out sound) */
+int  volume_level_music_now(u32 *id, char *name);   /* the level's newest music play meant to sound; name[32] */
+void volume_music_pause(int own, int pause);   /* the player's plays' channels (own) or the level's music's: paused or on */
+void volume_level_mute(int on);         /* the level's music unheard (it plays on) */
+/* menu_scale.c: drawn like the menus (their scale about their middle, copies, Tahoma) */
+int  menu_scale_overlay_begin(float *scale, float *cx, float *cy);
+void menu_scale_overlay_end(int kind);
 void sprite_aspect_install(void);      /* sprite_aspect.c: screen-facing sprites keep their shape on wide screens */
 int  invis_hidden(u8 *c);              /* cloaked (or still fading back in): no name tag over it */
 

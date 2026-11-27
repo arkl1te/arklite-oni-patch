@@ -2753,6 +2753,13 @@ static void server_line(const char *name, const char *what)
 		if (chat_link(o) && !gone(o)) chat_queue(o, CHAT_SERVER, CHAT_ALL, t);
 }
 
+/* "Name is ready": a player pressed F3 (or typed /ready) in the lobby or a warm-up, said to everyone
+ * so it doesn't go unnoticed (user, 2026-11-26). Becoming not ready again isn't said. */
+static void ready_said(int who)
+{
+	if (g_mode == NET_HOST) server_line(mp_name(who), "is ready");
+}
+
 /* This PC's player's new name (mp_names.c): the host says so to everyone; a joiner's new name
  * reaches the host in its next PKT_NAME, and the host says it then. Out of a network game only
  * this screen hears it. */
@@ -6204,7 +6211,7 @@ static void over_look(u32 count, const u8 *actions, u32 now)
 		g_look_acc = 0;
 	}
 
-	if (actions && !live_menu_open() && !char_menu_open())
+	if (actions && !live_menu_open() && !char_menu_open() && !music_menu_open())
 		for (u32 i = 0; i < (count & 0xffff); i++) {
 			lr += REC_AIM_LR(actions + i * 0x30);
 			ud += REC_AIM_UD(actions + i * 0x30);
@@ -6267,7 +6274,7 @@ static u32 over_frame(u32 count, const u8 *actions, u32 now, u32 *ticks_run)
 	help_down = help;
 	/* (fire held when the guard ends doesn't count: it must go down again) */
 	if (down && !g_fire_down && !g_end_ready && now - g_over_at >= END_GUARD_MS && !live_menu_open() && !char_menu_open() &&
-	    !chat_blocking()) {
+	    !music_menu_open() && !chat_blocking()) {
 		g_end_ready = 1;
 		log_msg("net: fire pressed: ready to go back to the lobby");
 		send_end_all();
@@ -6646,8 +6653,10 @@ static void host_hello(int l, const PktHello *p, const SOCKADDR_IN *from)
 		}
 		/* a spectator that went back to its lobby for a new session ("go"): it catches up once it runs */
 		if (spect_place(l) && g_link[l].waiting && catchup_possible(l)) start_joining(l);
-		if (g_link[l].ready != (int)p->ready && !spect_place(l))
+		if (g_link[l].ready != (int)p->ready && !spect_place(l)) {
 			log_msg("net: %s (player %d) is %s", mp_name(l), l + 1, p->ready ? "ready" : "not ready");
+			if (p->ready) ready_said(l);
+		}
 		g_link[l].ready = spect_place(l) ? 0 : p->ready;
 		send_lobby(l, 0);
 		return;
@@ -6679,8 +6688,10 @@ static void host_hello(int l, const PktHello *p, const SOCKADDR_IN *from)
 	if (g_link[l].joining) return;
 	if (p->phase == 2) {   /* its warm-up: the ready flag */
 		if (g_state != S_RUN || !g_warm) return;
-		if (g_link[l].ready != (int)p->ready)
+		if (g_link[l].ready != (int)p->ready) {
 			log_msg("net: %s (player %d) is %s", mp_name(l), l + 1, p->ready ? "ready" : "not ready");
+			if (p->ready) ready_said(l);
+		}
 		g_link[l].ready = p->ready;
 		return;
 	}
@@ -7818,7 +7829,7 @@ static void take_record(const u32 *rec)
 
 static int me_watching(void);   /* "Watching", below */
 
-/* PLAYERS_BUSY_FLAG while this PC has the chat, F2, F1 or the pause menu open (players.c "Busy") */
+/* PLAYERS_BUSY_FLAG while this PC has the chat, F2, F1 or the pause menu open, or its Oni isn't in front (players.c "Busy") */
 static u32 busy_word(void)
 {
 	return !g_dedicated && status_local() != STATUS_NONE ? PLAYERS_BUSY_FLAG : 0;
@@ -7828,7 +7839,7 @@ static void make_input(void)
 {
 	u32 *in = g_in[g_slot][g_gen % RING];
 
-	if (live_menu_open() || char_menu_open() || fx_menu_open() || g_dedicated) {
+	if (live_menu_open() || char_menu_open() || fx_menu_open() || music_menu_open() || g_dedicated) {
 		memset(in, 0, 0x30);                 /* a menu is up (or a dedicated server's): our player stands */
 		g_has_pending = 0;
 	} else if (g_has_pending) {
@@ -8023,6 +8034,7 @@ static int ready_frame(u32 now)
 		log_msg("net: %s", g_ready ? "ready" : "not ready");
 		if (g_mode == NET_JOIN) send_hello();
 		else send_lobby_all(0);
+		if (g_ready && !g_dedicated) ready_said(0);
 	}
 	if (g_mode == NET_JOIN) {
 		char a[32], t[CHAT_MAX];
@@ -8141,7 +8153,7 @@ static u32 lobby_frame(u32 count, void *actions, u32 *ticks_run, u32 now)
 				memcpy(f, g_last_local, 0x30);   /* the buttons stay held, no aim */
 				f[7] = f[8] = f[9] = f[10] = 0;
 			}
-			if (live_menu_open() || char_menu_open() || fx_menu_open()) memset(f, 0, 0x30);
+			if (live_menu_open() || char_menu_open() || fx_menu_open() || music_menu_open()) memset(f, 0, 0x30);
 			f[11] = char_menu_record_word() | (k == 0 ? players_emote_take() : 0) | busy_word();
 		}
 		GS_SYNC_BEHIND(gs) = 0;
@@ -8200,7 +8212,7 @@ void net_hud(NetHud *h)
 	}
 	h->needed = (h->players * 51 + 99) / 100;
 	if (h->needed < 2) h->needed = 2;
-	if (g_problem && !g_problem_hidden && g_problem_at && now - g_problem_at < PROBLEM_MS) h->problem = g_problem;
+	if (g_problem && !g_problem_hidden && g_problem_at && (int)(now - g_problem_at) < PROBLEM_MS) h->problem = g_problem;
 	if (h->problem == NETBAD_SLOT) str_cpy(h->slot_note, sizeof h->slot_note, g_slot_note);
 	h->desynced = (g_state == S_RUN || g_state == S_LOST) && g_oos_now;   /* (a resync clears it: "Resync") */
 	if (g_mode == NET_JOIN && (g_state == S_RUN || g_state == S_LOST)) h->oos = g_oos_heard;
@@ -8224,8 +8236,10 @@ void net_hud(NetHud *h)
 		}
 	}
 	if (g_state == S_LOST) h->lost = g_lost_left ? 2 : 1;
-	if (g_fight_at && g_state == S_RUN && (!g_warm || g_rewound_secs) && now - g_fight_at < FIGHT_MS) {
-		h->fight_ms = (int)(FIGHT_MS - (now - g_fight_at));
+	/* signed: g_fight_at is set | 1, so in the very millisecond it was set it reads 1 ms ahead (2026-11-26) */
+	if (g_fight_at && g_state == S_RUN && (!g_warm || g_rewound_secs) && (int)(now - g_fight_at) < FIGHT_MS) {
+		int since = (int)(now - g_fight_at);
+		h->fight_ms = FIGHT_MS - (since > 0 ? since : 0);
 		h->rewound_secs = (int)g_rewound_secs;
 	} else {
 		g_fight_at = 0;
@@ -8980,7 +8994,7 @@ static u32 net_update_frame(u32 count, void *actions, u32 *ticks_run)
 		if (esc && !esc_down && !live_menu_open() && !chat_blocking()) live_menu_request();   /* Esc closed the chat */
 		esc_down = esc;
 		/* F1 the same way: the tick's own request (0x4faf36) needs the bit, which is per PC */
-		if (help && !help_down && !live_menu_open() && !char_menu_open() && !chat_blocking())
+		if (help && !help_down && !live_menu_open() && !char_menu_open() && !music_menu_open() && !chat_blocking())
 			live_menu_help_request();   /* (not gs+0x138: a rewind would bring it back, live_menu.c) */
 		help_down = help;
 	}
@@ -9334,7 +9348,7 @@ static void fly_frame(u8 *cam)
 {
 	u64 now;
 	float dt, take, wish[3], wishspeed, speed, *v, *l;
-	int ok = focused() && !live_menu_open() && !char_menu_open() && !chat_blocking();
+	int ok = focused() && !live_menu_open() && !char_menu_open() && !music_menu_open() && !chat_blocking();
 	u64 b = ok ? g_fly_buttons : 0;
 
 	if (!g_fly_freq) QueryPerformanceFrequency(&g_fly_freq);
@@ -9416,7 +9430,7 @@ static void fly_frame(u8 *cam)
 static void watch_keys(void)
 {
 	static int ldown, rdown;
-	int ok = me_watching() && focused() && !live_menu_open() && !char_menu_open() && !chat_blocking();
+	int ok = me_watching() && focused() && !live_menu_open() && !char_menu_open() && !music_menu_open() && !chat_blocking();
 	int l = ok && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0, r = ok && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
 	if (l && !ldown) g_watch_step = 1;
 	else if (r && !rdown) g_watch_step = -1;
@@ -10551,7 +10565,8 @@ static void vote_keys(void)
 	g_vn_y = y;
 	g_vn_n = n;
 	if (!(yes || no) || (yes && no)) return;
-	if (!focused() || chat_blocking() || live_menu_open() || char_menu_open() || fx_menu_open() || mp_name_editing() || server_running()) return;
+	if (!focused() || chat_blocking() || live_menu_open() || char_menu_open() || fx_menu_open() || music_menu_open() || mp_name_editing() ||
+	    server_running()) return;
 	if (!net_vote(&v) || v.state != NET_VOTE_OPEN || !v.may || v.mine == (yes ? 1 : 2)) return;
 	net_vote_cast(yes);
 }
@@ -11165,6 +11180,63 @@ void net_helper_reach(u32 addr, u16 port)
 int net_helper_reach_state(u32 addr, u16 port)
 {
 	return g_qsock != INVALID_SOCKET ? helper_reach_state(g_qsock, addr, port, GetTickCount()) : REACH_NONE;
+}
+
+/* ARKLITE_JOIN (or [net] join=) with ARKLITE_AUTOSTART naming a map this PC doesn't have
+ * (custom_game.c): the host's map, as Join's Play gets it (user, 2026-11-27: "the laptop should be
+ * able to download the missing map"; it stayed in the main menu, "autostart: no level in ..."). The
+ * host is asked what it runs (INFO, as the Join list asks: its map folder and level) every
+ * JOIN_ASK_EVERY_MS for up to JOIN_ASK_MS, the window's messages handled meanwhile (Esc gives up),
+ * then net_map_fetch downloads it into CustomLevels\<its folder>. 1: folder is the host's, there. */
+#define JOIN_ASK_MS       8000
+#define JOIN_ASK_EVERY_MS 500
+int net_join_fetch_host_map(char *folder, u32 size)
+{
+	SOCKADDR_IN host;
+	NetServerInfo s;
+	u32 token, t0, asked = 0;
+
+	if (g_mode != NET_JOIN || !g_join[0]) return 0;
+	if (!resolve(g_join, &host)) {
+		log_msg("net: can't find host %s to ask for its map", g_join);
+		return 0;
+	}
+	token = GetTickCount() ^ 0x6d617021u;
+	t0 = GetTickCount();
+	log_msg("net: asking %s which map it runs (this PC doesn't have the one to start)", g_join);
+	for (;;) {
+		u32 now = GetTickCount();
+		if (now - t0 >= JOIN_ASK_MS) {
+			log_msg("net: %s didn't say which map it runs in %d s", g_join, JOIN_ASK_MS / 1000);
+			return 0;
+		}
+		if (!asked || now - asked >= JOIN_ASK_EVERY_MS) {
+			net_query_send(token, host.addr, host.port);
+			asked = now;
+		}
+		while (net_query_poll(&s)) {
+			if (s.token != token) continue;
+			if (!s.same_version) {
+				log_msg("net: %s runs another Arklite (protocol %u, this one %u): not downloading its map", g_join, s.proto, PROTO);
+				return 0;
+			}
+			if (!s.folder[0]) {
+				log_msg("net: %s is on level %u, not a custom map: nothing to download", g_join, s.level);
+				return 0;
+			}
+			str_cpy(folder, size, s.folder);
+			return net_map_fetch(folder, size, s.level);
+		}
+		if (dl_cancelled()) {   /* (Windows messages; Esc or WM_QUIT gives up) */
+			log_msg("net: asking %s for its map: stopped", g_join);
+			if (g_dl_quit) {
+				PostQuitMessage(g_dl_quit & 0xffff);
+				g_dl_quit = 0;
+			}
+			return 0;
+		}
+		Sleep(15);
+	}
 }
 
 void net_query_close(void)

@@ -25,7 +25,7 @@
  *     is up the stock page's tab (still Objective's, say) goes orange.
  *
  * Scoreboard: on top, the time left (in the lobby the time limit) and the score limit on one
- * row; then Player (the host marked), Score, Ping (each player's last round trip to the host,
+ * row; then Player (the host marked; best score first, ties in slot order), Score, Ping (each player's last round trip to the host,
  * match only; on a joiner the host's row has its own) and a Mute box (chat.c) for every other
  * player of a network game; players who left in blue with "(left)" after the name, no ping and no Mute box (their
  * score stays on the board); under them, when anyone watches
@@ -262,14 +262,21 @@ static void draw_board(void)
 	draw_limits(&h);
 	/* players, then (when anyone watches: /spectate) the spectators in a list of their own */
 	draw_header(&h, "Player", HEADER_Y, 1);
-	for (int who = 0; who < NET_SLOTS; who++) {
-		if (!listed(&h, who)) continue;
-		if (spectator(&h, who)) {
-			nspect++;
-			continue;
+	{   /* best score first, ties in slot order (as the score in the top right, mp_hud.c) */
+		int order[NET_SLOTS], n;
+		u32 players = 0;
+		for (int who = 0; who < NET_SLOTS; who++) {
+			if (!listed(&h, who)) continue;
+			if (spectator(&h, who)) nspect++;
+			else players |= 1u << who;
 		}
-		draw_row(&h, who, ROWS_Y + row++ * ROW_H, 1);
-		shown |= 1u << who;
+		n = players_ranking(players, order);   /* players' places only: any other after them */
+		for (int who = PLAYERS_MAX; who < NET_SLOTS; who++)
+			if (players >> who & 1) order[n++] = who;
+		for (int i = 0; i < n; i++) {
+			draw_row(&h, order[i], ROWS_Y + row++ * ROW_H, 1);
+			shown |= 1u << order[i];
+		}
 	}
 	y = ROWS_Y + (row > 1 ? row : 1) * ROW_H + 10;
 	if (nspect) {

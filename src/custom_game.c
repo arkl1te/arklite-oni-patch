@@ -927,6 +927,20 @@ static void fill_level_list(WMtWindow *dialog, int page)
 	ui_set_text(back, "Back");
 
 	scan_custom_levels();
+	/* ARKLITE_JOIN with ARKLITE_AUTOSTART naming a map this PC doesn't have: the host's map from the
+	 * host first, as Join's Play gets it (net_join_fetch_host_map; user, 2026-11-27), then started */
+	if (g_autostart[0] && find_folder(g_autostart) < 0) {
+		char got[64];
+		if (net_join_fetch_host_map(got, sizeof got)) {
+			scan_custom_levels();
+			if (find_folder(got) >= 0) {
+				log_msg("autostart: CustomLevels\\%s came from the host", got);
+				str_cpy(g_autostart, sizeof g_autostart, got);
+			} else {
+				log_msg("autostart: the host's map %s came without a level*.dat", got);
+			}
+		}
+	}
 	for (int i = 0; i < g_ncustom; i++) {
 		int multi = custom_spawns(&g_custom[i]) >= 2;
 		if (host && !multi) continue;

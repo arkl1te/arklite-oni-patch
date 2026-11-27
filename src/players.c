@@ -591,7 +591,7 @@ static void emote_tick(int who, u32 word)
 
 /* ---- Busy: the chat, F2, F1 or the pause menu open ------------------------------------------- *
  * (user request 2026-11-22) A player whose PC has the chat (commands too), the F2 menu, the F1
- * screen or the pause menu open has PLAYERS_BUSY_FLAG in every record (net.c make_input), and their
+ * screen or the pause menu open, or whose Oni isn't in front (away, status_icon.c), has PLAYERS_BUSY_FLAG in every record (net.c make_input), and their
  * character plays an animation for it, the same tick on every PC:
  *   - Konoko's base (konokocore: Konoko, the Furies): KONOKOwatch_idle, looking at her watch;
  *   - Comguy's (Tankers, Thugs, TCTF lites, Griffin, Muro...): COMGUYtalk_radio;
@@ -1086,6 +1086,7 @@ static u32 ONI_FC spawn_players(u32 type, void *callback, u32 param)
 	mp_rules_level();   /* multiplayer_map() is known now, and no character is made yet */
 	weapon_check_level();
 	char_menu_level_spawns();   /* F2 on by default on a multiplayer map */
+	music_level_spawns();       /* the music player's choice, before main() starts the level's music */
 	g_ntaken = 0;
 	for (int s = 1; s < PL; s++) g_pl[s] = -1;
 	if (multiplayer_map()) {
