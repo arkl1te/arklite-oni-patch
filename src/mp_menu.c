@@ -1963,6 +1963,7 @@ static const Mutator g_mutatorList[] = {
 	{ NET_MUT_BOMBS, "Bombs For Days", "Everyone dies as the Mad Bomber does: a blast 3 seconds later." },
 	{ NET_MUT_JAMMING, "Jamming Guns", "A shot may jam its gun (5%, max once per 0.3 s): reload it 1-3 times." },
 	{ NET_MUT_ONE_CHARACTER, "One Character", "A match picks one random character for all: any of its variations." },
+	{ NET_MUT_SHORT_GRABS, "Short Grabs", "Throws grab from 25% less far: get closer to throw." },
 };
 #define MUTATORS ((int)(sizeof g_mutatorList / sizeof g_mutatorList[0]))
 enum { ID_MUT_OK = 1, ID_MUT_CANCEL = 2, ID_MUT_AVAILABLE = 100, ID_MUT_ENABLED = 101 };
@@ -2337,6 +2338,7 @@ static int host_read(WMtWindow *dialog, char *name, u32 *port, u32 *players, u32
 	WritePrivateProfileStringA("host", "fast_ball", *rules & NET_MUT_FAST_BALL ? "1" : "0", ini_path());
 	WritePrivateProfileStringA("host", "jamming_guns", *rules & NET_MUT_JAMMING ? "1" : "0", ini_path());
 	WritePrivateProfileStringA("host", "one_character", *rules & NET_MUT_ONE_CHARACTER ? "1" : "0", ini_path());
+	WritePrivateProfileStringA("host", "short_grabs", *rules & NET_MUT_SHORT_GRABS ? "1" : "0", ini_path());
 	{
 		char motd[NET_MOTD_MAX];
 		edit_text(WMrDialog_GetItemByID(dialog, ID_HOST_MOTD), motd, sizeof motd);

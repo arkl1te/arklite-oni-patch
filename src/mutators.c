@@ -96,7 +96,21 @@
  *     dead, has another gun in hand, or another animation (or none) on the overlay drops that
  *     clip as a power-up (WPrPowerup_Drop 0x51bd80: ECX type, EDX amount, then the character and
  *     "in front" 0, ret 8: as a death drops its items, with the last hit's push), so it can be
- *     picked up again. In the tick, from the game's RNG: every PC drops the same clip. */
+ *     picked up again. In the tick, from the game's RNG: every PC drops the same clip.
+ *
+ * Short Grabs (NET_MUT_SHORT_GRABS): a throw's reach is GRAB_REACH (75%) of stock. Two limits
+ * decide it (OniFoxed Oni_Character.c): AttemptThrow (0x4eaa10) takes the nearest opponent within
+ * 24 units and 45 degrees (ONiCharacter_FindNearestOpponent at 0x4eaa40, see mp_rules.c), and
+ * AttemptSpecificThrow (0x4ea950, also called at 0x4ea786) takes a throw animation
+ * only if its throwDistance (TRrAnimation_GetThrowDistance 0x4291c0: ECX the animation, ST0 out,
+ * throwInfo +0x1c, its +0x10) squared is at least the distance squared (two calls, 0x4ea95b and
+ * 0x4ea966). Both scale, so the reach is 75% whichever one is shorter. The AI's melee reads the
+ * same distance (0x4a3fa2, 0x4a53bb, 0x4a7c1b), scaled too: those five are every call to it in
+ * Oni.exe. No data changes: the hooks read a flag set at the level's load. Measured 2026-11-27
+ * (tmp/grabtest): a sweep calling AttemptThrow on Condemned (0.25-unit steps, host and joiner,
+ * either one throwing): Konoko's punch throw 12 -> 9 units, kick 15 -> 11.25, punch from behind
+ * 15 -> 11.25, kick from behind 10 -> 7.5. Level 1's strikers on Konoko (tmp/grabtest/ai, 6 min
+ * a run): all 11 AI throws with the mutator went through, each within 75% of its stock distance. */
 #include "arklite.h"
 
 void *memset(void *, int, unsigned);
@@ -208,6 +222,39 @@ typedef struct {
 	u32 click;          /* the tick of its last click */
 	u32 window;         /* 1 + the JAM_ROLL_TICKS window of the gun's last roll (0: none yet) */
 } Jam;
+
+/* ---- Short Grabs ---- */
+
+#define TRrAnimation_GetThrowDistance    0x4291c0
+#define ONiCharacter_FindNearestOpponent 0x4ea2b0
+#define THROW_SEARCH_CALL                0x4eaa40
+#define GRAB_REACH                       0.75f
+
+static int g_grab_on;   /* this level has the mutator (set at its load, the same on every PC) */
+static int g_grabs_ok;  /* every hook is in (else the mutator stays off: no throw half-scaled) */
+
+static float ONI_FC throw_distance_hook(const u8 *anim)
+{
+	float d = ((float (ONI_FC *)(const u8 *))TRrAnimation_GetThrowDistance)(anim);
+	return g_grab_on ? d * GRAB_REACH : d;
+}
+
+static u8 *ONI_FC throw_search_hook(u8 *c, float *offset, float facing, float distance, float arc, u32 skip)
+{
+	if (g_grab_on) distance *= GRAB_REACH;
+	return ((u8 *(ONI_FC *)(u8 *, float *, float, float, float, u32))ONiCharacter_FindNearestOpponent)
+		(c, offset, facing, distance, arc, skip);
+}
+
+static int grabs_install(void)
+{
+	static const u32 calls[] = { 0x4ea95b, 0x4ea966, 0x4a3fa2, 0x4a53bb, 0x4a7c1b };
+	int ok = 1;
+	for (u32 i = 0; i < sizeof calls / sizeof calls[0]; i++)
+		ok &= patch_call(calls[i], TRrAnimation_GetThrowDistance, (u32)throw_distance_hook);
+	ok &= patch_call(THROW_SEARCH_CALL, ONiCharacter_FindNearestOpponent, (u32)throw_search_hook);
+	return ok;
+}
 
 static Jam g_jam[WP_WEAPON_SLOTS] TICK_STATE;
 static int g_jam_on;    /* this level has the mutator (set at its load, the same on every PC) */
@@ -594,6 +641,8 @@ void mutators_install(void)
 	if (!ok) log_msg("mutators: some of Jamming Guns' calls weren't as expected (see the patch lines above)");
 	if (g_reloads_ok) log_msg("mutators: an interrupted reload drops its clip on multiplayer maps");
 	else log_msg("mutators: the reload's clip calls weren't as expected: interrupted reloads lose their clip as in stock Oni");
+	if (!(g_grabs_ok = grabs_install()))
+		log_msg("mutators: some of Short Grabs' calls weren't as expected (see the patch lines above): it does nothing");
 }
 
 /* ---- Level load and unload ---- */
@@ -612,6 +661,7 @@ void mutators_level_end(void)
 	}
 	players_spawn_weapons(0);
 	g_jam_on = 0;
+	g_grab_on = 0;
 	if (any) log_msg("mutators: the level's mutated data is as it was");
 	g_cell_speed = 0;
 	g_ball_speed = 0;
@@ -646,6 +696,11 @@ void mutators_level(void)
 		log_msg("mutators: Fast Plasma: the Plasma Rifle fires every %d frames (was %d)", *g_plasma_delay, g_plasma_stock);
 	}
 	if (net_mutator(NET_MUT_BOMBS)) bombs_apply();
+	if (net_mutator(NET_MUT_SHORT_GRABS) && g_grabs_ok) {
+		g_grab_on = 1;
+		log_msg("mutators: Short Grabs: throws reach %d%% as far (the search: %d units, was 24)",
+		        (int)(GRAB_REACH * 100 + 0.5f), (int)(24 * GRAB_REACH + 0.5f));
+	}
 	memset(g_jam, 0, sizeof g_jam);
 	if (net_mutator(NET_MUT_JAMMING)) {
 		g_jam_on = 1;

@@ -410,12 +410,13 @@ void net_menu_host(u32 port, const char *name, u32 max_players, u32 time_limit, 
 #define NET_MUT_FAST_BALL     256 /* the Super Ball Gun's ball flies twice as fast */
 #define NET_MUT_JAMMING       512 /* each shot may jam the gun: drops and a reload fix it (mutators.c) */
 #define NET_MUT_ONE_CHARACTER 1024 /* a match: everyone plays one character the match picks (players.c, char_menu.c) */
-#define NET_MUTATORS_ALL      2047
+#define NET_MUT_SHORT_GRABS   2048 /* throws grab from 25% less far (mutators.c) */
+#define NET_MUTATORS_ALL      4095
 int  net_mutator(u32 bit);             /* the game has that mutator (never when not networked) */
 u32  net_char_rules(void);             /* NET_CHARS_*: the game's (every one when not networked) */
 int  net_mutator_daodan(void);         /* the game has the Daodan mutator (never when not networked) */
 /* the mutators Arklite.ini saved: [host] mutant_muro, shinatama_hasegawa, mini_striker, daodan,
- * no_weapons, fast_screamer, fast_plasma, bombs, fast_ball */
+ * no_weapons, fast_screamer, fast_plasma, bombs, fast_ball, jamming_guns, one_character, short_grabs */
 u32  net_host_char_rules_saved(void);
 #define NET_PLAYERS_MAX     4      /* the Host dialog's Max players: 2 to this (a dedicated server's too) */
 #define NET_PLAYER_SLOTS    5      /* the players' places: slot 0 is the host's (a dedicated server's own,
@@ -762,8 +763,8 @@ float big_clock_width(const char *s, float ink);   /* the clock's characters onl
 float big_clock_cover(int c, float x, float y, float ink);   /* a clock character's coverage (c 0-9, 10 ':') at (x, y) of its box (music.c) */
 void  big_clock_draw(const char *s, float cx, float cy, float ink, u32 rgb, u32 alpha);   /* centred */
 /* The family to draw with: family itself, or a copy with Tahoma points (plain and bold),
- * big_points, vote_points and ready_points (bold) appended where family lacks them, made from the system's Tahoma */
-void *big_font_family(void *family, int points, int big_points, int vote_points, int ready_points);
+ * big_points, vote_points, ready_points and minute_points (bold) appended where family lacks them, made from the system's Tahoma */
+void *big_font_family(void *family, int points, int big_points, int vote_points, int ready_points, int minute_points);
 void *big_font_private(void *font);   /* a font's private data: big_font.c's own, or Oni's */
 u16   big_font_unicode(int code);      /* a byte of Oni's text (its font's code page) as Unicode, 0: none */
 int  mp_hud_text_width(const char *s, int n);   /* the first n characters (n < 0: all), trailing spaces included */
@@ -989,7 +990,7 @@ void dialog_level_begin(void);    /* players.c: a level loads (the overlapping l
 void mutators_level(void);
 void mutators_level_end(void);
 void mutators_tick(void);
-void mutators_install(void);   /* Jamming Guns' calls (they do nothing without the mutator) */
+void mutators_install(void);   /* Jamming Guns' and Short Grabs' calls (they do nothing without the mutator) */
 int  mutators_jammed(const u8 *c, int *drops, int *reloads);   /* c's gun in hand is jammed: drops and reloads still needed */
 /* lockstep.c: the particle calls that pick the effects stream for decorative particles */
 u8 *ONI_FC lockstep_p3_create_particle(u8 *cls, u32 time);

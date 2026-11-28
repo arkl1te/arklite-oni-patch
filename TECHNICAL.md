@@ -117,6 +117,7 @@ Display tab; **Reset All** puts every default back. The rest is only in the file
 | | `fast_ball` | 0 | The Fast Ball mutator: the Super Ball Gun's ball flies twice as fast |
 | | `jamming_guns` | 0 | The Jamming Guns mutator: a player's shot jams the gun 5% of the time (that shot isn't fired, its round stays), but a gun rolls at most once every 0.3 seconds, so a fast gun jams no more often per second of firing than one firing every 0.3 seconds, and holding a gun without firing it never counts. A jammed gun clicks instead of firing until it has been reloaded 1 to 3 times and, for 1 jam in 10, dropped once (a drop counts when it lands), in any order; a gun that can't be reloaded wants 1 to 3 drops instead. Reloading a jammed gun only clears the jam: it works with a full magazine and without a clip, uses no clip and adds no rounds. The screen says what's left. The jam stays with the gun, whoever picks it up |
 | | `one_character` | 0 | The One Character mutator: each match picks one character at random (the F2 menu's game characters and the mods Arklite knows, those the other mutators allow), and everyone plays it from the match's start; the F2 menu shows only it, and you pick among its variations, as usual for your next respawn. The warm-up is free |
+| | `short_grabs` | 0 | The Short Grabs mutator: throws reach 25% less far, so a thrower has to get closer to grab someone. AIs walk in that much closer to throw |
 | | `motd` | (empty) | The message of the day: a server line in the chat ("Server MOTD: ...") for each player who enters the game, only them. The host sees it too: a listen host in its chat when the first warm-up starts, a dedicated server on its console at the start and in `status`. The Host page's field saves it; up to 114 characters here, as many as fit in the field there. Empty: none |
 | `[servers]` | `count`, `1`, `2`, ... | | The Join list's saved addresses (`<ip or name>[:port]`), kept by + and - |
 | `[multiplayer]` | `respawn_delay` | 1.5 | Seconds a dead player waits before an attack button brings them back at a spawn point (in a network game, the host's) |
@@ -128,6 +129,7 @@ Display tab; **Reset All** puts every default back. The rest is only in the file
 | `[multiplayer]` | `original_cloak_shader` | 0 | 1 (Options > More... > Gameplay, "Use original invisibility shader"): in network games a cloaked player sees their own body as Oni draws it (fading out, the shimmer) instead of Arklite's 30% body. Other cloaked players look the same either way |
 | `[singleplayer]` | `use_new_cloak_shader` | 0 | 1: a phase cloak shows its wearer the same look off the network (single player, local Custom Game) as in network games, instead of Oni's shimmer |
 | `[music]` | `shuffle`, `repeat`, `playlist` | 0, 1, 1 | The music player's (P) Shuffle, Repeat and playlist buttons, saved as you press them |
+| | `unchecked`, `level_unchecked` | (none), 0 | The playlist's unchecked tracks, by name, comma separated (names from other level0s are kept); `level_unchecked` 1: "Level music" unchecked. Saved at each click |
 | | `placed`, `x`, `y` | 0 | 1: the player's window where you last dragged it (`x`, `y`: its offset in the menus' 640 x 480 area); 0: centered |
 | `[chat]` | `fade` | 10 | Seconds a chat message stays on screen while the chat is closed; 0: they stay |
 | `[photo]` | `speed` | 100 | Photo mode's flight speed in hundredths (100 = 1.00 times, 160 units a second), 10–2000 (the panel saves it) |
@@ -443,6 +445,9 @@ in developer mode, and your character stands still while the player is open, as 
 - **Repeat** (on by default) loops the track, as Oni does; off, the next track starts when one
   has played its length (with **Shuffle**, a random one), so the playlist plays on.
 - **Stop** silences the music, the map's too; **Pause** stops it where it is.
+- Each playlist entry has a **checkbox**: unchecked, Next, Previous, Shuffle and the playlist
+  playing on skip it (its name dims); a double click or Enter still plays it. Nothing else
+  checked: Next plays the one heard again, or the map's music. Saved as you click.
 - The **volume** is Options' Music volume.
 - The choice stays for the rest of the session, through restarts and map changes.
 
@@ -452,6 +457,7 @@ in developer mode, and your character stands still while the player is open, as 
 | S / R | Shuffle / Repeat |
 | Arrows, Page Up/Down, Home, End | Select in the playlist; Enter plays it |
 | Double click | Play that track |
+| Click a checkbox, Space | Check or uncheck the track (Space: the selected one) |
 | Wheel, scroll bar | Scroll the playlist |
 | Drag a title row | Move the window |
 | P or Esc | Close |
@@ -741,7 +747,8 @@ turns from red to green; F3 again to be unready). Everyone sees "*Name* is ready
 a moment in big green letters under the ready line. When more than half of the players are ready, a
 7-second countdown starts (it stops if someone unreadies). At 0 the level reloads on every PC and
 the match begins. The score (kills; dying on your own costs a point) is in the top right corner,
-best first, with the time left under it during the match. From 15 seconds left the time left turns into
+best first, with the time left under it during the match. With one minute left (in a match longer than
+that), **"1 minute remain..."** shows in big blue letters for 3 seconds, with Oni's unused low health beep. From 15 seconds left the time left turns into
 Forsaken's countdown digits (red bevelled bars) and moves to the middle of the screen, growing until it's half the screen tall at 10
 seconds and see-through (35%) as it grows, and fades out over the last 3 (as UT's SuperDomination moves it).
 

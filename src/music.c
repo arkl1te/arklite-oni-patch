@@ -25,7 +25,13 @@
  *     between ticks, a resync's checkpoint restore stopped every ambient started since.
  *   - one that ended anyway (a level load, level0 swapped) starts again (once a second at most).
  * Choice, Shuffle, Repeat and the playlist's place last the session; the Shuffle, Repeat and
- * playlist buttons and the window's place are saved (Arklite.ini [music]).
+ * playlist buttons, the entries unchecked and the window's place are saved (Arklite.ini [music]).
+ *
+ * Checkboxes (user request 2026-11-27): an entry unchecked is never a step's: Next, Previous (Shuffle's
+ * history too), Shuffle's pick and the playlist playing on pass over it; a double click, Enter or
+ * Eject still plays it. Nothing else checked: the entry heard again (if checked), else the level's
+ * music. Saved at each toggle by name ([music] unchecked, comma separated, other level0s' names
+ * kept; level_unchecked for "Level music").
  *
  * A track's length: its in sound and each part of its loop once (SSrSoundData_GetDuration 0x47f790,
  * 60ths), the time to hear all of it; the playlist shows it, the time and the position bar count
@@ -37,10 +43,11 @@
  * clock, the finale's) beside play, pause or stop; the track's name (scrolling when long), its
  * rate, kbps and stereo or mono, the Music volume (the Options slider's value, saved); the position
  * bar; previous, play, pause, stop, next, eject (back to the level's music), shuffle, repeat.
- * Playlist: the entries with their length, the one playing in green, the selected one on the
- * list's highlight, a scroll bar; under it the keys. Winamp's keys: Z previous, X play, C pause,
- * V stop, B next, S shuffle, R repeat; arrows, Page Up/Down, Home, End select, Enter plays; P or
- * Esc closes. Mouse: buttons act on release over them, double click plays an entry, the wheel and
+ * Playlist: the entries with their checkbox (the checkbox's box tiled at CHECK, a vector X as
+ * ps_oniUI_checkbox_on's) and length, the one playing in green, an unchecked one dim, the selected
+ * one on the list's highlight, a scroll bar; under it the keys. Winamp's keys: Z previous, X play, C pause,
+ * V stop, B next, S shuffle, R repeat; arrows, Page Up/Down, Home, End select, Enter plays, Space
+ * checks; P or Esc closes. Mouse: buttons and checkboxes act on release over them, double click plays an entry, the wheel and
  * the scroll bar scroll, the title rows drag the window, the volume drags.
  *
  * Drawing (mp_hud.c's console display hook, over everything): the parts in the menus' own pixels
@@ -155,6 +162,7 @@ __declspec(dllimport) u32  WINAPI GetTickCount(void);
 #define VK_HOME    0x24
 #define VK_UP      0x26
 #define VK_DOWN    0x28
+#define VK_SPACE   0x20
 #define VK_B       0x42
 #define VK_C       0x43
 #define VK_R       0x52
@@ -194,6 +202,9 @@ __declspec(dllimport) u32  WINAPI GetTickCount(void);
 #define SMALL_W     26
 #define ICON        16            /* a transport symbol's box */
 #define ROW_H       14
+#define CHECK       10            /* a row's checkbox (the checkbox's box tiled: 6 + 4n) */
+#define CHECK_X     4             /* ...from the list's left, */
+#define TEXT_X      18            /* its text */
 #define SB_W        16
 #define SB_ARROW    16
 #define SB_THUMB_MIN 12
@@ -208,6 +219,7 @@ __declspec(dllimport) u32  WINAPI GetTickCount(void);
 
 #define MAX_TRACKS  320
 #define MAX_LEVEL_TRACKS 32
+#define MAX_UNCHECKED 512         /* names unchecked, any level0's */
 #define OWN_MAX     4
 #define HISTORY     32
 #define RETRY_MS    1000
@@ -215,7 +227,7 @@ __declspec(dllimport) u32  WINAPI GetTickCount(void);
 
 enum { ST_PLAYING, ST_PAUSED, ST_STOPPED };
 enum { B_PREV, B_PLAY, B_PAUSE, B_STOP, B_NEXT, B_EJECT, B_SHUFFLE, B_REPEAT, B_LIST, B_CLOSE, BUTTONS };
-enum { IC_PREV, IC_PLAY, IC_PAUSE, IC_STOP, IC_NEXT, IC_EJECT, IC_SHUFFLE, IC_REPEAT, IC_LIST, IC_CLOSE, IC_DIGIT };   /* IC_DIGIT + 0..10 ("0".."9", ":") */
+enum { IC_PREV, IC_PLAY, IC_PAUSE, IC_STOP, IC_NEXT, IC_EJECT, IC_SHUFFLE, IC_REPEAT, IC_LIST, IC_CLOSE, IC_CHECK, IC_DIGIT };   /* IC_DIGIT + 0..10 ("0".."9", ":") */
 
 typedef struct { int x, y, w, h; } Rect;
 typedef struct { char name[32]; u32 ms; u32 rate, channels, kbps; } Track;
@@ -223,6 +235,9 @@ typedef struct { char name[32]; u32 ms; u32 rate, channels, kbps; } Track;
 /* ---- State --------------------------------------------------------------------------------- */
 
 static Track g_list[MAX_TRACKS];     /* 0 is the level's music */
+static u8 g_unchecked[MAX_TRACKS];   /* the entry's box unchecked: no step lands on it */
+static char g_uncheckedNames[MAX_UNCHECKED][32];   /* ...saved by name (Arklite.ini [music] unchecked) */
+static int g_nunchecked;
 static int g_n = 1, g_dirty = 1;
 static char g_levelTracks[MAX_LEVEL_TRACKS][32];   /* sound_music_start's names this session */
 static int g_nlevelTracks;
@@ -250,6 +265,7 @@ static int g_sx, g_sy;               /* ...and on the screen */
 static int g_dx = 0x7fffffff, g_dy;  /* the main window's top left from the menus' area's (0x7fffffff: centered) */
 static int g_sel, g_top;             /* the selected entry, the first row shown */
 static int g_pressed = -1;           /* the button held down */
+static int g_checkPressed = -1;      /* the entry whose checkbox is held down */
 static int g_drag;                   /* 1 the window, 2 the volume, 3 the scroll thumb */
 static int g_grabX, g_grabY;
 static u32 g_volumeShownAt;
@@ -312,6 +328,21 @@ static void settings_load(void)
 	g_shuffle = GetPrivateProfileIntA("music", "shuffle", 0, ini_path()) != 0;
 	g_repeat = GetPrivateProfileIntA("music", "repeat", 1, ini_path()) != 0;
 	g_showList = GetPrivateProfileIntA("music", "playlist", 1, ini_path()) != 0;
+	g_unchecked[0] = GetPrivateProfileIntA("music", "level_unchecked", 0, ini_path()) != 0;
+	{   /* "name,name,..." */
+		static char list[MAX_UNCHECKED * 33 + 1];
+		char *p = list;
+		GetPrivateProfileStringA("music", "unchecked", "", list, sizeof list, ini_path());
+		while (*p && g_nunchecked < MAX_UNCHECKED) {
+			char *e = p;
+			while (*e && *e != ',') e++;
+			if (e > p && e - p < 32) {
+				for (int i = 0; i < e - p; i++) g_uncheckedNames[g_nunchecked][i] = p[i];
+				g_uncheckedNames[g_nunchecked++][e - p] = 0;
+			}
+			p = *e ? e + 1 : e;
+		}
+	}
 	if (GetPrivateProfileIntA("music", "placed", 0, ini_path())) {
 		g_dx = (int)GetPrivateProfileIntA("music", "x", 0, ini_path());
 		g_dy = (int)GetPrivateProfileIntA("music", "y", 0, ini_path());
@@ -326,6 +357,40 @@ static void setting_save(const char *key, int v)
 }
 
 /* ---- The playlist -------------------------------------------------------------------------- */
+
+static int unchecked_find(const char *name)
+{
+	for (int i = 0; i < g_nunchecked; i++)
+		if (str_ieq_n(g_uncheckedNames[i], name, 32)) return i;
+	return -1;
+}
+
+/* The entry's checkbox clicked (or Space): saved at once */
+static void check_toggle(int entry)
+{
+	if (entry < 0 || entry >= g_n) return;
+	g_unchecked[entry] = !g_unchecked[entry];
+	if (!entry) setting_save("level_unchecked", g_unchecked[0]);
+	else {
+		static char list[MAX_UNCHECKED * 33 + 1];
+		int at = unchecked_find(g_list[entry].name), n = 0;
+		if (g_unchecked[entry] && at < 0 && g_nunchecked < MAX_UNCHECKED)
+			str_cpy(g_uncheckedNames[g_nunchecked++], 32, g_list[entry].name);
+		if (!g_unchecked[entry] && at >= 0) {
+			for (int i = at; i < g_nunchecked - 1; i++) str_cpy(g_uncheckedNames[i], 32, g_uncheckedNames[i + 1]);
+			g_nunchecked--;
+		}
+		list[0] = 0;
+		for (int i = 0; i < g_nunchecked; i++) {
+			if (i) list[n++] = ',';
+			str_cpy(list + n, sizeof list - (unsigned)n, g_uncheckedNames[i]);
+			n += (int)str_len(list + n);
+		}
+		WritePrivateProfileStringA("music", "unchecked", g_nunchecked ? list : 0, ini_path());
+	}
+	log_msg("music: %s %s (%d unchecked)", entry ? g_list[entry].name : "the level's music",
+	        g_unchecked[entry] ? "unchecked" : "checked", g_nunchecked + g_unchecked[0]);
+}
 
 static void *ambient_by_name(const char *name)
 {
@@ -420,6 +485,7 @@ static void playlist_build(void)
 			g_cur = 1;
 		}
 	}
+	for (int i = 1; i < g_n; i++) g_unchecked[i] = unchecked_find(g_list[i].name) >= 0;
 	if (g_sel >= g_n) g_sel = g_n - 1;
 	log_msg("music: playlist of %d tracks", g_n - 1);
 }
@@ -598,23 +664,31 @@ static void do_stop(u32 now)
 	apply();
 }
 
-/* The next or previous entry (Shuffle: a random track, back through the ones played) */
+/* The next or previous checked entry (Shuffle: a random checked track, back through the ones played).
+ * Nothing else checked: the one heard again if it's checked, else the level's music. */
 static int step_entry(int dir)
 {
 	if (g_n < 2) return 0;
 	if (g_shuffle) {
+		int n = 0, k;
 		while (dir < 0 && g_hcount > 0) {
+			int e;
 			g_hpos = (g_hpos + HISTORY - 1) % HISTORY;
 			g_hcount--;
-			if (g_history[g_hpos] > 0 && g_history[g_hpos] < g_n && g_history[g_hpos] != g_cur) return g_history[g_hpos];
+			e = g_history[g_hpos];
+			if (e > 0 && e < g_n && e != g_cur && !g_unchecked[e]) return e;
 		}
-		if (g_n == 2) return 1;
-		for (int k = 0; k < 8; k++) {
-			int e = 1 + (int)(next_rand() % (u32)(g_n - 1));
-			if (e != g_cur) return e;
-		}
+		for (int e = 1; e < g_n; e++) n += e != g_cur && !g_unchecked[e];
+		if (!n) return g_cur > 0 && !g_unchecked[g_cur] ? g_cur : 0;
+		k = (int)(next_rand() % (u32)n);
+		for (int e = 1; e < g_n; e++)
+			if (e != g_cur && !g_unchecked[e] && k-- == 0) return e;
 	}
-	return ((g_cur + dir) % g_n + g_n) % g_n;
+	for (int k = 1; k <= g_n; k++) {   /* (k == g_n: the one heard) */
+		int e = ((g_cur + dir * k) % g_n + g_n) % g_n;
+		if (!g_unchecked[e]) return e;
+	}
+	return 0;
 }
 
 static void do_step(int dir, u32 now)
@@ -765,6 +839,11 @@ static void scroll_to_sel(void)
 	g_top = clampi(g_top, 0, g_n > L.rows ? g_n - L.rows : 0);
 }
 
+/* The row's checkbox (row: the entry's index), and where a click on it counts: the row's height, from
+ * the list's left to the text */
+static Rect check_rect(int row) { return rect(L.box.x + CHECK_X, L.box.y + 3 + (row - g_top) * ROW_H + (ROW_H - CHECK) / 2, CHECK, CHECK); }
+static Rect check_hit(int row) { return rect(L.box.x, L.box.y + 3 + (row - g_top) * ROW_H, TEXT_X - 2, ROW_H); }
+
 /* ---- The window: input --------------------------------------------------------------------- */
 
 int music_menu_open(void) { return g_open; }
@@ -790,7 +869,7 @@ static void close_menu(void)
 {
 	if (!g_open) return;
 	g_open = 0;
-	g_pressed = -1;
+	g_pressed = g_checkPressed = -1;
 	if (g_drag == 2) volume_set(1, volume_get(1), 1);   /* (a drag the close cut short: saved) */
 	g_drag = 0;
 	hud_menu_events_drop();
@@ -806,7 +885,7 @@ static void open_menu(void)
 	g_sel = g_cur;
 	g_savedInput = LIrMode_GetGameInput();
 	LIrMode_SetGameInput(0);
-	g_pressed = -1;
+	g_pressed = g_checkPressed = -1;
 	g_drag = 0;
 	menu_wheel_hud_take();   /* (notches from before) */
 	g_logPlace = 1;
@@ -854,11 +933,11 @@ static void volume_from_mouse(void)
 static void button_act(int b, u32 now)
 {
 	switch (b) {
-	case B_PREV: do_step(-1, now); break;
+	case B_PREV: do_step(-1, now); scroll_to_sel(); break;   /* (the entry shown: Space checks it) */
 	case B_PLAY: do_play(now); break;
 	case B_PAUSE: do_pause(now); break;
 	case B_STOP: do_stop(now); break;
-	case B_NEXT: do_step(1, now); break;
+	case B_NEXT: do_step(1, now); scroll_to_sel(); break;
 	case B_EJECT: play_entry(0, now); g_sel = 0; scroll_to_sel(); break;   /* back to the level's music */
 	case B_SHUFFLE: g_shuffle = !g_shuffle; setting_save("shuffle", g_shuffle); break;
 	case B_REPEAT: g_repeat = !g_repeat; setting_save("repeat", g_repeat); break;
@@ -878,7 +957,7 @@ static void input(u32 now)
 {
 	u32 pid = 0;
 	void *w = GetForegroundWindow();
-	int focus, toggle, esc_up, click, lheld, enter, up, down, pgup, pgdn, home, end, wheel;
+	int focus, toggle, esc_up, click, lheld, enter, space, up, down, pgup, pgdn, home, end, wheel;
 	int k_prev, k_play, k_pause, k_stop, k_next, k_shuffle, k_repeat;
 
 	if (w) GetWindowThreadProcessId(w, &pid);
@@ -888,6 +967,7 @@ static void input(u32 now)
 	click = key(VK_LBUTTON, focus, 0);
 	lheld = g_down[VK_LBUTTON];
 	enter = key(VK_RETURN, focus, 0);
+	space = key(VK_SPACE, focus, 0);
 	up = key(VK_UP, focus, 0);
 	down = key(VK_DOWN, focus, 0);
 	pgup = key(VK_PRIOR, focus, 0);
@@ -971,7 +1051,11 @@ static void input(u32 now)
 			} else if (inside(&L.box, g_mx, g_my)) {
 				int row = g_top + (g_my - L.box.y - 3) / ROW_H;
 				if (g_my >= L.box.y + 3 && row >= 0 && row < g_n && row < g_top + L.rows) {
-					if (row == g_lastClickRow && now - g_lastClickAt < DOUBLE_MS) {
+					Rect hit = check_hit(row);
+					if (inside(&hit, g_mx, g_my)) {   /* its checkbox: toggled when let go over it */
+						g_checkPressed = row;
+						g_lastClickRow = -1;
+					} else if (row == g_lastClickRow && now - g_lastClickAt < DOUBLE_MS) {
 						play_entry(row, now);
 						g_lastClickRow = -1;
 					} else {
@@ -992,6 +1076,14 @@ static void input(u32 now)
 		if (repeating(1000, click && on_up, lheld && on_up, now)) g_top--;
 		if (repeating(1001, click && on_dn, lheld && on_dn, now)) g_top++;
 	}
+	if (g_checkPressed >= 0 && !lheld) {
+		int row = g_checkPressed;
+		g_checkPressed = -1;
+		if (row < g_n && row >= g_top && row < g_top + L.rows) {
+			Rect hit = check_hit(row);
+			if (inside(&hit, g_mx, g_my)) check_toggle(row);
+		}
+	}
 	if (g_pressed >= 0 && !lheld) {
 		int b = g_pressed;
 		g_pressed = -1;
@@ -1002,11 +1094,11 @@ static void input(u32 now)
 	if (wheel && g_showList) g_top -= wheel * 3;
 
 	/* keys */
-	if (k_prev) do_step(-1, now);
+	if (k_prev) button_act(B_PREV, now);
 	if (k_play) do_play(now);
 	if (k_pause) do_pause(now);
 	if (k_stop) do_stop(now);
-	if (k_next) do_step(1, now);
+	if (k_next) button_act(B_NEXT, now);
 	if (k_shuffle) button_act(B_SHUFFLE, now);
 	if (k_repeat) button_act(B_REPEAT, now);
 	{
@@ -1021,6 +1113,7 @@ static void input(u32 now)
 		}
 	}
 	if (enter) play_entry(g_sel, now);
+	if (space) check_toggle(g_sel);
 	if (toggle || esc_up) close_menu();
 }
 
@@ -1325,6 +1418,7 @@ static float icon_dist(int kind, float X, float Y)
 		return fmin_(d, sd_tri(X, Y, 0.44f, 0.2f, 0.82f, 0.5f, 0.44f, 0.8f));
 	case IC_EJECT: return fmin_(sd_tri(X, Y, 0.5f, 0.14f, 0.88f, 0.56f, 0.12f, 0.56f), sd_box(X, Y, 0.12f, 0.68f, 0.88f, 0.84f));
 	case IC_CLOSE: return fmin_(sd_seg(X, Y, 0.24f, 0.24f, 0.76f, 0.76f, 0.075f), sd_seg(X, Y, 0.76f, 0.24f, 0.24f, 0.76f, 0.075f));
+	case IC_CHECK: return fmin_(sd_seg(X, Y, 0.27f, 0.27f, 0.73f, 0.73f, 0.09f), sd_seg(X, Y, 0.73f, 0.27f, 0.27f, 0.73f, 0.09f));   /* the checkbox's X (ps_oniUI_checkbox_on's) */
 	case IC_LIST:
 		d = sd_box(X, Y, 0.14f, 0.2f, 0.86f, 0.32f);
 		d = fmin_(d, sd_box(X, Y, 0.14f, 0.45f, 0.86f, 0.57f));
@@ -1542,15 +1636,17 @@ static void draw_parts(u32 now)
 		font(10);
 		for (int r = 0; r < L.rows && g_top + r < g_n; r++) {
 			int i = g_top + r, y = L.box.y + 3 + r * ROW_H, right = L.box.x + L.box.w - 6, room;
-			u32 color = i == g_cur ? GREEN : ORANGE;
+			u32 color = i == g_cur ? GREEN : g_unchecked[i] ? DIM : ORANGE;
 			const Track *e = entry_track(i);
 			char len_text[16] = "";
+			Rect check = check_rect(i), hit = check_hit(i);
 			if (i == g_sel) ps(P.hilite, PS_ALL, L.box.x + 2, y, L.box.w - 4, ROW_H, 255);
+			box(&check, i == g_checkPressed && inside(&hit, g_mx, g_my));
 			if (e->ms) time_text(len_text, e->ms);
-			room = right - (L.box.x + 5) - (len_text[0] ? text_width(len_text) + 8 : 0);
+			room = right - (L.box.x + TEXT_X) - (len_text[0] ? text_width(len_text) + 8 : 0);
 			entry_label(line, sizeof line, i);
 			fit(cut, sizeof cut, line, room);
-			text(cut, L.box.x + 5, y + (ROW_H - lh) / 2, MP_LEFT, color);
+			text(cut, L.box.x + TEXT_X, y + (ROW_H - lh) / 2, MP_LEFT, color);
 			if (len_text[0]) text(len_text, right, y + (ROW_H - lh) / 2, MP_RIGHT, color);
 		}
 		if (L.sb_on) {
@@ -1561,7 +1657,7 @@ static void draw_parts(u32 now)
 			ps(P.thumb, PS_ALL, L.sb_thumb.x, L.sb_thumb.y, L.sb_thumb.w, L.sb_thumb.h, 255);
 		}
 		font(7);
-		fmt(line, "Double-click: play   Z X C V B   %s: close", ak_text(AK_MUSIC));
+		fmt(line, "Double-click: play   Space: check   Z X C V B   %s: close", ak_text(AK_MUSIC));
 		fit(cut, sizeof cut, line, PLAYER_W - 2 * PAD - 4);
 		text(cut, L.list_win.x + PAD + 2, L.list_win.y + LIST_H - 24, MP_LEFT, GRAY);
 	}
@@ -1582,6 +1678,12 @@ static void draw_symbols(u32 now)
 		u32 color = pressed ? WHITE : on && b != B_PLAY && b != B_STOP ? GREEN : ORANGE;
 		if (b == B_PLAY && on) color = GREEN;
 		icon_menu(g_btnIcon[b], r->x + (r->w - size) / 2, r->y + (r->h - size) / 2, size, size, color);
+	}
+	/* the playlist's checked boxes */
+	for (int r = 0; g_showList && r < L.rows && g_top + r < g_n; r++) {
+		Rect c = check_rect(g_top + r), hit = check_hit(g_top + r);
+		if (!g_unchecked[g_top + r])
+			icon_menu(IC_CHECK, c.x, c.y, c.w, c.h, g_top + r == g_checkPressed && inside(&hit, g_mx, g_my) ? WHITE : GREEN);
 	}
 	/* the LCD: what plays, the time (blinking while paused, faint when stopped) */
 	icon_menu(g_state == ST_PLAYING ? IC_PLAY : g_state == ST_PAUSED ? IC_PAUSE : IC_STOP, L.lcd.x + 6, L.lcd.y + 7, 10, 10,

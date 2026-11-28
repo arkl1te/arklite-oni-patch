@@ -79,7 +79,7 @@
  * the attack's direction (for most attacks where the player looks), and a character cloaked as
  * other players see it (more than the cloak's last 120 ticks left, +0x1ba: invis.c, its body
  * isn't drawn for them) is no target: it reads as dead during the search, its flag put back
- * right after. The throw search (0x4eaa40: 24 units, 45 degrees) is left as it is. All game state,
+ * right after. The throw search (0x4eaa40: 24 units, 45 degrees) is left as it is (Short Grabs, mutators.c, scales its distance). All game state,
  * in the tick: every PC turns the same. */
 #include "arklite.h"
 

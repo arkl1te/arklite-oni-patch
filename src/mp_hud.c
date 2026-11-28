@@ -24,7 +24,8 @@
  * other sizes from the system's Tahoma (Windows', or Wine's) and puts them in a copy of the
  * context's family while we draw (corner_begin/corner_end). Without Tahoma the context falls back
  * to Oni's nearest smaller size. "FIGHT!" is its own size, 3 times that (at most FIGHT_MAX_POINTS),
- * and a vote's first line too, 1.35 times it (VOTE_SCALE), and "Name is ready", 2 times it (READY_SCALE). Margins and gaps follow
+ * and a vote's first line too, 1.35 times it (VOTE_SCALE), "Name is ready", 2 times it (READY_SCALE), and "1 minute remain...",
+ * 4 times it (MINUTE_SCALE, at most FIGHT_MAX_POINTS). Margins and gaps follow
  * the screen too (mp_hud_px), and so does everything that lays out by the line height (chat.c,
  * char_menu.c, obituary.c, mp_names.c, photo.c).
  *
@@ -36,7 +37,8 @@
  * time left under it when it has a time limit (red in the last 30 s; from 15 s left it grows to the middle of the screen, draw_final_seconds), the result once a limit
  * was reached ("Press fire to go back to the lobby", after net.c's END_GUARD_MS: until then the fire
  * button does nothing and the line counts down in gray), "FIGHT!" for 2 s as a match begins and
- * "SUDDEN DEATH!" (as big, as long) when its time runs out with the lead tied, a vote
+ * "SUDDEN DEATH!" (as big, as long) when its time runs out with the lead tied, "1 minute remain..." in
+ * blue when a match longer than a minute has one minute left (draw_minute_left), a vote
  * on a dark panel with its first line bigger (draw_vote), the name of
  * the player this PC's player faces over their head, and "Out of sync" when a state check failed. The chat
  * (chat.c) in the lower left, in the lobby too. In the warm-up, "Press F2 to change character
@@ -79,12 +81,15 @@
 
 __declspec(dllimport) int WINAPI QueryPerformanceCounter(unsigned long long *);
 __declspec(dllimport) u32 WINAPI GetTickCount(void);
+void *memset(void *, int, unsigned);
+void *memcpy(void *, const void *, unsigned);
 __declspec(dllimport) int WINAPI QueryPerformanceFrequency(unsigned long long *);
 
 #define RED     0xffff4040u
 #define GREEN   0xff40ff40u
 #define WHITE   0xffffffffu
 #define YELLOW  0xffffe040u
+#define BLUE    0xff4080ffu
 #define SHADOW  0xff000000u
 #define HINT_GRAY 0xffa0a0a0u   /* chat.c's "Press ENTER to chat" */
 #define WARMUP_HINT_Y mp_hud_px(4)   /* the F2 hint's top: above the score and "Out of sync" (24) */
@@ -100,6 +105,7 @@ __declspec(dllimport) int WINAPI QueryPerformanceFrequency(unsigned long long *)
 static int g_line_height;         /* on screen, set by corner_begin */
 static float g_screen = 1.0f;     /* the screen's height / REFERENCE_HEIGHT, set by corner_begin */
 static int g_points, g_fight_points, g_vote_points, g_ready_points;   /* the text's size, "FIGHT!"'s, a vote's first line's, "Name is ready"'s */
+static int g_minute_points;       /* "1 minute remain..."'s */
 static u8 *g_shade;               /* a vote's panel: black, drawn see-through (hud_solid) */
 static void *g_family_was;        /* the context's family, put back by corner_end */
 
@@ -159,18 +165,25 @@ static void text(const char *s, int x, int y, int align, u32 color)
 #define FIGHT_FADE_MS    500
 #define VOTE_SCALE       1.35f
 #define READY_SCALE      2.0f   /* "Name is ready": between the text and "FIGHT!" (user, 2026-11-26) */
+#define MINUTE_SCALE     4.0f   /* "1 minute remain..." (user, 2026-11-27: size 4) */
 
-static int draw_fight(const char *what, int ms, int width, int y)
+/* A big centered line at points, fading out over its last FIGHT_FADE_MS; the y under it */
+static int draw_big(const char *what, int ms, int points, u32 color, int width, int y)
 {
 	void *ctx = ONgTextContext;
 	u32 alpha = ms >= FIGHT_FADE_MS ? 255u : (u32)(ms * 255 / FIGHT_FADE_MS);
 	int h;
 
-	TSrContext_SetSize(ctx, (u32)g_fight_points);
+	TSrContext_SetSize(ctx, (u32)points);
 	h = font_height(ctx);
-	text(what, width / 2, y, CENTER, alpha << 24 | (WHITE & 0xffffff));
+	text(what, width / 2, y, CENTER, alpha << 24 | (color & 0xffffff));
 	TSrContext_SetSize(ctx, (u32)g_points);
 	return y + h + LINE_GAP;
+}
+
+static int draw_fight(const char *what, int ms, int width, int y)
+{
+	return draw_big(what, ms, g_fight_points, WHITE, width, y);
 }
 
 /* "SUDDEN DEATH!" as the time runs out with the lead tied (players.c "Score"), as big and as long as
@@ -182,6 +195,85 @@ static int sudden_ms(void)
 	if (!at || !ONgGameState) return 0;
 	since = GS_TICK(ONgGameState) - (at - 1);
 	return since < SUDDEN_TICKS ? (int)((SUDDEN_TICKS - since) * 1000 / 60) : 0;
+}
+
+/* "1 minute remain..." (the user's wording, 2026-11-27) in blue at MINUTE_SCALE, for MINUTE_TICKS from
+ * the tick the match's time left reaches one minute, with the game's unused low health beep
+ * (SNDDhealth_low2.aif: no sound group or impulse in level 0 has it; health_low is the loop Oni
+ * plays). Only in a match whose time limit is longer than that minute, never in a warm-up, once
+ * a limit was reached, or in sudden death. Counted from the game's ticks like "SUDDEN DEATH!", so a
+ * rollback that takes the tick back takes it off the screen; the beep plays once for that tick (a
+ * re-run doesn't play it again), outside any tick, from this PC's own sound RNG (lockstep.c). */
+#define MINUTE_LEFT_TICKS  3600   /* 60 s */
+#define MINUTE_TICKS       180    /* on screen 3 s */
+#define MINUTE_SOUND       "health_low2.aif"
+#define MINUTE_SOUND_GROUP "health_low"   /* the group copied: one channel, volume and pitch 1 */
+static int minute_ms(const NetHud *h, u32 *at)
+{
+	int left = players_time_left(), since;
+	if (left < 0 || left > MINUTE_LEFT_TICKS || h->time_limit <= 1 || h->state != NETHUD_MATCH || h->over || h->warmup ||
+	    players_sudden_tick() || !ONgGameState)
+		return 0;
+	since = MINUTE_LEFT_TICKS - left;
+	*at = GS_TICK(ONgGameState) - (u32)since;
+	return since < MINUTE_TICKS ? (MINUTE_TICKS - since) * 1000 / 60 : 0;
+}
+
+/* The beep as an impulse of our own (as items.c's respawn zap): a copy of MINUTE_SOUND_GROUP with
+ * its one permutation's sound swapped for MINUTE_SOUND, played without a position */
+#define TMrInstance_GetDataPtr ((u16 (ONI_FC *)(u32, const char *, void *))0x4232e0)
+#define SSrGroup_GetByName     ((u8 *(ONI_FC *)(const char *))0x47fcf0)
+#define SSrImpulse_Play        ((void (ONI_FC *)(u8 *, const float *, u32, u32, u32))0x480440)
+#define TAG_SNDD               0x534e4444
+#define SND_PERM_SIZE          0x38
+#define SND_GROUP_SIZE         0x34
+#define SND_IMPULSE_SIZE       0x8c
+#define SND_PRIORITY_NORMAL    1
+static void minute_sound(void)
+{
+	static struct { u32 elem_size, used, chunk, allocated; void *data; } perms;   /* UUtMemory_Array */
+	static u8 group[SND_GROUP_SIZE], impulse[SND_IMPULSE_SIZE], perm[SND_PERM_SIZE];
+	static int logged;
+	u8 *base = SSrGroup_GetByName(MINUTE_SOUND_GROUP), *array, *sound = 0;
+
+	if (!base || !(array = *(u8 **)(base + 0x30)) || !*(u32 *)(array + 4) ||
+	    TMrInstance_GetDataPtr(TAG_SNDD, MINUTE_SOUND, &sound) || !sound) {
+		if (!logged) log_msg("mp hud: no sound %s (or group %s), the minute warning is silent", MINUTE_SOUND, MINUTE_SOUND_GROUP);
+		logged = 1;
+		return;
+	}
+	memcpy(perm, *(u8 **)(array + 0x10), SND_PERM_SIZE);
+	*(u8 **)(perm + 0x14) = sound;
+	str_cpy((char *)perm + 0x18, SND_PERM_SIZE - 0x18, MINUTE_SOUND);
+	perms.elem_size = SND_PERM_SIZE;
+	perms.used = perms.allocated = 1;
+	perms.data = perm;
+	memcpy(group, base, SND_GROUP_SIZE);
+	*(u16 *)(group + 0x28) = 0;   /* flags: no-repeat means nothing with one sound */
+	*(u8 **)(group + 0x30) = (u8 *)&perms;
+	memset(impulse, 0, sizeof impulse);
+	str_cpy((char *)impulse, 32, "arklite_minute_left");
+	*(u8 **)(impulse + 0x20) = group;
+	*(u32 *)(impulse + 0x44) = SND_PRIORITY_NORMAL;
+	/* full volume within these distances: without a position the sound is at distance 0, which a
+	 * max distance of 0 makes silent (0x480710) */
+	*(float *)(impulse + 0x48) = 10.0f;
+	*(float *)(impulse + 0x4c) = 50.0f;
+	SSrImpulse_Play(impulse, 0, 0, 0, 0);
+	log_msg("mp hud: one minute left, %s played", MINUTE_SOUND);
+}
+
+static int draw_minute_left(const NetHud *h, int width, int y)
+{
+	static u32 sounded;   /* the tick whose beep played: once per match, not again on a rollback's re-run */
+	u32 at = 0;
+	int ms = minute_ms(h, &at);
+	if (ms <= 0) return y;
+	if (sounded != at) {
+		sounded = at;
+		minute_sound();
+	}
+	return draw_big("1 minute remain...", ms, g_minute_points, BLUE, width, y);
 }
 
 /* This screen's text size, and "FIGHT!"'s */
@@ -198,6 +290,8 @@ static void sizes(void)
 	g_vote_points = (int)(g_points * VOTE_SCALE + 0.5f);
 	g_ready_points = (int)(g_points * READY_SCALE + 0.5f);
 	if (g_ready_points > FIGHT_MAX_POINTS) g_ready_points = FIGHT_MAX_POINTS;
+	g_minute_points = (int)(g_points * MINUTE_SCALE + 0.5f);
+	if (g_minute_points > FIGHT_MAX_POINTS) g_minute_points = FIGHT_MAX_POINTS;
 }
 
 /* Between corner_begin and corner_end the context has the family with this screen's sizes and
@@ -209,7 +303,7 @@ static u32 corner_begin(void *ctx)
 	sizes();
 	text_multibyte_begin();   /* names and chat beyond ASCII (text.c) */
 	g_family_was = CONTEXT_FAMILY(ctx);
-	CONTEXT_FAMILY(ctx) = big_font_family(g_family_was, g_points, g_fight_points, g_vote_points, g_ready_points);
+	CONTEXT_FAMILY(ctx) = big_font_family(g_family_was, g_points, g_fight_points, g_vote_points, g_ready_points, g_minute_points);
 	TSrContext_SetSize(ctx, (u32)g_points);   /* that size, else Oni's nearest smaller one */
 	g_line_height = font_height(ctx);
 	return size;
@@ -232,7 +326,7 @@ void mp_hud_prepare(void)
 	if (!g_shade) g_shade = hud_solid(0x8000, "arklite_vote_shade");   /* (made now: none while rollback may rewind) */
 	if (!ctx) return;
 	sizes();
-	big_font_family(CONTEXT_FAMILY(ctx), g_points, g_fight_points, g_vote_points, g_ready_points);
+	big_font_family(CONTEXT_FAMILY(ctx), g_points, g_fight_points, g_vote_points, g_ready_points, g_minute_points);
 	big_clock_prepare(M3rScreen_Height());   /* (the finale's digits: made now, not as it starts) */
 }
 
@@ -737,6 +831,7 @@ static void ONI_FC timer_display(void *timer)
 		draw_final_seconds(&h, width, height);
 	}
 	if (h.state == NETHUD_MATCH && !h.over && sudden_ms() > 0) y = draw_fight("SUDDEN DEATH!", sudden_ms(), width, y);
+	y = draw_minute_left(&h, width, y);
 	if (h.state == NETHUD_MATCH && h.fight_ms > 0 && !h.over) {
 		y = draw_fight("FIGHT!", h.fight_ms, width, y);
 		if (h.rewound_secs > 0) {   /* after a resync (net.c "Resync"; the user's wording) */
