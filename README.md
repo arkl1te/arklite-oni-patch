@@ -17,7 +17,7 @@ Arklite's aim is to be the Oni update that never came.
 - **Matches** with time and score limits, sudden death on a tie, a kill feed and a scoreboard (F1).
 - **Chat** (Enter) in any language, with commands: type /help.
 - **Votes** to change the map, kick a player, restart or resync (/callvote, then Y or N).
-- **Mutators**: Daodan for All, No Weapons, Jamming Guns, One Character and more.
+- **Mutators**: Daodan for All, No Weapons, Jamming Guns, One Moveset and more.
 - **Spectate** any game, a full one too.
 - **Music player** (P): pick your own music for the map, in a Winamp-style player only you hear.
 - **Dedicated servers**, run from a console.
@@ -50,7 +50,7 @@ Arklite's aim is to be the Oni update that never came.
 ### Tools
 
 - **Photo mode** (F4) in single player, cutscenes included.
-- **Screenshots** (F12) anywhere, as PNG, JPEG or BMP.
+- **Screenshots** (F12) anywhere, as PNG, JPEG or BMP; Alt+F12 leaves the HUD out.
 - **Crash logs** in `AE/logs/`, the last 50 games kept.
 - **Problem reports** sent when an online game breaks, addresses removed (`send=0` under `[reports]` turns them off).
 

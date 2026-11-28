@@ -409,14 +409,15 @@ void net_menu_host(u32 port, const char *name, u32 max_players, u32 time_limit, 
 #define NET_MUT_BOMBS         128 /* everyone dies as the Mad Bomber: a blast 3 s later */
 #define NET_MUT_FAST_BALL     256 /* the Super Ball Gun's ball flies twice as fast */
 #define NET_MUT_JAMMING       512 /* each shot may jam the gun: drops and a reload fix it (mutators.c) */
-#define NET_MUT_ONE_CHARACTER 1024 /* a match: everyone plays one character the match picks (players.c, char_menu.c) */
+#define NET_MUT_ONE_MOVESET   1024 /* a match: everyone plays a random character with the one moveset it picks (players.c, char_menu.c) */
 #define NET_MUT_SHORT_GRABS   2048 /* throws grab from 25% less far (mutators.c) */
 #define NET_MUTATORS_ALL      4095
 int  net_mutator(u32 bit);             /* the game has that mutator (never when not networked) */
 u32  net_char_rules(void);             /* NET_CHARS_*: the game's (every one when not networked) */
+u32  net_protocol(void);              /* this Arklite's network protocol (net.c PROTO) */
 int  net_mutator_daodan(void);         /* the game has the Daodan mutator (never when not networked) */
 /* the mutators Arklite.ini saved: [host] mutant_muro, shinatama_hasegawa, mini_striker, daodan,
- * no_weapons, fast_screamer, fast_plasma, bombs, fast_ball, jamming_guns, one_character, short_grabs */
+ * no_weapons, fast_screamer, fast_plasma, bombs, fast_ball, jamming_guns, one_moveset, short_grabs */
 u32  net_host_char_rules_saved(void);
 #define NET_PLAYERS_MAX     4      /* the Host dialog's Max players: 2 to this (a dedicated server's too) */
 #define NET_PLAYER_SLOTS    5      /* the players' places: slot 0 is the host's (a dedicated server's own,
@@ -479,10 +480,10 @@ void net_join_level0(const u32 *l0);   /* Join's Play, after net_menu_join: the 
 #define NET_INFO_MEASURING  0xfffffffeu   /* l0_bytes: the host is still measuring it */
 #define NET_INFO_UNKNOWN    0xffffffffu
 typedef struct {
-	u32 token, ping_ms;
+	u32 token, ping_ms;        /* NET_PING_UNKNOWN: the answer didn't echo its time (an older Arklite's, another protocol) */
 	int same_version;          /* it runs this Arklite's protocol (else nothing below is known, but what the server list says) */
 	u32 proto;                 /* its protocol (net.c PROTO) */
-	char version[16];          /* its Arklite version from the server list ("0.7.0"; "": not known) */
+	char version[16];          /* its Arklite version, from its answer (protocol 32 on) or the server list ("0.7.0"; "": not known) */
 	u32 level, players, max_players, spectators, max_spectators, in_match, server_id;
 	u32 from_addr;             /* where the reply came from (network order) */
 	u16 from_port;
@@ -504,6 +505,7 @@ typedef struct {
 	int score_limit, time_left_s;   /* time_left_s -1: no match on or no time limit */
 	int scores[NET_SLOTS], pings[NET_SLOTS];   /* by names[]; ping -1: not known */
 } NetServerInfo;
+#define NET_PING_UNKNOWN 0xffffffffu
 enum { NET_TYPE_DEATHMATCH };
 /* What this PC downloads to join that server: *bytes and how it's known */
 enum { NETDL_EXACT, NETDL_ABOUT, NETDL_MEASURING, NETDL_UNKNOWN, NETDL_IMPOSSIBLE };
@@ -813,6 +815,8 @@ int  menu_wheel_hud_take(void);       /* notches turned while the F2 menu (or an
 void screenshot_install(void);       /* screenshot.c: F12 saves the frame to screenshots\ */
 void screenshot_request(void);       /* save the next frame drawn, as F12 does */
 int  screenshot_pending(void);       /* the next frame drawn will be saved */
+int  screenshot_hides_ui(void);      /* this frame is an Alt shot's: no crosshair or laser sight (photo.c) */
+void screenshot_clean_point(void);   /* photo.c's letterbox hook: an Alt shot's frame is read here, before the 2D pass */
 int  screenshot_key(u32 key);        /* Oni key code key is an F-key bound to "screenshot" (shots in menus too) */
 int  menu_wheel_photo_take(void);    /* menu_wheel.c: whole notches turned while photo mode is on (up is positive) */
 
@@ -885,11 +889,12 @@ void char_menu_install(void);
 void char_menu_level0_changed(void);   /* class numbers changed: the roster is resolved again */
 void char_menu_rules_changed(void);    /* net_char_rules() changed: the roster is resolved again */
 int  char_menu_class_allowed(int number);   /* ONCC instance number: may a player pick it (net_char_rules) */
-int  char_menu_pick_family(u32 seed);       /* One Character: a character (family) for this seed, the same on every PC; -1 none */
-int  char_menu_family_main(int family);     /* ...its first class (ONCC number), -1 none */
-int  char_menu_family_has(int family, int number);   /* ...the class is one of its variations, allowed */
-const char *char_menu_family_label(int family);
-int  players_one_family(void);              /* One Character in a match: the family everyone plays, -1 none */
+int  char_menu_moveset(u32 seed);           /* One Moveset: the moveset for this seed, the same on every PC: its id, 0 none */
+int  char_menu_moveset_has(int number);     /* ...the class (ONCC number) has its moves and is allowed */
+int  char_menu_moveset_pick(int who);       /* ...player who's random class (ONCC number), -1 none */
+void char_menu_moveset_label(char *out, unsigned size);   /* ...its characters, "Comguy, Cop" */
+void char_menu_moveset_level(void);        /* ...a level is being set up: found again when next asked */
+int  players_one_moveset(void);             /* One Moveset in a match: char_menu_moveset's id, 0 none */
 const char *net_ready_command(int on);      /* /ready (1), /unready (0): 0 asked, else why not */
 int  char_menu_class_female(const char *name);   /* a woman (the Daodan mutator's particles) */
 void respawn_fx_level0_changed(void);  /* its base classes come from the new level 0 */

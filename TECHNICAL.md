@@ -116,7 +116,7 @@ Display tab; **Reset All** puts every default back. The rest is only in the file
 | | `bombs` | 0 | The Bombs For Days mutator: everyone dies as the Mad Bomber does, a blast three seconds later. With or without it, a bomb's body vanishes when it goes off and leaves a black scorch |
 | | `fast_ball` | 0 | The Fast Ball mutator: the Super Ball Gun's ball flies twice as fast |
 | | `jamming_guns` | 0 | The Jamming Guns mutator: a player's shot jams the gun 5% of the time (that shot isn't fired, its round stays), but a gun rolls at most once every 0.3 seconds, so a fast gun jams no more often per second of firing than one firing every 0.3 seconds, and holding a gun without firing it never counts. A jammed gun clicks instead of firing until it has been reloaded 1 to 3 times and, for 1 jam in 10, dropped once (a drop counts when it lands), in any order; a gun that can't be reloaded wants 1 to 3 drops instead. Reloading a jammed gun only clears the jam: it works with a full magazine and without a clip, uses no clip and adds no rounds. The screen says what's left. The jam stays with the gun, whoever picks it up |
-| | `one_character` | 0 | The One Character mutator: each match picks one character at random (the F2 menu's game characters and the mods Arklite knows, those the other mutators allow), and everyone plays it from the match's start; the F2 menu shows only it, and you pick among its variations, as usual for your next respawn. The warm-up is free |
+| | `one_moveset` | 0 | The One Moveset mutator: each match picks one moveset at random (from every character the F2 menu can show, mods included, those the other mutators allow; characters share one when the game gives a player the same animations for everything a player can do, as Comguy, Griffin, Cop, the Scientist and Civilian do; animations only scripts play, like cutscenes and sitting, don't count), and each player starts the match as a random character and variation with it; the F2 menu shows every character with those moves, and you pick among them as usual for your next respawn. The warm-up is free. An older Arklite.ini's `one_character` counts as it |
 | | `short_grabs` | 0 | The Short Grabs mutator: throws reach 25% less far, so a thrower has to get closer to grab someone. AIs walk in that much closer to throw |
 | | `motd` | (empty) | The message of the day: a server line in the chat ("Server MOTD: ...") for each player who enters the game, only them. The host sees it too: a listen host in its chat when the first warm-up starts, a dedicated server on its console at the start and in `status`. The Host page's field saves it; up to 114 characters here, as many as fit in the field there. Empty: none |
 | `[servers]` | `count`, `1`, `2`, ... | | The Join list's saved addresses (`<ip or name>[:port]`), kept by + and - |
@@ -172,7 +172,7 @@ as a network game others can join. **Dedicate** starts the map as a dedicated se
 
 **Join** lists your saved servers with their name, ping, players and Arklite version, and adds the games hosted on
 this PC or your local network by itself (those aren't saved unless you edit their address). Games on the server
-list that run another version of Arklite show in gray: you can see them, but only players on that version can join. Select one to see its name and
+list that run another version of Arklite show in gray: you can see them, but only players on that version can join. The line under the list says why: "Can't join: your Arklite is older than v0.8.0" (or newer, and the host's version). Select one to see its name and
 version under the list; on the right, **Contents** shows its map, mutators and mods, and **Players** who is in its level (and who is spectating), with what you'd download to join under them. **Play** joins it; if you don't
 have its map, Play downloads it. **Spectate** joins it to watch, in one of 3 spectators' places past the players'
 (a full server takes spectators too): you fly the camera or follow a player, and no one's game ever waits for your PC.
@@ -392,6 +392,10 @@ so does readying up for a match (the lobby says "Developer mode: F3 is off").
 Oni's record_screen developer key saves every frame as a PNG
 (`AE/screenshots/Oni_<date>_<time>_frame00001.png` on), and `gs_screen_shot_reduce` shrinks those
 and the screenshot key's pictures by 2^n.
+
+Alt with F12 (or the screenshot key) saves the level without the UI: no HUD, crosshair, laser
+sight, cutscene bars, subtitles, portraits, chat, score, names, console or menus over the level. The
+screen keeps its UI. In the menus and on loading screens it saves the whole frame, as F12 does.
 
 ## Starting single player after a network game
 

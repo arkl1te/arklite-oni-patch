@@ -1962,7 +1962,7 @@ static const Mutator g_mutatorList[] = {
 	{ NET_MUT_FAST_BALL, "Fast Ball", "The Super Ball Gun's ball flies twice as fast." },
 	{ NET_MUT_BOMBS, "Bombs For Days", "Everyone dies as the Mad Bomber does: a blast 3 seconds later." },
 	{ NET_MUT_JAMMING, "Jamming Guns", "A shot may jam its gun (5%, max once per 0.3 s): reload it 1-3 times." },
-	{ NET_MUT_ONE_CHARACTER, "One Character", "A match picks one random character for all: any of its variations." },
+	{ NET_MUT_ONE_MOVESET, "One Moveset", "A match picks one random moveset; everyone starts as a random character with it." },
 	{ NET_MUT_SHORT_GRABS, "Short Grabs", "Throws grab from 25% less far: get closer to throw." },
 };
 #define MUTATORS ((int)(sizeof g_mutatorList / sizeof g_mutatorList[0]))
@@ -2337,7 +2337,7 @@ static int host_read(WMtWindow *dialog, char *name, u32 *port, u32 *players, u32
 	WritePrivateProfileStringA("host", "bombs", *rules & NET_MUT_BOMBS ? "1" : "0", ini_path());
 	WritePrivateProfileStringA("host", "fast_ball", *rules & NET_MUT_FAST_BALL ? "1" : "0", ini_path());
 	WritePrivateProfileStringA("host", "jamming_guns", *rules & NET_MUT_JAMMING ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "one_character", *rules & NET_MUT_ONE_CHARACTER ? "1" : "0", ini_path());
+	WritePrivateProfileStringA("host", "one_moveset", *rules & NET_MUT_ONE_MOVESET ? "1" : "0", ini_path());
 	WritePrivateProfileStringA("host", "short_grabs", *rules & NET_MUT_SHORT_GRABS ? "1" : "0", ini_path());
 	{
 		char motd[NET_MOTD_MAX];
@@ -2544,7 +2544,8 @@ static int other_version(const Bookmark *b)
 	return (b->have_info || b->listed) && !b->info.same_version;
 }
 
-/* The Version column: the server list's, else the releases' protocols (net.c PROTO) */
+/* The Version column: the host's (its answer has it from protocol 32 on) or the server list's, else
+ * the releases' protocols (net.c PROTO) */
 static const char *version_text(const Bookmark *b)
 {
 	static const struct { u32 proto; const char *v; } released[] = {
@@ -2556,14 +2557,37 @@ static const char *version_text(const Bookmark *b)
 	return "?";
 }
 
-/* The status line for another version's server */
+/* a's version against b's ("0.6.0", "0.4"): the numbers between the dots, in turn; up to the first
+ * character that's neither (a "-test" or "+commit"). Below 0: a is older, 0: the same */
+static int version_cmp(const char *a, const char *b)
+{
+	for (;;) {
+		u32 x = 0, y = 0;
+		int more_a = *a >= '0' && *a <= '9', more_b = *b >= '0' && *b <= '9';
+		if (!more_a && !more_b) return 0;
+		while (*a >= '0' && *a <= '9') x = x * 10 + (u32)(*a++ - '0');
+		while (*b >= '0' && *b <= '9') y = y * 10 + (u32)(*b++ - '0');
+		if (x != y) return x < y ? -1 : 1;
+		if (*a == '.') a++;
+		if (*b == '.') b++;
+	}
+}
+
+/* The status line for another version's server (user, 2026-11-28): newer or older than the
+ * host's. Another protocol says which; the same protocol with another version string (the server
+ * list's) goes by the numbers */
 static void version_status(const Bookmark *b, char *text)
 {
 	const char *v = version_text(b);
 	char mine[16];
+	int known = v[0] && v[0] != '?', cmp;
+
 	helper_version(mine, sizeof mine);
-	if (v[0] && v[0] != '?' && !helper_version_is_mine(v)) fmt(text, "It runs Arklite %s, this is %s.", v, mine);
-	else str_cpy(text, TEXT_MAX, "It runs another version of Arklite.");
+	cmp = b->info.proto != net_protocol() ? (net_protocol() < b->info.proto ? -1 : 1) : known ? version_cmp(mine, v) : 0;
+	if (cmp && known) fmt(text, "Can't join: your Arklite is %s than v%s", cmp < 0 ? "older" : "newer", v);
+	else if (cmp) fmt(text, "Can't join: your Arklite is %s than the host's", cmp < 0 ? "older" : "newer");
+	else if (known) fmt(text, "Can't join: it runs Arklite v%s", v);
+	else str_cpy(text, TEXT_MAX, "Can't join: it runs another Arklite");
 }
 
 /* What the columns say for b */
@@ -2916,6 +2940,7 @@ static void join_frame(void)
 		/* a broadcast's answer: a server already listed (by its id or its address), or a new one */
 		for (i = 0; i < g_nmarks && !b && info.same_version && info.server_id; i++)
 			if ((g_marks[i].have_info || g_marks[i].listed) && g_marks[i].info.server_id == info.server_id) b = &g_marks[i];
+		if (b && info.ping_ms == NET_PING_UNKNOWN) info.ping_ms = now - b->last_ask;   /* (asked once a second at most) */
 		if (b && b->listed && b->found && info.token == LAN_TOKEN && (b->addr != info.from_addr || b->port != info.from_port)) {
 			/* a listed game on this network: its own address here (the internet one may not loop back) */
 			const u8 *ip = (const u8 *)&info.from_addr;

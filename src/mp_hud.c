@@ -685,6 +685,52 @@ static int draw_vote(int width, int y)
 	return y + pad + mp_hud_px(4) + LINE_GAP;
 }
 
+/* One Moveset (char_menu.c), under FIGHT!: the characters with the match's moves. As many names
+ * on a line as fit in 9/10 of the screen, at most 3 lines; "..." when names are left over. */
+static int draw_one_moveset(int width, int y)
+{
+	char list[1024], line[256];
+	const char *p = list;
+	unsigned n;
+	int names = 0, lines = 0, max = width * 9 / 10;
+
+	char_menu_moveset_label(list, sizeof list);
+	str_cpy(line, sizeof line, "One Moveset: ");
+	n = str_len(line);
+	while (*p) {
+		const char *e = p;
+		unsigned len, at = n;
+		while (*e && !(e[0] == ',' && e[1] == ' ')) e++;
+		len = (unsigned)(e - p);
+		if (names && n + 2 < sizeof line) line[n++] = ',', line[n++] = ' ';
+		if (n + len + 5 >= sizeof line) {   /* (no room: never with the menu's names) */
+			line[at] = 0;
+			break;
+		}
+		memcpy(line + n, p, len);
+		line[n + len] = 0;
+		if (names && mp_hud_text_width(line, -1) > max) {   /* the name starts the next line */
+			line[at] = ',';
+			line[at + 1] = 0;
+			if (lines == 2) {
+				str_cpy(line + at, sizeof line - at, ", ...");
+				break;
+			}
+			text(line, width / 2, y, CENTER, YELLOW);
+			y += g_line_height + LINE_GAP;
+			lines++;
+			memcpy(line, p, len);
+			line[n = len] = 0;
+		} else {
+			n += len;
+		}
+		names++;
+		p = *e ? e + 2 : e;
+	}
+	text(line, width / 2, y, CENTER, YELLOW);
+	return y + g_line_height + LINE_GAP;
+}
+
 /* Jamming Guns (mutators.c): the gun in hand of the character this screen shows is jammed. Under
  * the middle of the screen, near the crosshair, where a player looks while shooting. */
 static void draw_jam(int width, int height)
@@ -840,12 +886,7 @@ static void ONI_FC timer_display(void *timer)
 			text(line, width / 2, y, CENTER, WHITE);
 			y += g_line_height + LINE_GAP;
 		}
-		if (players_one_family() >= 0) {   /* One Character: who everyone plays */
-			char line[80];
-			fmt(line, "Everyone plays %s", char_menu_family_label(players_one_family()));
-			text(line, width / 2, y, CENTER, YELLOW);
-			y += g_line_height + LINE_GAP;
-		}
+		if (players_one_moveset()) y = draw_one_moveset(width, y);
 	}
 	if (h.state == NETHUD_MATCH && h.warmup && !char_menu_open()) y = draw_lobby(&h, width, y);
 	if ((h.state == NETHUD_LOBBY || (h.state == NETHUD_MATCH && h.warmup && !h.over)) && !char_menu_open())

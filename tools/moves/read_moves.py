@@ -23,6 +23,9 @@ ROSTER = [("konoko_generic", "Konoko"), ("griffin_generic", "Griffin"), ("muro_g
           ("security_guard_1", "Security Guard"), ("bd_1", "Scientist"), ("bdfem_1", "Female Scientist"),
           ("generic_male_1", "Civilian"), ("generic_female_1", "Female Civilian"), ("mutantmuro", "Mutant Muro")]
 
+# Arklite's multiplayer fixes (mp_rules.c): on multiplayer maps these classes have another's set
+MP_SETS = {"bdfem_1": "TRACgen_f_animations"}   # the Female Scientist moves as the Female Civilian
+
 X = None   # the XML folder (main)
 
 def load(path):
@@ -73,6 +76,7 @@ ATTACK_TYPES = re.compile(r"Punch|Kick|Throw|Disarm|Slide|Flip|Getup|Tackle|Spec
 
 def resolve(cls):
     tr, sounds = oncc_info(cls)
+    tr = MP_SETS.get(cls, tr)
     chain, seen = [], {}
     while tr:
         parent, anims = trac(tr)
@@ -95,7 +99,8 @@ def resolve(cls):
                       "voc": lst[0]["voc"], "damage": max(t["damage"] for t in lst),
                       "unblockable": any("Unblockable" in h[1] for t in lst for h in t["hits"]),
                       "throw": any(t["throw"] for t in lst)})
-    return {"chain": chain, "sounds": sounds, "moves": sorted(moves, key=lambda m: (m["type"], m["state"]))}
+    return {"chain": chain, "sounds": sounds, "lent": cls in MP_SETS,
+            "moves": sorted(moves, key=lambda m: (m["type"], m["state"]))}
 
 if __name__ == "__main__":
     if len(sys.argv) not in (2, 3): sys.exit(__doc__)

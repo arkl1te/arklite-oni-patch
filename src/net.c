@@ -172,10 +172,11 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           31   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+#define PROTO           32   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
                                  28: and a sequence number with the receiver's counts ("Lost input packets");
                                  29: their inputs as changes ("Inputs as changes"); 30: packed ("Compact input packets");
-                                 31: the Short Grabs mutator (NET_MUT_SHORT_GRABS) */
+                                 31: the Short Grabs mutator (NET_MUT_SHORT_GRABS); 32: One Moveset, the Female
+                                 Scientist's moves on multiplayer maps, and the server info's version (PktInfo) */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -437,9 +438,12 @@ typedef struct {
 	PktHead h;
 	u32 token, sent;       /* echoed back: which list entry asked, and when (the ping) */
 } PktInfoReq;
+/* From protocol 32 on, every answer starts with the head, token, sent and version, at those places in
+ * every protocol to come (PktInfoOther): a Join list reads the version of an Arklite it can't join */
 typedef struct {
 	PktHead h;
 	u32 token, sent;
+	char version[16];      /* the host's Arklite (helper_version: "0.7.0") */
 	u32 level, players, max_players, spectators, max_spectators;   /* the spectators' places taken, and how many there are */
 	u32 in_match;          /* the match is on: a joiner waits in its lobby until the next one */
 	u32 server_id;         /* random per hosting: the same server reached at two addresses */
@@ -468,6 +472,8 @@ typedef struct {
 	int scores[NPL];       /* each name's score (a spectator's: 0) */
 	int pings[NPL];        /* each name's round trip to the host in ms, -1: not known (the hosting player's own) */
 } PktInfo;
+typedef struct { PktHead h; u32 token, sent; char version[16]; } PktInfoOther;   /* the answer to another protocol's question */
+#define INFO_VERSION_PROTO 32   /* the first protocol whose answers carry the version */
 #define INFO_SHORT ((u32)(u32)&((PktInfo *)0)->rules)   /* protocol 25's answer before Contents and Players */
 #define INFO_CONTENTS ((u32)(u32)&((PktInfo *)0)->admin)   /* ...and before Status */
 
@@ -1209,12 +1215,12 @@ static void set_char_rules(u32 rules, const char *whose)
 	if (rules == g_char_rules) return;
 	g_char_rules = rules;
 	log_msg("net: %s mutators %03x: Mutant Muro %s, Shinatama and Hasegawa %s, Mini Striker %s, Daodan %s, No Weapons %s, "
-	        "Fast Screamer %s, Fast Plasma %s, Fast Ball %s, Bombs For Days %s, Jamming Guns %s, One Character %s, Short Grabs %s", whose, rules,
+	        "Fast Screamer %s, Fast Plasma %s, Fast Ball %s, Bombs For Days %s, Jamming Guns %s, One Moveset %s, Short Grabs %s", whose, rules,
 	        rules & NET_CHARS_MUTANT_MURO ? "on" : "off", rules & NET_CHARS_SHINATAMA ? "on" : "off",
 	        rules & NET_CHARS_MINI_STRIKER ? "on" : "off", rules & NET_MUT_DAODAN ? "on" : "off",
 	        rules & NET_MUT_NO_WEAPONS ? "on" : "off", rules & NET_MUT_FAST_SCREAMER ? "on" : "off",
 	        rules & NET_MUT_FAST_PLASMA ? "on" : "off", rules & NET_MUT_FAST_BALL ? "on" : "off",
-	        rules & NET_MUT_BOMBS ? "on" : "off", rules & NET_MUT_JAMMING ? "on" : "off", rules & NET_MUT_ONE_CHARACTER ? "on" : "off",
+	        rules & NET_MUT_BOMBS ? "on" : "off", rules & NET_MUT_JAMMING ? "on" : "off", rules & NET_MUT_ONE_MOVESET ? "on" : "off",
 	        rules & NET_MUT_SHORT_GRABS ? "on" : "off");
 	char_menu_rules_changed();
 }
@@ -5878,7 +5884,7 @@ static void answer_info(const u8 *buf, u32 n, const SOCKADDR_IN *to)
 	PktInfo p;
 	const char *folder = custom_game_level_folder(g_level), *map = custom_game_level_name(g_level);
 
-	if (q->h.proto != PROTO) {   /* an older Arklite's (8-byte head): its token and time back, as short */
+	if (q->h.proto < 19) {   /* an Arklite before 0.4's (8-byte head): its token and time back, as short */
 		u32 r[5];
 		memset(r, 0, sizeof r);
 		r[0] = MAGIC;
@@ -5887,10 +5893,21 @@ static void answer_info(const u8 *buf, u32 n, const SOCKADDR_IN *to)
 		sendto(g_sock, r, sizeof r, 0, to, sizeof *to);
 		return;
 	}
+	if (q->h.proto != PROTO) {   /* another Arklite's: its token and time back, and this one's version */
+		PktInfoOther a;
+		memset(&a, 0, sizeof a);
+		head(&a.h, PKT_INFO);
+		memcpy(&a.token, buf + 12, n >= 20 ? 8 : n - 12);   /* (n >= 16: the caller's check) */
+		helper_version(a.version, sizeof a.version);
+		/* no longer than the question (see "Strangers") */
+		sendto(g_sock, &a, n < sizeof a ? n : sizeof a, 0, to, sizeof *to);
+		return;
+	}
 	memset(&p, 0, sizeof p);
 	head(&p.h, PKT_INFO);
 	p.token = q->token;
 	p.sent = q->sent;
+	helper_version(p.version, sizeof p.version);
 	p.level = g_level;
 	info_counts(&p.players, &p.max_players, &p.spectators);
 	p.max_spectators = NET_WATCHERS_MAX;
@@ -10854,6 +10871,8 @@ void net_menu_local(void)
 }
 
 u32 net_char_rules(void) { return g_mode == NET_OFF ? NET_CHARS_ALL : g_char_rules & NET_CHARS_ALL; }
+
+u32 net_protocol(void) { return PROTO; }
 int net_mutator(u32 bit) { return g_mode != NET_OFF && (g_char_rules & bit); }
 int net_mutator_daodan(void) { return net_mutator(NET_MUT_DAODAN); }
 
@@ -10869,7 +10888,8 @@ u32 net_host_char_rules_saved(void)
 	       (GetPrivateProfileIntA("host", "bombs", 0, ini_path()) ? NET_MUT_BOMBS : 0) |
 	       (GetPrivateProfileIntA("host", "fast_ball", 0, ini_path()) ? NET_MUT_FAST_BALL : 0) |
 	       (GetPrivateProfileIntA("host", "jamming_guns", 0, ini_path()) ? NET_MUT_JAMMING : 0) |
-	       (GetPrivateProfileIntA("host", "one_character", 0, ini_path()) ? NET_MUT_ONE_CHARACTER : 0) |
+	       (GetPrivateProfileIntA("host", "one_moveset", GetPrivateProfileIntA("host", "one_character", 0, ini_path()), ini_path()) ?
+	        NET_MUT_ONE_MOVESET : 0) |
 	       (GetPrivateProfileIntA("host", "short_grabs", 0, ini_path()) ? NET_MUT_SHORT_GRABS : 0);
 }
 
@@ -11096,15 +11116,24 @@ int net_query_poll(NetServerInfo *out)
 			out->token = ((const u32 *)buf)[2];
 			out->ping_ms = GetTickCount() - ((const u32 *)buf)[3];
 		} else {
-			if ((u32)n < 3 * 4 + sizeof p->h) continue;
+			if ((u32)n < 2 * 4 + sizeof p->h) continue;   /* (the head, token and time) */
 			out->token = p->token;
-			out->ping_ms = GetTickCount() - p->sent;
+			/* an Arklite of protocol 19 to 31 answers another protocol's question in 20 bytes, its
+			 * time not echoed (a 0.6.0 host: "your Arklite is newer"; the Join list times it from its question) */
+			out->ping_ms = (u32)n < 3 * 4 + sizeof p->h && p->h.proto < INFO_VERSION_PROTO ? NET_PING_UNKNOWN : GetTickCount() - p->sent;
 		}
 		out->from_addr = from.addr;
 		out->from_port = from.port;
 		out->same_version = p->h.proto == PROTO && (u32)n >= INFO_SHORT;
 		out->proto = p->h.proto;
-		if (out->same_version) helper_version(out->version, sizeof out->version);
+		if (p->h.proto >= INFO_VERSION_PROTO && (u32)n >= sizeof(PktInfoOther)) {   /* the host's own word, any protocol */
+			const PktInfoOther *o = (const PktInfoOther *)buf;
+			memcpy(out->version, o->version, sizeof out->version);
+			out->version[sizeof out->version - 1] = 0;
+			for (char *s = out->version; *s; s++)
+				if ((u8)*s < 0x20 || (u8)*s >= 0x7f) *s = '?';
+		}
+		if (out->same_version && !out->version[0]) helper_version(out->version, sizeof out->version);
 		if (out->same_version) {
 			out->level = p->level;
 			out->players = p->players;

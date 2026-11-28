@@ -175,8 +175,8 @@ def make(moves_json, package_json=None):
         return str(m["damage"]) + (", unblockable" if m["unblockable"] else "")
 
     ORDER = list(d.keys())
-    SAME = {}   # identical move set (same collection chain) -> first class
-    for who in ORDER:
+    SAME = {}   # identical move set (same collection chain) -> first class whose own set it is
+    for who in sorted(ORDER, key=lambda who: d[who].get("lent", False)):
         key = tuple(d[who]["chain"])
         SAME.setdefault(key, who)
 

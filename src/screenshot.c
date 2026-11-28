@@ -3,6 +3,16 @@
  * then plays the game-saved sound (impulse autosave), anywhere a frame is drawn: in a level, in
  * the menus and on loading screens. A /bug report's shot is always a PNG.
  *
+ * Alt with the key (F12 or a key bound to "screenshot") saves the level without the UI: the
+ * frame's back buffer is read where Oni's 2D pass begins (its letterbox call, 0x4fbb95, photo.c's
+ * hook), after the world, characters, particles and lens flares and before the cutscene bars, the
+ * HUD, Arklite's text (score, chat, names, kill feed, FPS, music player), the console, subtitles,
+ * portraits and the menus over a level. The crosshair and laser sight come earlier, so that one
+ * frame leaves them out (photo.c asks screenshot_hides_ui). The frame on screen keeps its UI.
+ * Where no level is drawn (menus, loading screens), the whole frame is saved as without Alt.
+ * Alt is unbound in Oni. Its key-up after F12 doesn't open Windows' window menu (which freezes the
+ * game) because F12's WM_SYSKEYDOWN still reaches DefWindowProc: menu_wheel.c only keeps F10 from it.
+ *
  * Both of Oni's frame presents (gl_display_back_buffer 0x408340 and the Matrox variant 0x408360)
  * call SwapBuffers through the import at 0x529038; those two calls come here, which reads the
  * finished back buffer right before the swap.
@@ -45,6 +55,9 @@ __declspec(dllimport) void * WINAPI GetProcAddress(HANDLE, const char *);
 __declspec(dllimport) HANDLE WINAPI LoadLibraryA(const char *);
 __declspec(dllimport) u32    WINAPI GetCurrentProcessId(void);
 __declspec(dllimport) short  WINAPI GetAsyncKeyState(int);
+#define VK_MENU  0x12   /* Alt */
+#define VK_LMENU 0xa4
+#define VK_RMENU 0xa5
 __declspec(dllimport) void * WINAPI GetForegroundWindow(void);
 __declspec(dllimport) u32    WINAPI GetWindowThreadProcessId(void *, u32 *);
 __declspec(dllimport) int    WINAPI GetClientRect(void *, RECT *);
@@ -105,10 +118,13 @@ static void (WINAPI *gl_ReadBuffer)(u32);
 static void (WINAPI *gl_PixelStorei)(u32, int);
 static void (WINAPI *gl_GetIntegerv)(u32, int *);
 static u32  (WINAPI *gl_GetError)(void);
+static void *(WINAPI *wgl_GetCurrentDC)(void);
 
 static volatile int g_request;   /* F12 went down: save the next frame */
 static volatile int g_request_reduce;   /* ...shrunk by 2^this (the screenshot key's: gs_screen_shot_reduce) */
 static volatile int g_request_key;      /* ...for the screenshot key (the log says so) */
+static volatile int g_request_clean;    /* ...without the UI (Alt held) */
+static int g_clean, g_clean_reduce, g_clean_key;   /* this frame is a clean shot's: read before its 2D pass */
 static volatile int g_record;    /* record_screen: save the next frame drawn as the recording's next */
 static volatile int g_busy;      /* a shot is being written (one at a time) */
 static volatile int g_done;      /* written: play the sound */
@@ -123,7 +139,7 @@ static char g_rec_stem[MAX_PATH];
 static volatile u32 g_rec_saved, g_rec_failed;
 
 /* camera: bug_camera_text at capture; record: a recording's frame, saved as path (no extension) */
-typedef struct { u8 *pixels; int w, h, stride, reduce, key, record, format, quality; char camera[96], path[MAX_PATH]; } Shot;
+typedef struct { u8 *pixels; int w, h, stride, reduce, key, record, clean, format, quality; char camera[96], path[MAX_PATH]; } Shot;
 static Shot g_shot;
 
 static int focused(void)
@@ -166,12 +182,15 @@ int screenshot_key(u32 key)
 	return 0;
 }
 
-static void request(int reduce, int key)
+static void request(int reduce, int key, int clean)
 {
 	g_request_reduce = reduce;
 	g_request_key = key;
+	g_request_clean = clean;
 	g_request = 1;
 }
+
+static int is_alt(u32 vk) { return vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU; }
 
 static u32 WINAPI key_thread(void *unused)
 {
@@ -179,18 +198,19 @@ static u32 WINAPI key_thread(void *unused)
 	int n = 0, was_f12 = 0;
 	memset(was, 0, sizeof was);
 	for (u32 polls = 0;; polls++) {
-		int fg = focused(), f12, game, shot = 0;
+		int fg = focused(), f12, game, shot = 0, alt;
 		if (polls % 25 == 0 && g_game_keys) n = bound_keys(vk, anywhere);   /* `bind` in the console: within 250 ms */
 		f12 = fg && !options_capturing() && ak_vk(AK_SCREENSHOT) && (GetAsyncKeyState((int)ak_vk(AK_SCREENSHOT)) & 0x8000) != 0;
+		alt = fg && (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
 		/* where Oni itself reads the keys (and chat.c doesn't take them) */
 		game = LIgMode == LIcMode_Game && !chat_blocking() && !photo_active();
 		for (int i = 0; i < n; i++) {
 			int down = fg && !options_capturing() && (GetAsyncKeyState(vk[i]) & 0x8000) != 0;
-			if (down && !was[vk[i]] && (anywhere[i] || game)) shot = 1;
+			if (down && !was[vk[i]] && (anywhere[i] || game)) shot = 1 + (alt && !is_alt(vk[i]));
 			was[vk[i]] = (u8)down;
 		}
-		if (f12 && !was_f12) request(0, 0);   /* (F12 bound to "screenshot" too: one shot, F12's) */
-		else if (shot) request(ONgScreenShotReduce, 1);
+		if (f12 && !was_f12) request(0, 0, alt && !is_alt(ak_vk(AK_SCREENSHOT)));   /* (F12 bound to "screenshot" too: one shot, F12's) */
+		else if (shot) request(ONgScreenShotReduce, 1, shot == 2);
 		was_f12 = f12;
 		Sleep(10);
 	}
@@ -406,9 +426,10 @@ static u32 WINAPI write_thread(void *unused)
 		ok = save_bmp(s, path);
 	}
 	if (!GetFullPathNameA(path, sizeof full, full, 0)) str_cpy(full, sizeof full, path);
-	if (ok && s->w != w0) log_msg("screenshot: %dx%d (%dx%d, gs_screen_shot_reduce %d) saved to %s%s (%s)", s->w, s->h,
-	                              w0, h0, s->reduce, full, s->key ? " by the screenshot key" : "", s->camera);
-	else if (ok) log_msg("screenshot: %dx%d saved to %s%s (%s)", s->w, s->h, full, s->key ? " by the screenshot key" : "", s->camera);
+	if (ok && s->w != w0) log_msg("screenshot: %dx%d (%dx%d, gs_screen_shot_reduce %d)%s saved to %s%s (%s)", s->w, s->h,
+	                              w0, h0, s->reduce, s->clean ? " without the UI" : "", full, s->key ? " by the screenshot key" : "", s->camera);
+	else if (ok) log_msg("screenshot: %dx%d%s saved to %s%s (%s)", s->w, s->h, s->clean ? " without the UI" : "", full,
+	                     s->key ? " by the screenshot key" : "", s->camera);
 	else log_msg("screenshot: couldn't write %s", full);
 
 	VirtualFree(s->pixels, 0, 0x8000 /* MEM_RELEASE */);
@@ -435,6 +456,7 @@ static int gl_ready(void)
 			gl_PixelStorei = GetProcAddress(gl, "glPixelStorei");
 			gl_GetIntegerv = GetProcAddress(gl, "glGetIntegerv");
 			gl_GetError = GetProcAddress(gl, "glGetError");
+			wgl_GetCurrentDC = GetProcAddress(gl, "wglGetCurrentDC");   /* (a clean shot's, mid-frame; may be missing) */
 			if (gl_ReadPixels && gl_ReadBuffer && gl_PixelStorei && gl_GetIntegerv && gl_GetError) g_gl_state = 1;
 		}
 		if (g_gl_state != 1) log_msg("screenshot: opengl32 functions missing, F12 does nothing");
@@ -442,8 +464,9 @@ static int gl_ready(void)
 	return g_gl_state == 1;
 }
 
-/* reduce: 2^n smaller; key: the screenshot key's; record: path is the recording's next frame */
-static void capture(void *dc, int reduce, int key, int record)
+/* reduce: 2^n smaller; key: the screenshot key's; record: path is the recording's next frame;
+ * clean: read before the 2D pass (the log says so) */
+static void capture(void *dc, int reduce, int key, int record, int clean)
 {
 	static const u32 pack[] = { GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS };
 	int saved[4], read_buffer = GL_BACK, w, h, stride;
@@ -485,6 +508,7 @@ static void capture(void *dc, int reduce, int key, int record)
 	g_shot.reduce = reduce < 0 ? 0 : reduce > SHOT_REDUCE_MAX ? SHOT_REDUCE_MAX : reduce;
 	g_shot.key = key;
 	g_shot.record = record;
+	g_shot.clean = clean;
 	format_load();
 	g_shot.format = g_format;
 	g_shot.quality = g_quality;
@@ -557,22 +581,34 @@ static int WINAPI swap_buffers(void *dc)
 		if (sound) SSrImpulse_Play(sound, 0, 0, 0, 0);
 		else if (!warned++) log_msg("screenshot: impulse autosave not found, no sound");
 	}
+	/* a clean shot's frame drew no level (a menu, a loading screen): this whole frame, as F12's */
+	int record = g_record;
+	if (g_clean) {
+		g_clean = 0;
+		if (gl_ready() && (!record || writer_idle()) && !g_busy) capture(dc, g_clean_reduce, g_clean_key, 0, 0);
+	}
 	/* photo mode's key hints and grid were drawn before F12 came: the next frame, which leaves
-	 * them out (photo.c sees screenshot_pending) */
-	int take = 0, record = g_record;
-	if (!(photo_overlay_take() && g_request) && g_request) {
+	 * them out (photo.c sees screenshot_pending). A clean shot reads the next frame before them. */
+	int take = 0, overlay = photo_overlay_take();
+	if (g_request && (!overlay || g_request_clean)) {
 		g_request = 0;
 		take = 1;
 	}
+	if (take && g_request_clean) {   /* the next frame, read at screenshot_clean_point */
+		g_clean = 1;
+		g_clean_reduce = g_request_reduce;
+		g_clean_key = g_request_key;
+		take = 0;
+	}
 	if (take && gl_ready() && (!record || writer_idle()) && !g_busy)   /* (one at a time: F12 during a write does nothing) */
-		capture(dc, g_request_reduce, g_request_key, 0);
+		capture(dc, g_request_reduce, g_request_key, 0, 0);
 	if (record) {
 		g_record = 0;
 		if (!g_rec_frames) record_begin();
 		g_rec_frames++;
 		if (gl_ready() && writer_idle()) {
 			fmt(g_shot.path, "%s_frame%05u", g_rec_stem, g_rec_frames);
-			capture(dc, ONgScreenShotReduce, 0, 1);
+			capture(dc, ONgScreenShotReduce, 0, 1, 0);
 		}
 	} else if (g_rec_frames) record_end();
 	{
@@ -584,14 +620,29 @@ static int WINAPI swap_buffers(void *dc)
 
 /* photo.c's Screenshot button, and whether a frame is about to be saved (it leaves its hints and
  * grid out) */
-void screenshot_request(void) { request(0, 0); }
+void screenshot_request(void) { request(0, 0, 0); }
+
+/* photo.c: the crosshair and laser sight are left out of this frame (a clean shot's) */
+int screenshot_hides_ui(void) { return g_clean; }
+
+/* photo.c's letterbox hook, where the game display's 2D pass begins: a clean shot's frame is read
+ * here, without the bars and everything drawn after them */
+void screenshot_clean_point(void)
+{
+	void *dc;
+	if (!g_clean) return;
+	if (!gl_ready() || !wgl_GetCurrentDC || !(dc = wgl_GetCurrentDC())) return;   /* (read at the swap instead) */
+	g_clean = 0;
+	if (g_record) writer_idle();
+	if (!g_busy) capture(dc, g_clean_reduce, g_clean_key, 0, 1);
+}
 
 /* the next frame drawn, saved as stem.png (stem.bmp without GDI+) */
 void screenshot_request_to(const char *stem)
 {
 	str_cpy(g_to, sizeof g_to, stem);
 	g_to_ready = 0;
-	request(0, 0);
+	request(0, 0, 0);
 }
 
 /* that shot is written: 1 once, with its path in out ("" if it couldn't be written) */

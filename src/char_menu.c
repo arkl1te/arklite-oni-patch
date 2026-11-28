@@ -130,8 +130,15 @@ __declspec(dllimport) u32  WINAPI GetTickCount(void);
 #define TRAM_FRAMES(a)          (*(u16 *)((u8 *)(a) + 0x164))
 #define ONCC_ANIMATIONS(c)      (*(u8 **)((c) + 0xc80))      /* TRAC */
 #define TRAC_PARENT(t)          (*(u8 **)((t) + 0x10))
+#define TRAC_SHORTCUTS_ONLY(t)  (*(u16 *)((t) + 0x14))     /* the game's own: the shortcuts of the one before */
 #define TRAC_COUNT(t)           (*(u16 *)((t) + 0x16))
+#define TRAC_WEIGHT(t, i)       (*(u16 *)((t) + 0x18 + 12 * (i)))
+#define TRAC_STATE(t, i)        (*(u16 *)((t) + 0x1a + 12 * (i)))   /* the situation it's looked up from */
 #define TRAC_ANIMATION(t, i)    (*(void **)((t) + 0x20 + 12 * (i)))
+#define TRAM_TYPE(a)            (*(u16 *)((u8 *)(a) + 0x15a))
+#define TRAM_FIRST_LEVEL(a)     (*(u16 *)((u8 *)(a) + 0x176))
+#define ONCC_LEFT_HANDED(c)     (*(u8 *)((c) + 0xc8c))     /* WeaponHand */
+#define TRgLevelNumber          (*(u16 *)0x6b8744)
 #define TXMP_FLAGS(t)           (*(u32 *)((t) + 0x80))
 #define TXMP_W(t)               (*(u16 *)((t) + 0x84))
 #define TXMP_H(t)               (*(u16 *)((t) + 0x86))
@@ -267,7 +274,9 @@ static u8 g_bsl_instant TICK_STATE;      /* ark_characterscreen_instant_swap */
 static u8 g_instant_kept TICK_STATE;     /* its last accepted value (a console change is put back) */
 static int g_bsl_flags = -1;             /* ark_characterscreen_flags: a bit per g_families entry, -1 every one */
 static int g_flags_applied = -1;         /* the roster was resolved with these */
-static int g_family_applied = -1;        /* ...and One Character's family (players_one_family), -1 none */
+static int g_moveset_applied;            /* ...and One Moveset's (players_one_moveset), 0 none */
+static u8 g_moveset_chosen;              /* the player picked in this One Moveset match */
+static char g_own_name[64];              /* their own choice from before it, found again after it */
 static u8 g_level_loading;               /* from the level's start to its first update: main() runs */
 static u8 g_enabled_due;                 /* the level's spawns aren't counted yet */
 static int screen_on(void) { return g_bsl_enabled; }
@@ -550,64 +559,347 @@ int char_menu_class_allowed(int number)
 	return name_allowed(TMrInstance_GetInstanceName(p), rules);
 }
 
-/* ---- One Character (NET_MUT_ONE_CHARACTER) ---- *
- * In a match everyone plays one character: players.c asks for it with the match's spawn seed
- * (the same on every PC) and holds every choice to its variations. The candidates are the
- * g_families entries (the game's characters and the mods Arklite knows) with a loaded biped
- * class the host's rules allow, in the table's order: level0 is the same on every PC (net.c
- * compares it), and Arklite.ini's own roster plays no part. The F2 menu shows that character
- * alone while it holds (roster_resolve). */
+/* ---- One Moveset (NET_MUT_ONE_MOVESET) ---- *
+ * A match picks one moveset, and every player starts it as a random character and variation with
+ * those moves; in F2 they may pick any character or variation with them. Two classes have the
+ * same moves when the game picks the same animations for them for everything a player can do:
+ * the same weapon hand (it picks the rifle and pistol animations) and the same chain of animation
+ * collections (ONCC +0xc80, then each one's +0x10: after every collection the game's own one of
+ * its shortcuts, then the parent), compared by what they hold (a mod's copy of a collection is the
+ * same), with the animations only scripts and the AI play left out (script_only), and the
+ * collections that hold nothing else skipped. So the Civilian's gen_m (empty), Griffin's and the
+ * Scientist's (cutscene Special1 only), the Security Guard's (two intros) and the Female
+ * Civilian's (sitting) leave Comguy's and Konoko's moves as they are; Ninjabot's own "hit in the
+ * jewels", Shinatama's sitting crouch and Hasegawa's walk make their own movesets.
+ * The candidates are what the F2 menu's own roster
+ * offers by default (roster_every), from level0 alone, which is the same on every PC (net.c
+ * compares it): the loaded bipeds the host's rules allow, as characters: the g_families entries
+ * (the game's characters and the mods Arklite knows) in the table's order, then every class no
+ * entry lists, by instance number, with its variations as the F2 menu finds them (find_variations);
+ * a character's classes without the moves are left out of it. Arklite.ini's own roster and the
+ * map's ark_characterscreen_flags play no part. players.c gives the match's spawn seed (the same on
+ * every PC); it picks a moveset, every one as likely whatever its count of classes, and each
+ * player's own pick from it (char_menu_moveset_pick, for the player's slot): a character, then one
+ * of its variations. The F2 menu shows those characters alone while it holds (roster_resolve).
+ * Made again when the seed, the host's rules, level0, the map's kind or the level change (a level's
+ * number hides animations, and mp_rules.c's multiplayer-map class fixes run on every level:
+ * char_menu_moveset_level). */
+#define SET_MAX   512
+#define SET_CHARS MAX_ROSTER
+#define MOVES_LEN 32               /* collections in a chain (Konoko's has 6) */
+typedef struct {
+	u8 *col[MOVES_LEN];        /* the collections with something a player can play, in lookup order */
+	int n;                     /* 0: none */
+	u8 left;                   /* left-handed */
+} Moves;
+static struct {
+	int known, serial;
+	u32 seed, rules, classes;   /* what it was made for */
+	u8 *first;
+	int mp, level;
+	Moves moves;                /* the match's */
+	int n, nchar;               /* its classes (by character) and characters */
+	int number[SET_MAX];        /* ONCC instance numbers */
+	u8 chr[SET_MAX];            /* each one's character */
+	char label[SET_CHARS][48];  /* the characters' names, as the F2 menu gives them */
+	u8 mod[SET_CHARS];
+	const char *family[SET_CHARS];   /* its g_families list, or 0 */
+	int main[SET_CHARS];        /* the class shown first */
+} g_set;
 
-/* f's class to start as: its main one, else its first loaded, allowed biped; -1 none */
-int char_menu_family_main(int f)
+static u32 mix(u32 h)
 {
-	u32 rules = net_char_rules();
-	const char *l;
-	u8 *p = 0;
-
-	if (f < 0 || f >= FAMILIES) return -1;
-	if (name_allowed(g_families[f].main, rules) && !TMrInstance_GetDataPtr(TAG_ONCC, g_families[f].main, &p) && p && biped(p))
-		return (int)class_number(p);
-	for (l = g_families[f].classes; *l;) {
-		char name[64];
-		unsigned n = 0;
-		while (l[n] && l[n] != '|') n++;
-		if (n < sizeof name) {
-			memcpy(name, l, n);
-			name[n] = 0;
-			p = 0;
-			if (name_allowed(name, rules) && !TMrInstance_GetDataPtr(TAG_ONCC, name, &p) && p && biped(p)) {
-				u32 k = class_number(p);
-				if (k != 0xffffffffu) return (int)k;
-			}
-		}
-		l += n + (l[n] == '|');
-	}
-	return -1;
-}
-
-int char_menu_family_has(int f, int number)
-{
-	u8 *p = 0;
-	const char *name;
-	if (f < 0 || f >= FAMILIES || number < 0) return 0;
-	if (TMrInstance_GetDataPtr_ByNumber(TAG_ONCC, (u32)number, (void **)&p) || !p || !(name = TMrInstance_GetInstanceName(p)))
-		return 0;
-	return in_list(g_families[f].classes, name) && name_allowed(name, net_char_rules()) && biped(p);
-}
-
-const char *char_menu_family_label(int f) { return f >= 0 && f < FAMILIES ? g_families[f].label : "?"; }
-
-int char_menu_pick_family(u32 seed)
-{
-	int cand[FAMILIES], n = 0;
-	u32 h = seed;
-
-	for (int f = 0; f < FAMILIES; f++)
-		if (char_menu_family_main(f) >= 0) cand[n++] = f;
-	if (!n) return -1;
 	h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
-	return cand[h % (u32)n];
+	return h;
+}
+
+/* The next name of an "a|b|c" list into name ("" when too long); the rest of the list */
+static const char *list_next(const char *l, char *name, unsigned size)
+{
+	unsigned n = 0;
+	while (l[n] && l[n] != '|') n++;
+	name[0] = 0;
+	if (n < size) {
+		memcpy(name, l, n);
+		name[n] = 0;
+	}
+	return l + n + (l[n] == '|');
+}
+
+/* The class, if it's a biped the rules allow; else 0 */
+static u8 *candidate_p(u8 *p, const char *name, u32 rules)
+{
+	return p && name && name[0] && name_allowed(name, rules) && biped(p) ? p : 0;
+}
+
+/* name's class, if it's a loaded biped the rules allow; else 0 */
+static u8 *candidate(const char *name, u32 rules)
+{
+	u8 *p = 0;
+	if (!name[0] || TMrInstance_GetDataPtr(TAG_ONCC, name, &p)) return 0;
+	return candidate_p(p, name, rules);
+}
+
+/* Loaded class number k, if no g_families entry lists it and it's a candidate; else 0 */
+static u8 *other_candidate(u32 k, u32 rules, const char **name)
+{
+	u8 *p = 0;
+	if (TMrInstance_GetDataPtr_ByNumber(TAG_ONCC, k, (void **)&p) || !p || !(*name = TMrInstance_GetInstanceName(p)) ||
+	    family_of(*name) >= 0) return 0;
+	return candidate_p(p, *name, rules);
+}
+
+/* Animation types only scripts and the AI play, never a player (OniFoxed: no player code asks for
+ * them; Oni_AI2_Alert.c the startles, Oni_AI2_Neutral.c Hail): Special1-4, the unused startles,
+ * Sit, Stand_Special, Act, Startle_Left/Right/Back/Forward, Watch, Act_No...Act_Give, Hail */
+static int script_only(u32 type)
+{
+	return (type >= 102 && type <= 105) || (type >= 120 && type <= 124) || (type >= 192 && type <= 195) ||
+	       (type >= 199 && type <= 205) || type == 230;
+}
+
+/* Entry i or the next one of collection t a player can play on this level; TRAC_COUNT(t) if none */
+static u32 next_playable(u8 *t, u32 i)
+{
+	for (; i < TRAC_COUNT(t); i++) {
+		u8 *a = TRAC_ANIMATION(t, i);
+		if (a && TRAM_FIRST_LEVEL(a) <= TRgLevelNumber && !script_only(TRAM_TYPE(a))) break;
+	}
+	return i;
+}
+
+/* Whether two collections give a player the same animations: the same ones, from the same
+ * situations with the same weights (the game sorts them, so copies match entry by entry) */
+static int col_same(u8 *a, u8 *b)
+{
+	u32 i, j;
+	if (a == b) return 1;
+	for (i = next_playable(a, 0), j = next_playable(b, 0);; i = next_playable(a, i + 1), j = next_playable(b, j + 1)) {
+		int ea = i >= TRAC_COUNT(a), eb = j >= TRAC_COUNT(b);
+		if (ea || eb) return ea && eb;
+		if (TRAC_ANIMATION(a, i) != TRAC_ANIMATION(b, j) || TRAC_STATE(a, i) != TRAC_STATE(b, j) ||
+		    TRAC_WEIGHT(a, i) != TRAC_WEIGHT(b, j)) return 0;
+	}
+}
+
+/* A class's moves; 0 if it has none (or a chain longer than MOVES_LEN) */
+static int moves_of(u8 *oncc, Moves *m)
+{
+	int d = 0;
+	m->n = 0;
+	m->left = oncc && ONCC_LEFT_HANDED(oncc) ? 1 : 0;
+	for (u8 *t = oncc ? ONCC_ANIMATIONS(oncc) : 0; t && d < 64; t = TRAC_PARENT(t), d++) {
+		if (next_playable(t, 0) >= TRAC_COUNT(t)) continue;   /* nothing a player plays */
+		if (m->n == MOVES_LEN) return m->n = 0;
+		m->col[m->n++] = t;
+	}
+	return m->n;
+}
+
+static int moves_same(const Moves *a, const Moves *b)
+{
+	if (a->n != b->n || a->left != b->left) return 0;
+	for (int i = 0; i < a->n; i++)
+		if (!col_same(a->col[i], b->col[i])) return 0;
+	return 1;
+}
+
+/* Whether class p has the match's moves */
+static int has_moves(u8 *p)
+{
+	Moves m;
+	return p && g_set.moves.n && moves_of(p, &m) && moves_same(&m, &g_set.moves);
+}
+
+/* Class number into the character being made (g_set.nchar), if it has the moves and room is left */
+static void set_add(u8 *p, u32 number, u8 *taken)
+{
+	int in_char = 0;
+	if (!p || number >= MAX_CLASSES || taken[number] || g_set.n >= SET_MAX || !has_moves(p)) return;
+	for (int k = g_set.n - 1; k >= 0 && g_set.chr[k] == g_set.nchar; k--) in_char++;
+	if (in_char >= MAX_VARS) return;   /* (as many as the F2 menu shows) */
+	taken[number] = 1;
+	g_set.number[g_set.n] = (int)number;
+	g_set.chr[g_set.n++] = (u8)g_set.nchar;
+}
+
+/* The character being made is done if it got a class: shown first its own (main), else its first */
+static void set_char_done(const char *label, int mod, const char *family, int main)
+{
+	int first = g_set.n, has_main = 0;
+	while (first > 0 && g_set.chr[first - 1] == g_set.nchar) first--;
+	if (first == g_set.n) return;
+	for (int k = first; k < g_set.n; k++) has_main |= g_set.number[k] == main;
+	str_cpy(g_set.label[g_set.nchar], sizeof g_set.label[0], label);
+	g_set.mod[g_set.nchar] = (u8)mod;
+	g_set.family[g_set.nchar] = family;
+	g_set.main[g_set.nchar] = has_main ? main : g_set.number[first];
+	g_set.nchar++;
+}
+
+static void moveset_make(void)
+{
+	static u8 taken[MAX_CLASSES];
+	static Entry tmp;
+	static Moves sets[SET_MAX];
+	Moves m;
+	u8 *p;
+	int nsets = 0, pick;
+	u32 total = TMrInstance_GetTagCount(TAG_ONCC);
+	const char *name;
+	char word[64];
+
+	g_set.moves.n = 0;
+	g_set.n = g_set.nchar = 0;
+	g_set.serial++;
+	/* the movesets: every candidate's, in the order they're met (the same on every PC) */
+	for (int f = 0; f <= FAMILIES; f++) {
+		const char *l = f < FAMILIES ? g_families[f].classes : "";
+		for (u32 k = 0; f < FAMILIES ? *l != 0 : k < total; k++) {
+			int i = 0;
+			if (f < FAMILIES) {
+				l = list_next(l, word, sizeof word);
+				p = candidate(word, g_set.rules);
+			} else {
+				p = other_candidate(k, g_set.rules, &name);
+			}
+			if (!p || !moves_of(p, &m)) continue;
+			while (i < nsets && !moves_same(&sets[i], &m)) i++;
+			if (i == nsets && nsets < SET_MAX) sets[nsets++] = m;
+		}
+	}
+	if (!nsets) {
+		log_msg("char menu: One Moveset: no character found");
+		return;
+	}
+	pick = (int)(mix(g_set.seed) % (u32)nsets);
+	g_set.moves = sets[pick];
+	/* its characters: the known ones, then the others as the F2 menu finds their variations */
+	memset(taken, 0, sizeof taken);
+	for (int f = 0; f < FAMILIES && g_set.nchar < SET_CHARS; f++) {
+		int main = -1;
+		u8 *mp = 0;
+		for (const char *l = g_families[f].classes; *l;) {
+			l = list_next(l, word, sizeof word);
+			if ((p = candidate(word, g_set.rules))) set_add(p, class_number(p), taken);
+		}
+		if (!TMrInstance_GetDataPtr(TAG_ONCC, g_families[f].main, &mp) && mp) main = (int)class_number(mp);
+		set_char_done(g_families[f].label, g_families[f].mod, g_families[f].classes, main);
+	}
+	for (u32 k = 0; k < total && k < MAX_CLASSES && g_set.nchar < SET_CHARS; k++) {
+		int vars = g_any_vars;
+		if (taken[k] || !(p = other_candidate(k, g_set.rules, &name)) || !has_moves(p)) continue;
+		memset(&tmp, 0, sizeof tmp);
+		str_cpy(tmp.cls, sizeof tmp.cls, name);
+		entry_names(&tmp);
+		tmp.oncc = p;
+		tmp.number = k;
+		find_variations(&tmp);
+		g_any_vars = vars;   /* (the F2 menu's own, not this) */
+		for (int v = 0; v < tmp.nvar; v++) {
+			const char *vn = TMrInstance_GetInstanceName(tmp.voncc[v]);
+			if (candidate_p(tmp.voncc[v], vn, g_set.rules)) set_add(tmp.voncc[v], tmp.vnumber[v], taken);
+		}
+		set_char_done(tmp.label, tmp.mod, 0, (int)k);
+	}
+	char list[256], picks[PLAYERS_MAX * 72];
+	unsigned pn = 0;
+	char_menu_moveset_label(list, sizeof list);
+	picks[0] = 0;
+	for (int who = 0; who < PLAYERS_MAX; who++) {   /* each slot's random pick */
+		const char *pn_name = 0;
+		p = 0;
+		if (!TMrInstance_GetDataPtr_ByNumber(TAG_ONCC, (u32)char_menu_moveset_pick(who), (void **)&p) && p) pn_name = TMrInstance_GetInstanceName(p);
+		fmt(picks + pn, "%s%d %s", who ? ", " : "", who + 1, pn_name ? pn_name : "?");
+		pn = str_len(picks);
+	}
+	log_msg("char menu: One Moveset (seed %08x): %s's moves%s (%d of %d movesets), %d classes: %s; picks: %s", g_set.seed,
+	        TRAC_SHORTCUTS_ONLY(g_set.moves.col[0]) ? "?" : TMrInstance_GetInstanceName(g_set.moves.col[0]),
+	        g_set.moves.left ? ", left-handed" : "", pick + 1, nsets, g_set.n, list, picks);
+}
+
+int char_menu_moveset(u32 seed)
+{
+	u8 *first = 0;
+	u32 classes = TMrInstance_GetTagCount(TAG_ONCC);
+	int mp = multiplayer_map() != 0, level = TRgLevelNumber;
+
+	TMrInstance_GetDataPtr_ByNumber(TAG_ONCC, 0, (void **)&first);
+	if (!g_set.known || g_set.seed != seed || g_set.rules != net_char_rules() || g_set.classes != classes ||
+	    g_set.first != first || g_set.mp != mp || g_set.level != level) {
+		g_set.known = 1;
+		g_set.seed = seed;
+		g_set.rules = net_char_rules();
+		g_set.classes = classes;
+		g_set.first = first;
+		g_set.mp = mp;
+		g_set.level = level;
+		moveset_make();
+	}
+	return g_set.moves.n && g_set.n ? g_set.serial : 0;
+}
+
+/* A level was set up (mp_rules.c, after its class fixes): the moves are found again */
+void char_menu_moveset_level(void)
+{
+	g_set.known = 0;
+}
+
+int char_menu_moveset_has(int number)
+{
+	for (int k = 0; k < g_set.n && number >= 0; k++)
+		if (g_set.number[k] == number) return 1;
+	return 0;
+}
+
+int char_menu_moveset_pick(int who)
+{
+	u32 h;
+	int want, k = 0, run;
+
+	if (!g_set.moves.n || !g_set.n || !g_set.nchar) return -1;
+	h = mix(g_set.seed ^ (0x9e3779b9u * (u32)(who + 1)));
+	want = (int)(h % (u32)g_set.nchar);
+	while (k < g_set.n && g_set.chr[k] != want) k++;   /* the character's first class */
+	for (run = 0; k + run < g_set.n && g_set.chr[k + run] == want; run++);
+	if (!run) return -1;
+	return g_set.number[k + (int)(mix(h ^ 0x85ebca6bu) % (u32)run)];
+}
+
+void char_menu_moveset_label(char *out, unsigned size)
+{
+	unsigned n = 0;
+	out[0] = 0;
+	for (int c = 0; c < g_set.nchar; c++) {
+		const char *l = g_set.label[c];
+		unsigned len = str_len(l);
+		if (n + len + 3 >= size) break;
+		if (n) { out[n++] = ','; out[n++] = ' '; }
+		memcpy(out + n, l, len);
+		out[n += len] = 0;
+	}
+}
+
+/* Character c of the moveset as a roster entry, its classes as the variations; 0 if none loads */
+static int moveset_entry(int c, Entry *e)
+{
+	memset(e, 0, sizeof *e);
+	for (int k = 0; k < g_set.n && e->nvar < MAX_VARS; k++) {
+		u8 *p = 0;
+		if (g_set.chr[k] != c || TMrInstance_GetDataPtr_ByNumber(TAG_ONCC, (u32)g_set.number[k], (void **)&p) || !p) continue;
+		if (g_set.number[k] == g_set.main[c]) e->var = e->nvar;
+		e->voncc[e->nvar] = p;
+		e->vnumber[e->nvar++] = (u32)g_set.number[k];
+	}
+	if (!e->nvar) return 0;
+	e->oncc = e->voncc[e->var];
+	e->number = e->vnumber[e->var];
+	str_cpy(e->cls, sizeof e->cls, TMrInstance_GetInstanceName(e->oncc));
+	str_cpy(e->label, sizeof e->label, g_set.label[c]);
+	e->family = g_set.family[c];
+	e->mod = g_set.mod[c];
+	if (e->nvar > 1) g_any_vars = 1;
+	return 1;
 }
 
 /* The variations the game's rules leave out go; the entry too when none is left */
@@ -738,22 +1030,20 @@ static void roster_resolve(void)
 		log_msg("char menu: the map's ark_characterscreen_flags %d keep %d of %d characters", g_flags_applied, n, g_count);
 		g_count = n;
 	}
-	/* One Character: that character alone, made from its family whatever the roster has */
-	g_family_applied = players_one_family();
-	if (g_family_applied >= 0) {
-		const Family *fam = &g_families[g_family_applied];
-		int main = char_menu_family_main(g_family_applied);
-		u8 *p = 0;
-		Entry *e = &g_roster[0];
+	/* One Moveset: the characters with the match's moves alone, whatever the roster has; its start
+	 * and end keep the player's own choice apart (the match starts without one: the random pick) */
+	int was = g_moveset_applied;
+	g_moveset_applied = players_one_moveset();
+	if (g_moveset_applied != was) {
+		if (!was) str_cpy(g_own_name, sizeof g_own_name, g_choice_name);
+		if (!g_moveset_applied) str_cpy(g_choice_name, sizeof g_choice_name, g_own_name);
+		g_moveset_chosen = 0;
+	}
+	if (g_moveset_applied) {
 		g_count = 0;
-		if (main >= 0 && !TMrInstance_GetDataPtr_ByNumber(TAG_ONCC, (u32)main, (void **)&p) && p) {
-			memset(e, 0, sizeof *e);
-			str_cpy(e->cls, sizeof e->cls, TMrInstance_GetInstanceName(p));
-			entry_names(e);
-			e->family = fam->classes;   /* (every variation, even a class listed in another family first) */
-			if (entry_resolve(e)) g_count = 1;
-		}
-		log_msg("char menu: One Character: %s alone in the F2 menu", fam->label);
+		for (int c = 0; c < g_set.nchar && g_count < MAX_ROSTER; c++)
+			if (moveset_entry(c, &g_roster[g_count])) g_count++;
+		log_msg("char menu: One Moveset: %d characters in the F2 menu", g_count);
 	}
 	for (int i = 0; i < g_count; i++)
 		if (g_roster[i].nvar > 1) log_msg("char menu: %s has %d variations", g_roster[i].cls, g_roster[i].nvar);
@@ -770,12 +1060,8 @@ static void roster_resolve(void)
 				g_choice_var = v;
 			}
 		}
-	/* One Character, the choice not one of its variations: its main one (the name stays the
-	 * player's own pick, found again when the match is over) */
-	if (g_family_applied >= 0 && g_choice < 0 && g_count) {
-		g_choice = 0;
-		g_choice_var = g_roster[0].var;
-	}
+	/* One Moveset, nothing picked in this match: no choice, so players.c gives the random pick */
+	if (g_moveset_applied && !g_moveset_chosen) g_choice = -1;
 	log_msg("char menu: %d characters in the F2 menu", g_count);
 }
 
@@ -1240,9 +1526,9 @@ static int choice_kept(void)
 
 u32 char_menu_record_word(void)
 {
-	/* One Character began or ended (a match's start or end): the roster follows at once, so the
-	 * records carry one of its variations (players.c holds them to it anyway) */
-	if (g_resolved && g_family_applied != players_one_family()) {
+	/* One Moveset began or ended (a match's start or end): the roster follows at once, so the
+	 * records carry no choice from before it (players.c gives the random pick for that anyway) */
+	if (g_resolved && g_moveset_applied != players_one_moveset()) {
 		char_menu_level0_changed();
 		roster_resolve();
 	}
@@ -1273,6 +1559,7 @@ static void close_menu(void)
 }
 
 static void roster_ready(void);
+static int shown_choice(int *var);
 
 static void open_menu(void)
 {
@@ -1280,8 +1567,9 @@ static void open_menu(void)
 	if (!g_count) return;
 	g_open = 1;
 	g_level = ONrLevel_GetCurrent();
-	g_sel = g_choice >= 0 ? g_choice : 0;
-	if (g_choice >= 0) g_roster[g_choice].var = g_choice_var;
+	int cur_var, cur = shown_choice(&cur_var);
+	g_sel = cur >= 0 ? cur : 0;
+	if (cur >= 0) g_roster[cur].var = cur_var;
 	g_saved_input = LIrMode_GetGameInput();
 	LIrMode_SetGameInput(0);
 	g_mouse_moved = 0;
@@ -1315,9 +1603,30 @@ static void choose(int i)
 	if (i < 0 || i >= g_count) return;
 	g_choice = i;
 	g_choice_var = g_roster[i].var;
+	if (g_moveset_applied) g_moveset_chosen = 1;
 	name = TMrInstance_GetInstanceName(g_roster[i].voncc[g_choice_var]);
 	str_cpy(g_choice_name, sizeof g_choice_name, name ? name : "");
 	log_msg("char menu: chose %s", g_choice_name);
+}
+
+/* One Moveset with nothing picked in the match: the roster entry and variation of this PC's
+ * random pick (what players.c makes of no choice); else the choice */
+static int shown_choice(int *var)
+{
+	NetHud h;
+	int number;
+
+	*var = g_choice_var;
+	if (!g_moveset_applied || g_choice >= 0) return g_choice;
+	net_hud(&h);
+	if ((number = char_menu_moveset_pick(h.local_player)) < 0) return -1;
+	for (int i = 0; i < g_count; i++)
+		for (int v = 0; v < g_roster[i].nvar; v++)
+			if ((int)g_roster[i].vnumber[v] == number) {
+				*var = v;
+				return i;
+			}
+	return -1;
 }
 
 static int inside(int x, int y, int w, int h) { return g_mx >= x && g_mx < x + w && g_my >= y && g_my < y + h; }
@@ -1680,7 +1989,8 @@ void char_menu_draw(int width, int height)
 	net_hud(&h);
 	int now = players_can_change(h.state == NETHUD_OFF ? 0 : h.local_char);
 	char chosen[96];
-	if (g_choice >= 0) label(chosen, g_choice, g_choice_var);
+	int cur_var, cur = shown_choice(&cur_var);   /* (One Moveset: the random pick until one is made) */
+	if (cur >= 0) label(chosen, cur, cur_var);
 	else str_cpy(chosen, sizeof chosen, "the map's character");
 	fmt(line, now ? "Playing as: %s" : "Next respawn: %s", chosen);
 	mp_hud_text(line, width / 2, choice_y, MP_CENTER, GREEN);
@@ -1709,10 +2019,10 @@ void char_menu_draw(int width, int height)
 			rect(i == g_sel ? g_hilite : g_cell, e->x, e->y, e->w, e->h, i == g_sel ? 150 : 200);
 			u8 *pic = portrait(i, &budget);
 			if (pic) rect(pic, e->x, e->y, tw, tw, 255);
-			if (i == g_choice) frame_rect(g_green, e->x, e->y, e->w, e->h, 2, 255);
+			if (i == cur) frame_rect(g_green, e->x, e->y, e->w, e->h, 2, 255);
 			/* in the plain font, which is narrower; it may reach into the gaps beside */
 			fit(e->label, tw + gap - 2, line, sizeof line, 1);
-			mp_hud_text_plain(line, e->x + tw / 2, e->y + tw + pad, MP_CENTER, i == g_choice ? GREEN : i == g_sel ? YELLOW : WHITE);
+			mp_hud_text_plain(line, e->x + tw / 2, e->y + tw + pad, MP_CENTER, i == cur ? GREEN : i == g_sel ? YELLOW : WHITE);
 			if (i == g_sel && e->nvar > 1) {   /* < > over the portrait's sides */
 				g_arrow_w = tw / 6 > lh ? tw / 6 : lh;
 				g_arrow_h = 2 * lh;
@@ -1745,7 +2055,7 @@ void char_menu_draw(int width, int height)
 	rect(g_cell, g_pan_x, g_pan_y, g_pan_w, g_pan_h, 200);
 	if (g_sel < g_count) {
 		Entry *e = &g_roster[g_sel];
-		int picked = g_sel == g_choice && e->var == g_choice_var;
+		int picked = g_sel == cur && e->var == cur_var;
 		const char *cls = TMrInstance_GetInstanceName(e->voncc[e->var]);
 		u8 *pic = preview(g_sel);
 		g_pic_x = g_pan_x + (g_pan_w - g_pic_w) / 2;
@@ -1786,7 +2096,7 @@ void char_menu_rules_changed(void)
 static void roster_ready(void)
 {
 	if (g_resolved && (g_rules_applied != net_char_rules() || g_flags_applied != flags_now() ||
-	                   g_family_applied != players_one_family())) char_menu_level0_changed();
+	                   g_moveset_applied != players_one_moveset())) char_menu_level0_changed();
 	if (!g_resolved) roster_resolve();
 }
 

@@ -865,20 +865,7 @@ Animation sets: doctor → comguy → strikercore.
 
 ## Female Scientist
 
-Animation sets: konokocore.
-
-| Input | Move | Damage |
-|---|---|---|
-| Back, then forward + kick | Willow Kick | 10 |
-| Left or right, then forward + kick | Twister Kick | 20 |
-| Facing an opponent, up close: forward + punch |  | — |
-| Facing an opponent, up close: forward + kick |  | — |
-| Behind an opponent: forward + punch |  | — |
-| Dash (double-tap forward), then crouch | Slide | — |
-| On the ground: punch |  | 10 |
-| On the ground: kick |  | 10 |
-| On the ground: back + kick |  | 10 |
-| Action (taunt) |  | — |
+Same animation sets as Female Civilian (gen_f → konoko → konokolev1 → konokocore), so the same moves as listed there.
 
 ## Civilian
 

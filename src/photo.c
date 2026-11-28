@@ -434,12 +434,12 @@ int photo_hides_hud(void) { return g_on && !g_showHud; }
 
 static void ONI_FC crosshair(void)
 {
-	if (!photo_hides_hud()) ONrCrosshair_Display();
+	if (!photo_hides_hud() && !screenshot_hides_ui()) ONrCrosshair_Display();
 }
 
 static void ONI_FC laser_sight(u8 *c)
 {
-	if (!photo_hides_hud()) ONrLaserSight_Display(c);
+	if (!photo_hides_hud() && !screenshot_hides_ui()) ONrLaserSight_Display(c);
 }
 
 static void ONI_FC console_lines(void)
@@ -452,8 +452,10 @@ static void ONI_FC cinematics(void)
 	if (!photo_hides_hud()) ONrCinematic_Draw();
 }
 
+/* (also where screenshot.c reads an Alt shot's frame: the 2D pass begins here) */
 static void ONI_FC letterbox(void *box)
 {
+	screenshot_clean_point();
 	if (!g_on) ONrLetterBox_Display(box);
 }
 

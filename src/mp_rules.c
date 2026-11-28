@@ -683,6 +683,39 @@ static void daodan_level(void)
 	        g_ndaodan, shields, women + men, women, men, nset[1], nset[0]);
 }
 
+/* The Female Scientist moves as the Female Civilian on multiplayer maps. Its classes (bdfem_1..4)
+ * have konokocore_animations (ONCC +0xc80, the TRAC) alone: the base every woman's moves build on,
+ * without the sets Konoko, the Female Cop and the Female Civilian add (gen_f_animations: konoko,
+ * konokolev1, konokocore, and 7 sitting animations of its own). The engine looks a character's
+ * animations up in its class's collection each time (OniFoxed Oni_Character.c,
+ * characterClass->animations), so the pointer is set at every level's spawns, before any
+ * character is made and the same on every PC: gen_f's on a multiplayer map, konokocore's on the
+ * others. A class a mod gives another collection is left alone. */
+#define ONCC_ANIMATIONS(c)      (*(u8 **)((c) + 0xc80))
+#define TAG_TRAC                0x54524143
+static void female_scientist_level(void)
+{
+	u8 *core = 0, *civ = 0, *want;
+	u32 n, changed = 0;
+
+	if (TMrInstance_GetDataPtr(TAG_TRAC, "konokocore_animations", &core) || !core ||
+	    TMrInstance_GetDataPtr(TAG_TRAC, "gen_f_animations", &civ) || !civ) return;
+	want = multiplayer_map() ? civ : core;
+	n = TMrInstance_GetTagCount(TAG_ONCC);
+	for (u32 k = 0; k < n; k++) {
+		u8 *p = 0;
+		const char *name;
+		if (TMrInstance_GetDataPtr_ByNumber(TAG_ONCC, k, (void **)&p) || !p || !(name = TMrInstance_GetInstanceName(p)) ||
+		    !str_ieq_n(name, "bdfem", 5) || (ONCC_ANIMATIONS(p) != core && ONCC_ANIMATIONS(p) != civ) || ONCC_ANIMATIONS(p) == want)
+			continue;
+		ONCC_ANIMATIONS(p) = want;
+		changed++;
+	}
+	if (changed)
+		log_msg("mp rules: %u Female Scientist classes move as %s", changed,
+		        want == civ ? "the Female Civilian (multiplayer map)" : "stock (konokocore)");
+}
+
 void mp_rules_level(void)
 {
 	static u8 *oncc;
@@ -694,6 +727,8 @@ void mp_rules_level(void)
 		g_always_taunt = g_taunt_kept = multiplayer_map() != 0;
 	}
 	mp_rules_owners_reset();   /* a new level's particles start their references over */
+	char_menu_moveset_level();   /* (found when next asked: after this level's class fixes below) */
+	female_scientist_level();
 	daodan_level();
 	mutators_level();
 	if (TMrInstance_GetDataPtr(TAG_ONCC, "ninjabot", &p) || !p) return;
