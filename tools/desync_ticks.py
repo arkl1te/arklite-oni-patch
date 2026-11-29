@@ -24,11 +24,15 @@ RENDER |= {CHR_SIZE + 0x1CA8 + 16 * i + 4 for i in range(16)}
 # particle, +0xc body part): the animation's particles at active +0x1ca8, its TRtParticle list
 # at +0x1da8, the super particles at +0x1db0. A Windows joiner's heap reached 0x3e000000, where
 # addresses look like floats (0.2), so the pointer test below can't tell them apart.
-RENDER |= {CHR_SIZE + 0x1CA8 + 16 * i + 8 for i in range(16)} | {CHR_SIZE + 0x1DA8}
+RENDER |= {CHR_SIZE + 0x1CA8 + 16 * i + k for i in range(16) for k in (0, 8)} | {CHR_SIZE + 0x1DA8}
 RENDER |= {CHR_SIZE + 0x1DB0 + 16 * i + k for i in range(16) for k in (4, 8)}
 # active +0x4 is a pointer too: a Windows joiner's 0x48e20068 against the host's 0x0edbfd08 (2026-11-28, v0.6.0) is
 # past the pointer test's range, and the tool stopped there at the window's first tick instead of the real difference
 RENDER |= {CHR_SIZE + 0x4}
+# active +0x18c (lastParticleDamageRef) is a particle reference: block, slot, class and salt in that PC's own particle
+# pool, which decorative particles fill differently on each PC. Unhashed; it differed for 250 ticks before a real
+# desync (2026-11-29, v0.6.0) and the tool stopped there
+RENDER |= {CHR_SIZE + 0x18C}
 MASKS = {4: ~0x4000 & 0xFFFFFFFF, 0x1604: 0xFF, 0x161C: 0xFF}
 # the stun counters (active +0x1c94 dizzy/block, +0x1c98 stagger/staggerStun, u16 each) are never pointers:
 # staggerStun 0x0023 against 0 (0x00230000 / 0) passed the pointer test and hid a desync's cause (2026-11-26)

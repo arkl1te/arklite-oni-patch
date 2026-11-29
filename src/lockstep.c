@@ -726,8 +726,8 @@ static void visited_install(void)
  * the other, and the player ended up a little elsewhere (the out-of-syncs where only one
  * player's position was off, by a few float steps up to 0.4 units). The four tests (wall
  * contacts for characters 0x4ebf81, for objects 0x43b9ef, and the other two collision paths
- * 0x443c3b, 0x49ed15) leave Jello out. Level data never keeps Jello: the camera's clear takes it
- * off any quad it drew. Found with two bot-played instances (net.c's tick-by-tick dump and a
+ * 0x443c3b, 0x49ed15) leave Jello out. The camera's clear takes it only off quads a frame drew:
+ * see the next section. Found with two bot-played instances (net.c's tick-by-tick dump and a
  * temporary log of each move step's contacts before Oni's filter 0x43a9a0). */
 static void two_sided_install(void)
 {
@@ -745,6 +745,69 @@ static void two_sided_install(void)
 		}
 	for (u32 i = 0; i < n; i++) patch_byte(sites[i].at + sites[i].len, 0xa0, 0x80);
 	log_msg("collision: walls the camera shows see-through aren't two-sided (same walls on every PC)");
+}
+
+/* ---- The camera's see-through marks in network games ---------------------------------- *
+ * "Level data never keeps Jello" above wasn't so. The camera update (0x4d5ca0, OniFoxed
+ * CArUpdate_Internal) first clears the marks the last drawn frame drew (M3rGeom_Clear_Jello:
+ * only quads that frame drew as see-through) and then marks the quads between it and its
+ * character again (CAiTrackJello, while cm_jello's byte 0x54d64c is on). It runs after every
+ * tick (0x4fb141) as well as once a frame (0x4fb170), so the marks of a tick no frame drew
+ * after stayed on, and the next tick's game read them: whenever a PC runs more than one tick a
+ * frame (a slow frame, a joiner catching up, a recording played fast). The game reads Jello in
+ * more places than the four tests above: a character's ground test (OniFoxed
+ * FindGroundCollision: a two-sided quad behind the character's feet is floor only while
+ * marked), objects' collision (skips marked quads), weapon auto-aim's line of sight and AI
+ * movement. Seen 2026-11-29 (710bddc, Condemned): the host's recording of a match whose two PCs
+ * agreed on all 300 hashes came apart at tick 10500 when played fast (on Wine and on Windows):
+ * one tick after a player's respawn, his ground test found floor quad 0x2bdd on the players' PCs
+ * and at the game's speed, none when played fast (he fell); with every mark cleared before each
+ * tick it played to the end, 300 hashes equal. Three of the night's 20 Condemned recordings came
+ * apart that way; with this, none of the night's 46 recordings does.
+ * In network games (and their playback) no tick sees a mark: every mark comes off before each of
+ * Oni's updates (lockstep_jello_clear: once a frame from update_hook, and in net.c run_update,
+ * since a joiner catching up and a playback run several updates a frame, each ending with the
+ * frame's camera call), and the camera's per-tick call runs with the marking off (net.c
+ * camera_update, lockstep_jello_tick). Clearing once a frame wasn't enough: in a hidden test of
+ * four players (2026-11-29) each joiner's ticks saw marks while it caught up with the warm-up,
+ * 307 to 706 of them. The frame's own call still marks, after the ticks, for the drawing: the
+ * see-through walls look as they did. Single player is as stock. */
+#define CAgJello                (*(volatile u8 *)0x54d64c)   /* cm_jello (0x4d5b30); CAiTrackJello reads it at 0x4d6b5f */
+static int g_jello_ok;
+
+static void jello_install(void)
+{
+	static const u8 set[] = { 0x88, 0x0d, 0x4c, 0xd6, 0x54, 0x00 }, read[] = { 0xa0, 0x4c, 0xd6, 0x54, 0x00 };
+	if (!code_matches(0x4d5b3c, set, sizeof set) || !code_matches(0x4d6b5f, read, sizeof read)) {
+		log_msg("camera marks: cm_jello's byte isn't at 0x54d64c, left alone (in network games ticks can see each PC's see-through walls)");
+		return;
+	}
+	g_jello_ok = 1;
+	log_msg("camera marks: in network games no tick sees the walls a PC's camera shows see-through");
+}
+
+/* Every quad's Jello mark off: the level's quads (environment [[gs+0x150]+0x40] +0xc, count +0x14,
+ * 0x38-byte entries from +0x18, flags +0x30) */
+void lockstep_jello_clear(void)
+{
+	u8 *gs = ONgGameState, *level, *env, *quads;
+	if (!g_jello_ok || !gs || !(level = *(u8 **)(gs + 0x150)) || !(env = *(u8 **)(level + 0x40)) || !(quads = *(u8 **)(env + 0xc)))
+		return;
+	for (u32 i = 0, n = *(u32 *)(quads + 0x14); i < n; i++) *(u32 *)(quads + 0x18 + i * 0x38 + 0x30) &= ~0x20u;
+}
+
+/* net.c camera_update, around the camera's per-tick call in a network game: on 1 turns the marking off
+ * and returns what it was (0x100 if left alone), on 0 puts back what was */
+u32 lockstep_jello_tick(int on, u32 was)
+{
+	if (!g_jello_ok) return 0x100;
+	if (on) {
+		was = CAgJello;
+		CAgJello = 0;
+		return was;
+	}
+	if (was != 0x100) CAgJello = (u8)was;
+	return 0;
 }
 
 /* ---- Collision query log ---------------------------------------------------------------- *
@@ -2514,7 +2577,10 @@ static u32 ONI_FC update_hook(u32 count, void *actions, u32 *ticks_run)
 	char_menu_tag(count, actions);   /* this PC's F2 choice, in every record (a replay uses its own) */
 	if (photo_update(count, actions, ticks_run, &err)) return err;   /* single player only */
 	ai_rules(net_active());   /* "AIs in network games" */
-	if (net_active()) return net_update(count, actions, ticks_run);
+	if (net_active()) {
+		lockstep_jello_clear();   /* ("The camera's see-through marks in network games") */
+		return net_update(count, actions, ticks_run);
+	}
 	if (g_mode != MODE_OFF) {
 		if (g_session == SESSION_RUN && (level != g_level || GS_TICK(gs) < g_last_tick))
 			session_end(level != g_level ? "level left" : "level restarted");
@@ -2630,6 +2696,7 @@ void lockstep_install(void)
 	channel_unlock_install();
 	visited_install();
 	two_sided_install();
+	jello_install();
 	frame_state_install();
 	col_install();
 	glass_install();

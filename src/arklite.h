@@ -1040,6 +1040,8 @@ void live_menu_close(void);    /* end every live dialog (as Esc does), before a 
 /* WMrDialog_ModalBegin for every dialog (lockstep.c wraps the calls): in a multiplayer game a
  * dialog outside a tick runs with the game going on behind it, one inside a tick isn't shown */
 int  lockstep_in_tick(void);   /* lockstep.c: inside a tick, on its thread */
+void lockstep_jello_clear(void);           /* lockstep.c: every see-through mark off, before an update of a network game */
+u32  lockstep_jello_tick(int on, u32 was);   /* lockstep.c: the camera's see-through marks off around a tick's camera call */
 int  lockstep_recording(void); /* lockstep.c: ARKLITE_RECORD or ARKLITE_REPLAY is on */
 u16  live_menu_modal(u32 id, WMtWindow *parent, WMtDialogProc proc, u32 param, u32 *result, int in_tick);
 

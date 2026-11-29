@@ -8108,6 +8108,7 @@ static u32 run_update(u32 n, u32 *ticks_run)
 	GS_SERVER_TIME(gs) = GS_TICK(gs) + n;
 	GS_SYNC_BEHIND(gs) = 0;
 	ONgInvertLook = 0;
+	lockstep_jello_clear();   /* (the update before in this frame ended with the camera's marks: lockstep.c) */
 	err = ONrGameState_Update(n, g_frames[0], &ran);
 	ONgInvertLook = invert;
 	if (ticks_run) *ticks_run = ran;
@@ -9832,6 +9833,12 @@ static void ONI_FC camera_update(u32 ticks, u32 edx, u32 arg)
 		if (g_cam_held && CAM_TARGET(cam)) ONrCamera_EnterFollow();
 	}
 	g_cam_held = 0;
+	if (ticks && g_mode != NET_OFF) {   /* a tick's call: no see-through marks for the ticks to read (lockstep.c) */
+		u32 was = lockstep_jello_tick(1, 0);
+		ONrCamera_Update(ticks, edx, arg);
+		lockstep_jello_tick(0, was);
+		return;
+	}
 	ONrCamera_Update(ticks, edx, arg);
 }
 
