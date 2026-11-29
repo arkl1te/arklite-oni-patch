@@ -130,6 +130,7 @@ static volatile int g_busy;      /* a shot is being written (one at a time) */
 static volatile int g_done;      /* written: play the sound */
 static char g_to[MAX_PATH];      /* screenshot_request_to: the next shot's name (without .png), "" for the usual */
 static char g_to_written[MAX_PATH];   /* that shot, written (screenshot_written) */
+static volatile int g_to_quiet;  /* screenshot_request_quiet: that shot plays no sound and logs nothing */
 static volatile int g_to_ready;
 static int g_gl_state;           /* 0 not looked up, 1 ok, 2 missing */
 
@@ -410,8 +411,10 @@ static u32 WINAPI write_thread(void *unused)
 		return 0;
 	}
 	char to[MAX_PATH];
+	int quiet = g_to_quiet;   /* (bug.c's chat-opening frame: no sound, no log line) */
 	str_cpy(to, sizeof to, g_to);
 	g_to[0] = 0;
+	g_to_quiet = 0;
 	int format = to[0] ? SHOT_PNG : s->format;   /* (a /bug report's shot: always a PNG) */
 	if (to[0]) fmt(path, "%s.png", to);
 	else shot_name(path, g_formatExt[format]);
@@ -426,7 +429,8 @@ static u32 WINAPI write_thread(void *unused)
 		ok = save_bmp(s, path);
 	}
 	if (!GetFullPathNameA(path, sizeof full, full, 0)) str_cpy(full, sizeof full, path);
-	if (ok && s->w != w0) log_msg("screenshot: %dx%d (%dx%d, gs_screen_shot_reduce %d)%s saved to %s%s (%s)", s->w, s->h,
+	if (quiet && ok) ;
+	else if (ok && s->w != w0) log_msg("screenshot: %dx%d (%dx%d, gs_screen_shot_reduce %d)%s saved to %s%s (%s)", s->w, s->h,
 	                              w0, h0, s->reduce, s->clean ? " without the UI" : "", full, s->key ? " by the screenshot key" : "", s->camera);
 	else if (ok) log_msg("screenshot: %dx%d%s saved to %s%s (%s)", s->w, s->h, s->clean ? " without the UI" : "", full,
 	                     s->key ? " by the screenshot key" : "", s->camera);
@@ -434,7 +438,7 @@ static u32 WINAPI write_thread(void *unused)
 
 	VirtualFree(s->pixels, 0, 0x8000 /* MEM_RELEASE */);
 	s->pixels = 0;
-	if (ok) g_done = 1;
+	if (ok && !quiet) g_done = 1;
 	if (to[0]) {   /* screenshot_request_to's: its file, for screenshot_written */
 		str_cpy(g_to_written, sizeof g_to_written, ok ? path : "");
 		g_to_ready = 1;
@@ -642,7 +646,15 @@ void screenshot_request_to(const char *stem)
 {
 	str_cpy(g_to, sizeof g_to, stem);
 	g_to_ready = 0;
+	g_to_quiet = 0;
 	request(0, 0, 0);
+}
+
+/* ...without the sound and the log line (bug.c: the frame at every chat opening) */
+void screenshot_request_quiet(const char *stem)
+{
+	screenshot_request_to(stem);
+	g_to_quiet = 1;
 }
 
 /* that shot is written: 1 once, with its path in out ("" if it couldn't be written) */

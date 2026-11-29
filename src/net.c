@@ -61,9 +61,12 @@
  * one waits for the reload), and it catches up there. With no place free it keeps its own, a
  * player leaving and catching up in it again. Each move has a number (HELLO.move): the host does or
  * refuses it once and ignores older HELLOs (UDP reorders), and LOBBY.move_done tells the PC it's settled.
- * Rollback only (a host with input delay refuses spectators: NETBAD_SPECTATE). Not as host-made
+ * A player who finds no player's place free gets a spectator's (the server filled up during its
+ * map or level0 download; /join puts it in "The queue to play"). Rollback only (a host with input delay refuses
+ * spectators: NETBAD_SPECTATE, and a full one players: NETBAD_FULL). Not as host-made
  * players in the session: their streams would share MAX_SEND with the real players' (send_inputs).
- * A spectator half the ring behind the host catches up again (rolling_frame).
+ * A spectator behind the host runs through the inputs it has, up to 6 ticks a frame; one past what the
+ * host still sends (SPECT_BEHIND_MAX) catches up again (rolling_frame).
  *
  * The old way, without rollback or after a failed replay, or after a match's end: someone who
  * comes waits in its own lobby (Link.waiting: the host knows it, but it's not in this session and
@@ -172,11 +175,12 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           32   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+#define PROTO           33   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
                                  28: and a sequence number with the receiver's counts ("Lost input packets");
                                  29: their inputs as changes ("Inputs as changes"); 30: packed ("Compact input packets");
                                  31: the Short Grabs mutator (NET_MUT_SHORT_GRABS); 32: One Moveset, the Female
-                                 Scientist's moves on multiplayer maps, and the server info's version (PktInfo) */
+                                 Scientist's moves on multiplayer maps, and the server info's version (PktInfo);
+                                 33: the queue to play (PktStatus.queue, "The queue to play") */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -204,6 +208,8 @@ typedef unsigned long long u64;
 #define HIST_RETRY_MS   200          /* asked again from the first tick not here */
 #define CATCHUP_US      25000        /* a catching-up frame runs ticks this long, then draws */
 #define LIVE_GAP        60           /* caught up: within this many ticks of the host's inputs */
+#define SPECT_BEHIND    12           /* a spectator this many ticks behind the host runs through them (rolling_frame) */
+#define SPECT_BEHIND_MAX (RING - 64) /* ...and past this catches up again: the host sends RING - 8 back at most */
 #define JOIN_GAP        20           /* comes in: its inputs and its acknowledgements this near the host's ticks */
 #define JOIN_STEADY     30           /* ...for this many of the host's ticks in a row, after this many live ticks of its own */
 #define JOIN_QUIET_MS   150          /* ...and nothing from it for longer than this (a PC that hitched isn't near) */
@@ -398,6 +404,10 @@ typedef struct {
 typedef struct {
 	PktHead h;
 	u8 status[NPL];
+	u8 queue[NPL];         /* host: each spectator's place in the queue to play, from 1 (0: not in it; "The queue to play") */
+	u8 queue_want;         /* joiner: its spectator wants a player's place (it's in the queue) */
+	u8 queue_open;         /* host: a player's place can be taken now (the queue's first asks only then) */
+	u8 pad[2];
 } PktStatus;
 /* Chat (chat.c): only shown, never game state. Each link (host and one joiner) numbers its
  * messages in a stream (random per link); the receiver shows them in order and acknowledges the
@@ -551,6 +561,9 @@ typedef struct {
 	u32 last_lobby, last_end;
 	u32 last_names, names_at;   /* host: g_names_serial last sent, and when */
 	u8 status_sent[NPL];        /* host: the statuses last sent it (send_status), and when */
+	u8 queue_sent[NPL];         /* host: the queue it was last sent (send_status) */
+	u8 open_sent;               /* host: and whether a player's place could be taken (place_open) */
+	u32 queued;                 /* host: a spectator in the queue to play: its ticket, the lowest first (0: not in it) */
 	u32 status_at;
 	struct { u32 tick, hash, gen; } theirs[HASH_SLOTS];   /* (gen: the resyncs it had made, "Resync") */
 	u32 checked[HASH_SLOTS];          /* the tick each slot was last compared at */
@@ -607,8 +620,27 @@ static u32 g_sync_skip_at, g_sync_skipped;
 #define ONgSoundOn      (*(u8 *)0x5eb757)           /* SS2 "a sound driver is there": every sound call checks it */
 static u32 g_verified;                 /* ticks < this ran with every player's real inputs */
 static int g_rb_started;               /* the engine is on for this match */
+static int g_rb_off;                   /* it had no memory this session: not tried again every frame (2026-11-28) */
 static u8  g_sound_on;                 /* ONgSoundOn as the game had it */
 static u32 g_rollbacks, g_resim_ticks, g_rb_failed, g_rb_deepest, g_rb_frames;
+/* ("What a rollback changed on screen") */
+enum { SEEN_DEATH_LATE, SEEN_DEATH_BACK, SEEN_SHOTS_LATE, SEEN_SHOTS_BACK, SEEN_JAM_LATE, SEEN_JAM_BACK, SEEN_JUMP, SEEN_KINDS };
+static const char *const g_seen_name[SEEN_KINDS] = { "deaths late", "deaths taken back", "shots at once", "shots taken back",
+                                                    "jams late", "jams taken back", "jumps" };
+static u32 g_seen[SEEN_KINDS], g_seen_30[SEEN_KINDS], g_seen_lines;
+#define SEEN_JUMP_UNITS  8.0f   /* units: a player put this far from where the first run had them */
+#define SEEN_SHOTS_MAX   12     /* rounds: more is a reload or a pickup, not shots */
+#define SEEN_LINES_MAX   300
+typedef struct { u8 *c, *w; int health, ammo, jammed; float pos[3]; } Seen;
+
+/* "deaths late 2, shots at once 5, ...": the kinds counted in c, or "" */
+static void seen_text(const u32 *c, char *out, u32 size)
+{
+	out[0] = 0;
+	for (int k = 0; k < SEEN_KINDS; k++)
+		if (c[k] && str_len(out) + 40 < size) fmt(out + str_len(out), "%s%s %u", out[0] ? ", " : "", g_seen_name[k], c[k]);
+}
+
 static u32 g_rb_us_sum, g_rb_us_max, g_rb_restore_us_max, g_rb_timed;   /* rollback cost since the last 30 s log line */
 /* Since the last 30 s log line (the netcode's measurements): the frames that waited, by the player whose
  * input held them; the rollbacks by the player whose input was guessed wrong, and what differed first
@@ -666,6 +698,11 @@ static int g_move_pending;             /* joiner: the move's ask goes out and th
 static int g_hello_lobby;              /* joiner: send_hello says phase 0 (the move's ask, before its reload) */
 static u32 g_move_seq;                 /* joiner: its moves so far (HELLO.move), from a random start each Oni */
 static u32 g_spect_names;              /* joiner: the spectators' places the host's PKT_NAMES names (bits PLS..) */
+static int g_queue_want;               /* joiner: its spectator is in the queue to play (/join on a full roster) */
+static int g_queue_pos, g_queue_len;   /* joiner: its place in the queue (0: not known yet), and the queue's length */
+static int g_queue_open;               /* joiner: the host says a player's place can be taken now */
+static u32 g_queue_tried;              /* joiner: when the queue's first last asked for a player's place */
+static u32 g_queue_ticket;             /* host: the queue's tickets so far */
 static u32 g_live_from;                /* joiner, joining 2: the tick it went over to the host's live inputs */
 static u32 g_cu_start_tick, g_cu_start_hash;   /* joiner: the host's level start */
 static u32 g_cu_failed;                /* joiner: the session whose replay came out differently */
@@ -1678,6 +1715,11 @@ static void hist_received(const PktHist *p, u32 n)
 
 	if (g_state != S_CATCHUP || p->session != g_go_taken || !g_hist_ok) return;
 	if (p->nhash > 6 || p->bytes > HIST_PKT_BYTES || sizeof *p + p->nhash * 8 + p->bytes > n) return;
+	/* the host is there: while catching up these are all it sends. Without this a catch-up had 10 s
+	 * (LOST_MS) in all, and one that needed more went back to its lobby every time (2026-11-28, test
+	 * build 710bddc: a spectator tried 10 times to catch up with a match 24000 ticks long, about 13 s
+	 * of replay on its PC, and came in only when the match ended) */
+	g_link[0].last_recv = GetTickCount();
 	for (u32 i = 0; i < p->nhash; i++)
 		if (hashes[i * 2] < g_hist_cap) g_hist_hash[hashes[i * 2] / HASH_EVERY] = hashes[i * 2 + 1];
 	if (p->count && p->first < g_hist_cap && !hist_decode(p->first, p->count, (const u8 *)(hashes + p->nhash * 2), p->bytes))
@@ -2600,22 +2642,96 @@ static void send_names(u32 now)
 	}
 }
 
+/* ---- The queue to play ------------------------------------------------------------------- *
+ * A spectator's /join with every player's place taken, or with others waiting already, puts it in
+ * the queue (protocol 33): its PC says so in its PKT_STATUS (queue_want), the host gives it the
+ * next ticket (Link.queued) and every PKT_STATUS tells each spectator its place in the queue. The
+ * first one asks for a player's place itself once one is free (queue_frame: /join's move); the
+ * host lets no one else have one meanwhile, a spectator's /join (switch_place) or someone new
+ * (host_hello: a spectator's place for them instead). /spectate leaves the queue; so does leaving
+ * the server. */
+
+/* host: spectator l's place in the queue, from 1 (0: not in it) */
+static int queue_pos(int l)
+{
+	int n = 1;
+	if (l < PLS || l >= NPL || !g_link[l].used || !g_link[l].queued) return 0;
+	for (int q = PLS; q < NPL; q++) n += g_link[q].used && g_link[q].queued && g_link[q].queued < g_link[l].queued;
+	return n;
+}
+
+/* host: the spectators in the queue */
+static int queue_len(void)
+{
+	int n = 0;
+	for (int q = PLS; q < NPL; q++) n += g_link[q].used && g_link[q].queued;
+	return n;
+}
+
+/* host: a player's place can be taken now, as switch_place would give it (free_place's test, nothing taken):
+ * in the lobby a free one, in a running session one never used or a gone player's; none between them */
+static int place_open(void)
+{
+	u32 cap = capacity();
+	if (places_taken() >= cap) return 0;
+	if (g_state == S_LOBBY || g_state == S_IDLE) return 1;
+	if (g_state != S_RUN) return 0;
+	for (int l = 1; l < (int)cap; l++)
+		if (!g_link[l].used || (gone(l) && !g_link[l].rejoin)) return 1;
+	return 0;
+}
+
+/* host: what link l's PKT_STATUS says: its spectator wants a player's place, or no longer */
+static void queue_set(int l, int want)
+{
+	if (!spect_place(l) || !g_link[l].used || (want != 0) == (g_link[l].queued != 0)) return;
+	if (want) {
+		g_queue_ticket = g_queue_ticket + 1 ? g_queue_ticket + 1 : 1;   /* (never 0: "not in it") */
+		g_link[l].queued = g_queue_ticket;
+	} else {
+		g_link[l].queued = 0;
+	}
+	log_msg("net: %s (place %d) %s the queue to play (%d in it)", mp_name(l), l + 1, want ? "is in" : "left", queue_len());
+}
+
+/* joiner: the host's PKT_STATUS: the queue as it stands */
+static void queue_heard(const u8 *queue, int open)
+{
+	g_queue_open = open;
+	int pos = g_slot >= 0 && g_slot < NPL ? queue[g_slot] : 0, len = 0;
+	for (int q = 0; q < NPL; q++) len = queue[q] > len ? queue[q] : len;
+	g_queue_len = len;
+	if (!g_queue_want || !spect_place(g_slot)) {
+		g_queue_pos = 0;
+		return;
+	}
+	if (pos && pos != g_queue_pos) {
+		char t[CHAT_MAX];
+		fmt(t, "In the queue to play: %d of %d. /spectate leaves it.", pos, len);
+		chat_server(t);
+		log_msg("net: in the queue to play: %d of %d", pos, len);
+	}
+	g_queue_pos = pos;
+}
+
 /* Statuses (status_icon.c): a joiner sends its own player's to the host, the host every player's
- * to every joiner; at once on a change, else every STATUS_MS (a lost one is put right then) */
+ * to every joiner; at once on a change, else every STATUS_MS (a lost one is put right then). With
+ * them the queue to play (above) */
 #define STATUS_MS 500
 static void send_status(u32 now)
 {
 	static int sent = -1;
 	static u32 sent_at;
 	PktStatus p;
-	u8 all[NPL];
+	u8 all[NPL], queue[NPL];
 
 	if (g_mode == NET_JOIN) {
-		int s = status_local();
+		int s = status_local() | (g_queue_want ? 0x100 : 0);
 		if (!g_link[0].used || g_slot < 0 || g_slot >= NPL || (s == sent && now - sent_at < STATUS_MS)) return;
 		memset(&p, 0, sizeof p);
 		head(&p.h, PKT_STATUS);
 		p.status[g_slot] = (u8)s;
+		p.queue_want = g_queue_want != 0;
 		send_to_host(&p, sizeof p);
 		sent = s;
 		sent_at = now;
@@ -2623,16 +2739,22 @@ static void send_status(u32 now)
 	}
 	all[0] = (u8)(g_dedicated ? STATUS_NONE : status_local());
 	for (int q = 1; q < NPL; q++) all[q] = (u8)(g_link[q].used ? status_of(q) : STATUS_NONE);
+	for (int q = 0; q < NPL; q++) queue[q] = (u8)queue_pos(q);
+	u8 open = (u8)place_open();
 	for (int l = 1; l < NPL; l++) {
 		Link *k = &g_link[l];
-		int same = 1;
-		for (int q = 0; q < NPL; q++) same &= all[q] == k->status_sent[q];
+		int same = open == k->open_sent;
+		for (int q = 0; q < NPL; q++) same &= all[q] == k->status_sent[q] && queue[q] == k->queue_sent[q];
 		if (!live(l) || (same && now - k->status_at < STATUS_MS)) continue;
 		memset(&p, 0, sizeof p);
 		head(&p.h, PKT_STATUS);
 		memcpy(p.status, all, NPL);
+		memcpy(p.queue, queue, NPL);
+		p.queue_open = open;
 		send_link(l, &p, sizeof p);
 		memcpy(k->status_sent, all, NPL);
+		memcpy(k->queue_sent, queue, NPL);
+		k->open_sent = open;
 		k->status_at = now;
 	}
 }
@@ -3879,8 +4001,8 @@ static int find_file(const MapFile *list, u32 n, const char *path)
  *     answered in this join keeps the old way: the popup ends, the lobby screen says what to do (/punch).
  * The notice runs after a frame's update (live_menu.c), never from the drawing. The downloads run in
  * the level load's own loop (no notice there): Esc cancels them, as before. */
-enum { GONE_NONE, GONE_BYE, GONE_SILENT };
-static int g_join_gone;                /* joiner: the host left (GONE_BYE) or went silent while joining */
+enum { GONE_NONE, GONE_BYE, GONE_SILENT, GONE_MEMORY };
+static int g_join_gone;                /* joiner: the host left (GONE_BYE) or went silent while joining; or no memory to roll back */
 static u32 g_join_heard_at;            /* joiner: the host's last word in this join (0: none yet) */
 static u32 g_join_silent_ms;           /* joiner: frames' time since it, a level load's not counted (join_watch) */
 static int g_join_notice;              /* the notice asked for or up */
@@ -3892,11 +4014,16 @@ static void join_heard(void)
 	g_join_silent_ms = 0;
 }
 
+static const char *gone_why(int why)
+{
+	return why == GONE_BYE ? "the host shut down the server" : why == GONE_MEMORY ? "this PC is out of memory" : "the host stopped answering";
+}
+
 static void join_gone(int why, const char *where)
 {
 	if (g_join_gone || g_mode != NET_JOIN) return;
 	g_join_gone = why;
-	log_msg("net: joining: %s (%s)", why == GONE_BYE ? "the host shut down the server" : "the host stopped answering", where);
+	log_msg("net: joining: %s (%s)", gone_why(why), where);
 }
 
 static u32 dl_receive(u8 *buf, u32 size)
@@ -5804,8 +5931,9 @@ static void join_leave(const char *why, const char *shown)
 static int join_notice_state(const char **text, const char **button)
 {
 	if (g_join_gone) {   /* this PC leaves at once: the loading stops */
-		*text = g_join_gone == GONE_BYE ? "The host shut down the server." : "The host stopped answering.";
-		join_leave(g_join_gone == GONE_BYE ? "the host shut down the server" : "the host stopped answering", *text);
+		*text = g_join_gone == GONE_BYE ? "The host shut down the server." :
+		        g_join_gone == GONE_MEMORY ? "Oni ran out of memory. Restart Oni and join again." : "The host stopped answering.";
+		join_leave(gone_why(g_join_gone), *text);
 		*button = "OK";
 		return 1;
 	}
@@ -6481,7 +6609,10 @@ static int switch_place(int l, int watch, const SOCKADDR_IN *from)
 	int n, session = g_state != S_LOBBY && g_state != S_IDLE;
 
 	if (watch) n = spectators_here() >= NET_WATCHERS_MAX || !ROLLING ? -1 : add_link(from, 1);   /* (they catch up: rollback only) */
-	else n = !session ? (places_taken() >= capacity() ? -1 : add_link(from, 0)) : free_place(from);
+	else if (g_link[l].queued ? queue_pos(l) != 1 : queue_len() != 0) {   /* others are first in the queue to play */
+		log_msg("net: %s (player %d) asked for a player's place: others are before it in the queue", mp_name(l), l + 1);
+		return l;
+	} else n = !session ? (places_taken() >= capacity() ? -1 : add_link(from, 0)) : free_place(from);
 	if (n < 0) {
 		log_msg("net: %s (player %d) asked for a %s's place: none is free, it keeps its own", mp_name(l), l + 1,
 		        watch ? "spectator" : "player");
@@ -6648,16 +6779,25 @@ static void host_hello(int l, const PktHello *p, const SOCKADDR_IN *from)
 				send_lobby_addr(from, 0, 0, NETBAD_SPECTATE);
 				return;
 			}
+			int as_spect = 0;
 			if (p->watch) l = spectators_here() >= NET_WATCHERS_MAX ? -1 : add_link(from, 1);   /* the Join page's Spectate */
+			else if (queue_len()) l = -1;   /* spectators wait for a player's place: they come first ("The queue to play") */
 			else l = g_state == S_LOBBY ? (places_taken() >= capacity() ? -1 : add_link(from, 0)) : free_place(from);
+			/* no player's place: a spectator's then, when there's one (the server filled up while it
+			 * downloaded the map or level0; 2026-11-28: a 59 s download turned away). /join puts it
+			 * in the queue to play */
+			if (l < 0 && !p->watch && ROLLING && spectators_here() < NET_WATCHERS_MAX) {
+				l = add_link(from, 1);
+				as_spect = l >= 0;
+			}
 			if (l < 0) {
 				refuse("joiner", NETBAD_FULL, 0);
 				send_lobby_addr(from, 0, 0, NETBAD_FULL);
 				return;
 			}
 			if (spect_place(l))
-				log_msg("net: %d.%d.%d.%d:%d joined as a spectator (place %d, %d of %d)", ip[0], ip[1], ip[2], ip[3],
-				        ntohs(from->port), l + 1, spectators_here(), NET_WATCHERS_MAX);
+				log_msg("net: %d.%d.%d.%d:%d joined as a spectator (place %d, %d of %d)%s", ip[0], ip[1], ip[2], ip[3],
+				        ntohs(from->port), l + 1, spectators_here(), NET_WATCHERS_MAX, as_spect ? ": no player's place was free" : "");
 			else
 				log_msg("net: %d.%d.%d.%d:%d joined the lobby as player %d (%d of %d)", ip[0], ip[1], ip[2], ip[3],
 				        ntohs(from->port), l + 1, places_taken(), capacity());
@@ -6837,11 +6977,20 @@ static void joiner_lobby(const PktLobby *p)
 	 * (a LOBBY sent before the HELLO came still has the old place) */
 	if (!g_move_asked || p->move_done == g_move_seq) {
 		if (g_move_asked && spect_place(g_slot) != g_watch_want) {
-			chat_server(g_watch_want ? "No spectator's place was free: you play on." : "No player's place was free: you keep watching.");
+			if (!g_queue_want)   /* (in the queue it asks again: queue_frame) */
+				chat_server(g_watch_want ? "No spectator's place was free: you play on." : "No player's place was free: you keep watching.");
 			log_msg("net: the host had no %s's place free", g_watch_want ? "spectator" : "player");
+		}
+		if (!g_move_asked && !g_watch_want && spect_place(g_slot)) {   /* (host_hello: a full server's spectator's place) */
+			chat_server("The server is full: you're watching. /join puts you in the queue to play.");
+			log_msg("net: the server is full: a spectator's place instead");
 		}
 		g_move_asked = 0;
 		g_watch_want = spect_place(g_slot);
+		if (!g_watch_want && g_queue_want) {   /* a player's place at last: out of the queue */
+			g_queue_want = g_queue_pos = 0;
+			log_msg("net: out of the queue to play: a player's place");
+		}
 		players_spectate_want(g_watch_want);   /* (a spectator's PC: no F3, the watcher's view) */
 	}
 	/* the host's gameplay settings: for the warm-up, and the match's level reload */
@@ -7080,10 +7229,14 @@ static void receive(void)
 			}
 		} else if (h->type == PKT_STATUS && (u32)n >= sizeof(PktStatus)) {
 			const PktStatus *p = (const PktStatus *)buf;
-			if (g_mode == NET_HOST) status_set(l, p->status[l]);   /* its own place only */
-			else
+			if (g_mode == NET_HOST) {
+				status_set(l, p->status[l]);   /* its own place only */
+				queue_set(l, p->queue_want);
+			} else {
 				for (int q = 0; q < NPL; q++)
 					if (q != g_slot) status_set(q, p->status[q]);
+				queue_heard(p->queue, p->queue_open);
+			}
 		} else if ((h->type == PKT_CHAT && (u32)n >= sizeof(PktChat)) || (h->type == PKT_CHAT_ACK && (u32)n >= sizeof(PktChatAck))) {
 			if (h->type == PKT_CHAT) chat_received(l, (const PktChat *)buf);
 			else chat_acked(l, (const PktChatAck *)buf);
@@ -7175,8 +7328,11 @@ static void session_begin(u32 level)
 	g_cu_abort = 0;
 	g_verified = 0;
 	aim_reset();
-	g_rb_started = 0;
+	g_rb_started = g_rb_off = 0;
 	g_rollbacks = g_resim_ticks = g_rb_failed = g_rb_deepest = g_rb_frames = 0;
+	memset(g_seen, 0, sizeof g_seen);
+	memset(g_seen_30, 0, sizeof g_seen_30);
+	g_seen_lines = 0;
 	g_npackets_sent = g_npackets_recv = g_ninputs_recv = g_send_errors = 0;
 	g_bad_input_packets = 0;
 	g_last_status = g_wait_since = GetTickCount();
@@ -7343,7 +7499,7 @@ static void catchup_live(u32 now)
 	g_ninputs_recv = 0;
 	g_link[0].last_recv = g_last_status = now;
 	g_link[0].adv = g_link[0].adv_known = 0;
-	g_rb_started = 0;   /* rollback starts at the next tick */
+	g_rb_started = g_rb_off = 0;   /* rollback starts at the next tick */
 	log_msg("net: caught up to tick %d in %d s (the host had %d): in sync, waiting to come into the game", g_ticks,
 	        (now - g_cu_began) / 1000, g_hist_avail);
 	send_hello();
@@ -7351,9 +7507,13 @@ static void catchup_live(u32 now)
 
 static u32 g_pb_realtime_n;
 
+static void fly_record(const u32 *rec);
+
 static u32 catchup_frame(u32 count, void *actions, u32 *ticks_run, u32 now)
 {
 	u32 t0 = counter(), total = 0, err = 0, ran;
+
+	if (!g_playback && (count & 0xffff) && actions) fly_record((const u32 *)actions);   /* (the free flight's keys) */
 
 	if (!g_playback) {
 		if ((int)(now - g_link[0].last_recv) > LOST_MS) {
@@ -7590,6 +7750,7 @@ static void rec_write_to(const char *given, const char *why, int send)
 static struct {
 	u32 level, players, load_players, warm, rules, respawn, items, limit_min, dedicated, ticks, nh, start_tick, start_state;
 	u32 seed[2], mseed[2];
+	u32 l0[2];                 /* the level0 the recording PC ran (its compat line: the host's after a swap) */
 	int slot, score;
 	u32 *rows, *hash;
 } g_pb;
@@ -7701,10 +7862,39 @@ static int pb_load(const char *path)
 	g_pb.start_state = pb_field(text, "load: ", "start state ", 1);
 	g_pb.dedicated = pb_field(text, "load: ", "dedicated host ", 0);
 	g_pb.warm = str_contains_i(text, "(warm-up)") != 0;
+	if ((v = pb_at(text, "compat: ", "files "))) {   /* Daodan, its settings, level0's .dat and .raw */
+		pb_num(&v, 1);
+		pb_num(&v, 1);
+		g_pb.l0[0] = pb_num(&v, 1);
+		g_pb.l0[1] = pb_num(&v, 1);
+	}
 	log_msg("playback: %s: level %u, %u ticks, %u hashes, player %d of %u, %s", path, g_pb.level, ticks, g_pb.nh, g_pb.slot + 1,
 	        g_pb.players, g_pb.warm ? "warm-up" : "match");
 	VirtualFree(data, 0, 0x8000);
 	return g_pb.level && g_pb.load_players >= 1 && g_pb.load_players <= PLS;
+}
+
+/* Before the first load (this PC's files hashed): the recording's level0. This PC's own plays as it
+ * is; a host's pair whole in AE\cache\ (joining that host put it there) opens with the first load,
+ * as Join's Play opens it (net_join_level0). Not there: the recording plays on this PC's own, which
+ * comes apart if the game reads anything different in it (a Windows PC's stock pair hashes
+ * differently and plays the same). */
+static void pb_level0(void)
+{
+	if (!g_pb.l0[0] && !g_pb.l0[1]) return;   /* (no compat line) */
+	if (g_pb.l0[0] == g_files[2] && g_pb.l0[1] == g_files[3]) {
+		log_msg("playback: the recording's level0 is this PC's own (%08x %08x)", g_files[2], g_files[3]);
+		return;
+	}
+	if (level0_swap_ready(g_pb.l0) == 1 && l0_swap_room(0)) {
+		g_l0_tried[0] = g_pb.l0[0];
+		g_l0_tried[1] = g_pb.l0[1];
+		g_l0_pending = 1;
+		log_msg("playback: the recording's level0 is in %s: the level loads with it", g_l0_dir);
+		return;
+	}
+	log_msg("playback: the recording's level0 (%08x %08x) isn't in cache\\%08x-%08x\\: it plays on this PC's own (%08x %08x)",
+	        g_pb.l0[0], g_pb.l0[1], g_pb.l0[0], g_pb.l0[1], g_files[2], g_files[3]);
 }
 
 /* the lobby's first frame: the recording's settings in place as the host's, and the reload for it */
@@ -7791,6 +7981,11 @@ static void session_end(const char *why)
 		        "running them twice, %d of those came out differently%s; %u one-shot sounds not played twice (a late input "
 		        "moved them)", g_rollbacks, g_resim_ticks, g_rb_deepest, g_rb_failed, checks, checks_bad,
 		        checks_bad ? " (see Arklite-rollbackcheck in logs)" : "", lockstep_sounds_moved());
+		{
+			char seen[300];
+			seen_text(g_seen, seen, sizeof seen);
+			log_msg("net: rollback: what it changed on screen this level: %s", seen[0] ? seen : "nothing");
+		}
 		g_rb_started = 0;
 	}
 	if (g_state == S_RUN || g_state == S_LOST || g_state == S_OVER) {
@@ -7825,14 +8020,30 @@ static void host_check_silence(u32 now)
 static void fly_input(const u32 *r);
 
 /* This frame's record, cleaned, waits for the next input made */
+static void clean_record(u32 *r, const u32 *rec)
+{
+	memcpy(r, rec, 12 * 4);
+	strip(r);
+	if (ONgInvertLook) r[10] ^= 0x80000000u;   /* this PC's setting, applied before sending */
+}
+
+/* A catching-up frame takes no record (no input of its own yet): the free flight's keys and mouse come
+ * from it all the same. They used to stay as the last running frame left them: 2026-11-28 (test build
+ * 710bddc) a spectator sent back to catch up again flew sideways through the whole catch-up, off the
+ * map, with the key it held when the game stopped. */
+static void fly_record(const u32 *rec)
+{
+	u32 r[12];
+	clean_record(r, rec);
+	fly_input(r);
+}
+
 static void take_record(const u32 *rec)
 {
 	u32 r[12];
 	float a, b;
 
-	memcpy(r, rec, sizeof r);
-	strip(r);
-	if (ONgInvertLook) r[10] ^= 0x80000000u;   /* this PC's setting, applied before sending */
+	clean_record(r, rec);
 	fly_input(r);   /* a watcher's free flight (only read while flying) */
 	if (!g_has_pending) {
 		memcpy(g_pending, r, sizeof r);
@@ -8142,6 +8353,8 @@ static u32 lobby_frame(u32 count, void *actions, u32 *ticks_run, u32 now)
 {
 	u8 *gs = ONgGameState;
 	u32 err, n, wanted;
+
+	if (!g_playback && (count & 0xffff) && actions) fly_record((const u32 *)actions);   /* (no key held over from a game) */
 
 	if (g_playback && !g_pb_started) {   /* the recording's settings, and the reload for it */
 		pb_start();
@@ -8731,6 +8944,76 @@ static void rs_rewind(u32 now)
 	g_fight_at = now | 1;
 }
 
+/* ---- What a rollback changed on screen ------------------------------------------------------ *
+ * A rollback runs ticks again with the inputs that came late: what the players saw in the first run
+ * can change. Each rollback compares every player at its last tick before and after (2026-11-28, user:
+ * moments that pass too fast to /bug): a death that came late or was taken back, shots that came out
+ * at once or were taken back (the gun in hand's rounds), a jam that came late or was taken back
+ * (Jamming Guns), a jump past SEEN_JUMP_UNITS units. A line for each rollback that changed one (SEEN_LINES_MAX
+ * a level), their counts every 30 s and at the level's end. */
+static void seen_take(Seen *s)
+{
+	for (int p = 0; p < PLS; p++) {
+		u8 *c = p < (int)g_nplayers ? players_char(p) : 0;
+		int drops, reloads;
+		memset(&s[p], 0, sizeof s[p]);
+		if (!c) continue;
+		s[p].c = c;
+		s[p].health = *(int *)(c + 0x38);
+		memcpy(s[p].pos, c + 0x148, 12);
+		s[p].w = CHR_WEAPON(c);
+		s[p].ammo = s[p].w ? *(u16 *)(s[p].w + 0x56) : 0;
+		s[p].jammed = mutators_jammed(c, &drops, &reloads);
+	}
+}
+
+static void seen_count(int kind, char *line, u32 size, const char *what)
+{
+	g_seen[kind]++;
+	g_seen_30[kind]++;
+	if (str_len(line) + str_len(what) + 3 < size) fmt(line + str_len(line), "%s%s", line[0] ? "; " : "", what);
+}
+
+static void seen_compare(const Seen *a, const Seen *b, u32 from, u32 to, int bad_player)
+{
+	char line[600] = "", one[120], who[40];
+	int me = net_local_slot();
+	for (int p = 0; p < PLS; p++) {
+		if (!a[p].c || a[p].c != b[p].c) continue;
+		if (p == me) str_cpy(who, sizeof who, "this PC's player");
+		else fmt(who, "player %d", p + 1);
+		if ((a[p].health > 0) != (b[p].health > 0)) {
+			fmt(one, "%s's death %s", who, b[p].health > 0 ? "taken back" : "came late");
+			seen_count(b[p].health > 0 ? SEEN_DEATH_BACK : SEEN_DEATH_LATE, line, sizeof line, one);
+		}
+		if (a[p].w && a[p].w == b[p].w && a[p].ammo != b[p].ammo) {
+			int d = a[p].ammo - b[p].ammo;   /* >0: the re-run fired more */
+			if (d > 0 && d <= SEEN_SHOTS_MAX) {
+				fmt(one, "%s's shots: %d at once (rounds %d -> %d)", who, d, a[p].ammo, b[p].ammo);
+				seen_count(SEEN_SHOTS_LATE, line, sizeof line, one);
+			} else if (d < 0 && -d <= SEEN_SHOTS_MAX) {
+				fmt(one, "%s's shots: %d taken back (rounds %d -> %d)", who, -d, a[p].ammo, b[p].ammo);
+				seen_count(SEEN_SHOTS_BACK, line, sizeof line, one);
+			}
+		}
+		if (a[p].w && a[p].w == b[p].w && a[p].jammed != b[p].jammed) {
+			fmt(one, "%s's jam %s", who, b[p].jammed ? "came late" : "taken back");
+			seen_count(b[p].jammed ? SEEN_JAM_LATE : SEEN_JAM_BACK, line, sizeof line, one);
+		}
+		{
+			float dx = a[p].pos[0] - b[p].pos[0], dy = a[p].pos[1] - b[p].pos[1], dz = a[p].pos[2] - b[p].pos[2];
+			float d2 = dx * dx + dy * dy + dz * dz;
+			if (d2 > SEEN_JUMP_UNITS * SEEN_JUMP_UNITS) {
+				fmt(one, "%s jumped %d units", who, (int)(fsqrt(d2) + 0.5f));
+				seen_count(SEEN_JUMP, line, sizeof line, one);
+			}
+		}
+	}
+	if (line[0] && g_seen_lines++ < SEEN_LINES_MAX)
+		log_msg("net: a rollback changed on screen (ticks %d-%d run again, player %d's input): %s", from, to - 1,
+		        bad_player + 1, line);
+}
+
 static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u32 now)
 {
 	/* the inputs that came in: were the guesses right? From the first wrong one on, again */
@@ -8752,15 +9035,32 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 	 * others (time sync), and never further past the last real input of any player than the
 	 * snapshots reach */
 	u32 n = wanted, avail = remote_min();
-	/* a spectator half the ring behind the host (a long stall, or inputs lost past what the host keeps
-	 * for it): it catches up again from the session's history, quietly (no one waits for it anyway) */
-	if (g_mode == NET_JOIN && spect_place(g_slot) && g_link[0].adv_known && g_link[0].adv > RING / 2) {
-		log_msg("net: this spectator is %d ticks behind the host: catching up again", g_link[0].adv);
-		g_quiet_end = 1;
-		back_to_lobby("a spectator far behind: catching up again");
-		g_quiet_end = 0;
-		if (ticks_run) *ticks_run = 0;
-		return 0;
+	/* A spectator behind the host (a stall of its PC or its connection: no one waits for it, and the clock
+	 * gives each frame only its own ticks) runs through the inputs it has, up to 6 ticks a frame, until it's
+	 * back in step. Only one past what the host still sends (its RING, less what's on the way) catches up
+	 * again from the session's history, quietly (no one waits for it anyway). It used to stay as far behind
+	 * as each stall left it, and half the ring (256 ticks, 4 s) sent it back: 2026-11-28 (test build
+	 * 710bddc), a spectator whose round trip to the host rose to 4.7 s now and then replayed the match
+	 * from its start every 15 s or so (9 s each, two level loads) and gave up. */
+	if (g_mode == NET_JOIN && spect_place(g_slot) && g_link[0].adv_known) {
+		static int behind;   /* (logged once a time it falls behind) */
+		if (g_link[0].adv > SPECT_BEHIND_MAX) {
+			log_msg("net: this spectator is %d ticks behind the host: catching up again", g_link[0].adv);
+			behind = 0;
+			g_quiet_end = 1;
+			back_to_lobby("a spectator far behind: catching up again");
+			g_quiet_end = 0;
+			if (ticks_run) *ticks_run = 0;
+			return 0;
+		}
+		if (g_link[0].adv > SPECT_BEHIND && g_ticks + 1 < avail) {
+			if (!behind) log_msg("net: this spectator is %d ticks behind the host: running through them", g_link[0].adv);
+			behind = 1;
+			n = avail - g_ticks;   /* (6 at most, below) */
+		} else if (behind && g_link[0].adv <= SPECT_BEHIND / 2) {
+			log_msg("net: this spectator is back in step with the host (tick %d)", g_ticks);
+			behind = 0;
+		}
 	}
 	if (g_joining == 2 && g_ticks + 2 < avail) n = avail - g_ticks;   /* just caught up: through the inputs that came */
 	if (n > 6) n = 6;
@@ -8809,6 +9109,8 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 	}
 	if (bad != 0xffffffffu) {
 		u32 t = bad, to = g_ticks, t0 = counter();
+		Seen seen_a[PLS], seen_b[PLS];   /* ("What a rollback changed on screen") */
+		seen_take(seen_a);
 		if (rollback_restore_tick(t)) {
 			rollback_gap_hold(1);   /* the re-run's protection stays on for this frame's own ticks */
 			u32 t1 = us(counter() - t0);
@@ -8816,6 +9118,8 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 			g_ticks = t;
 			rb_resimulate(to);
 			t0 = us(counter() - t0);
+			seen_take(seen_b);
+			seen_compare(seen_a, seen_b, t, to, bad_player);
 			g_fr_rb_us = t0;
 			g_rb_us_sum += t0;
 			g_rb_timed++;
@@ -8855,6 +9159,12 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 		if (g_stall_frames)
 			log_msg("net: in the last %d s, %d frames waited for the %s' inputs (%d ticks in all)",
 			        STALL_LOG_MS / 1000, g_stall_frames, others(), g_stall_ticks);
+		{   /* ("What a rollback changed on screen") */
+			char seen[300];
+			seen_text(g_seen_30, seen, sizeof seen);
+			if (seen[0]) log_msg("net: in the last %d s, rollbacks changed on screen: %s", STALL_LOG_MS / 1000, seen);
+			memset(g_seen_30, 0, sizeof g_seen_30);
+		}
 		if (g_rb_started)
 			log_msg("net: rollback so far: %d rollbacks, %d ticks run again (deepest %d), %d pages kept per tick, "
 			        "%d ambient sounds stopped; time sync left out %d ticks, now %d ahead of the %s; ping %s; "
@@ -8911,15 +9221,20 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 
 	rb_fill_frames(n);
 	u32 first_t0 = 0, tex_us = 0;
-	if (n && !g_rb_started) {   /* the match's first tick (or a joining PC's first live one) */
+	if (n && !g_rb_started && !g_rb_off) {   /* the match's first tick (or a joining PC's first live one) */
 		first_t0 = counter();
 		if (!g_ticks) lockstep_set_seeds(g_seed, g_local_seed);
 		g_sound_on = ONgSoundOn;
 		hud_textures_prepare();   /* a rewind mustn't see them made */
 		tex_us = us(counter() - first_t0);
 		g_rb_started = rollback_net_begin();
+		g_rb_off = !g_rb_started;
 		log_msg("net: rollback %s: no input delay, the %s' inputs guessed and corrected up to %d ticks back%s",
 		        g_rb_started ? "on" : "FAILED", others(), RB_AHEAD, g_record ? " (the old .akr recording is off with rollback; the session is recorded to .akn)" : "");
+		/* Without it the guesses stand and this PC's game comes apart from the others' (a desync a
+		 * second later in the 2026-11-28 log): a joiner leaves, a host says so */
+		if (g_rb_off && g_mode == NET_JOIN) join_gone(GONE_MEMORY, "rollback");
+		else if (g_rb_off) chat_server("This PC ran out of memory and can't keep the game in sync. Restart Oni.");
 	}
 	players_net_frame(g_frames, n);
 	u32 err = run_update(n, ticks_run);
@@ -8943,6 +9258,8 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 }
 
 static int move_frame(void);   /* ("Spectators": /spectate and /join's reload) */
+static void queue_frame(u32 now);   /* ("The queue to play") */
+static const char *move_ask(int on);
 
 static u32 net_update_frame(u32 count, void *actions, u32 *ticks_run);
 
@@ -9026,6 +9343,7 @@ static u32 net_update_frame(u32 count, void *actions, u32 *ticks_run)
 	vote_frame(now);   /* (a passed map vote reloads the level: S_IDLE below) */
 	send_names(now);
 	send_status(now);
+	queue_frame(now);
 	chat_resend_due(now);
 	u32 wanted = GS_SERVER_TIME(gs) - GS_TICK(gs);
 	if (wanted > 6) wanted = 6;
@@ -10937,6 +11255,7 @@ void net_menu_join_as(const char *address, int watch)
 	g_join_heard_at = g_join_silent_ms = 0;
 	g_watch_want = watch != 0;
 	g_move_asked = 0;
+	g_queue_want = g_queue_pos = g_queue_len = g_queue_open = 0;
 	players_spectate_want(g_watch_want);
 	set_char_rules(NET_CHARS_ALL, "joining: until the host's come,");
 	if (g_qsock != INVALID_SOCKET) {   /* the game goes on with it (see "Hole punching") */
@@ -10956,14 +11275,45 @@ void net_menu_join_as(const char *address, int watch)
 const char *net_spectate_move(int on)
 {
 	u32 spectators = g_state == S_LOBBY ? g_lobby_spectators : bits(g_spect_names);   /* (in a session the lobby's are old) */
-	u32 places = g_state == S_LOBBY ? g_lobby_places : bits(present_mask());
 	if (g_mode != NET_JOIN) return 0;
 	if (g_state == S_IDLE || (g_state == S_LOBBY && !g_host_heard)) return "Only in a network game.";   /* (g_host_heard: lobby and warm-up only) */
+	if (on && g_queue_want) {   /* ("The queue to play") */
+		g_queue_want = g_queue_pos = 0;
+		log_msg("net: /spectate: out of the queue to play");
+		return "You left the queue: you keep watching.";
+	}
+	if (!on && g_queue_want) return "You're in the queue to play already. /spectate leaves it.";
 	if (g_watch_want == on) return on ? "You're watching already. /join plays again." : "You're playing already. /spectate watches.";
 	if (g_move_pending || g_move_asked) return "Moving already: a moment.";
 	if (on && g_delay) return "Spectating needs rollback, and this server has input delay.";
 	if (on && spectators >= NET_WATCHERS_MAX) return "No spectator's place is free on this server.";
-	if (!on && places >= g_lobby_capacity) return "No player's place is free on this server: you keep watching.";
+	/* the host says whether a player's place can be taken (PKT_STATUS, place_open), and the place in the queue */
+	if (!on && (!g_queue_open || g_queue_len)) {
+		g_queue_want = 1;
+		g_queue_pos = 0;
+		g_queue_tried = GetTickCount() - 10000;   /* (queue_frame asks once the host gives it place 1) */
+		log_msg("net: /join: no player's place free%s: in the queue to play", g_queue_len ? " to take before the queue" : "");
+		return "The player roster is full: you're in the queue to play. /spectate leaves it.";
+	}
+	return move_ask(on);
+}
+
+/* joiner, in the queue to play: its first asks for a player's place once the host says one can be taken
+ * (PKT_STATUS queue_open: its own count got it wrong, a player still coming in or a match's end, and
+ * each refused ask in a session cost a reload: 2026-11-29 hidden test); asked again 10 s on if refused
+ * all the same ("The queue to play") */
+static void queue_frame(u32 now)
+{
+	if (g_mode != NET_JOIN || !g_queue_want || g_queue_pos != 1 || !spect_place(g_slot) || g_move_pending || g_move_asked) return;
+	if (g_state == S_IDLE || (g_state == S_LOBBY && !g_host_heard) || !g_queue_open || now - g_queue_tried < 10000) return;
+	g_queue_tried = now;
+	log_msg("net: first in the queue to play, and a player's place is free");
+	chat_server(move_ask(0));
+}
+
+/* /spectate (on 1) or /join (0): the move goes to the host at the next update (move_frame) */
+static const char *move_ask(int on)
+{
 	g_watch_want = on;
 	g_move_asked = 1;
 	g_move_seq = g_move_seq + 1 ? g_move_seq + 1 : 1;   /* (never 0: "not known" on the host) */
@@ -11351,6 +11701,7 @@ void net_install(void)
 			g_startup_mode = 1;
 			g_join[0] = 0;
 			net_prepare();
+			pb_level0();
 			join_install();
 			log_msg("playback: the level loads in its lobby, then the recording plays (ARKLITE_AUTOSTART must be its map)");
 			return;

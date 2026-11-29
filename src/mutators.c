@@ -71,8 +71,13 @@
  * forced autofire at 0x5193cb) doesn't fire, and the character's pull clicks (WPrOutOfAmmoSound
  * 0x51d080) at most every JAM_CLICK_TICKS. The jam stays with the gun, whoever picks it up; only
  * players' shots jam it. The table is tick state, keyed by the weapon's slot and birth time, and
- * the dice are a hash of the tick, the weapon and the game's RNG seed, so every PC, replay and
- * rollback gets the same jams without drawing from the game's RNG. Weapon (0x170 bytes, at
+ * the dice are a hash of the tick, the weapon and the level's spawn seed (players_spawn_seed, fixed
+ * for the level on every PC), so every PC, replay and rollback gets the same jams without drawing from
+ * the game's RNG. They used to hash the game's RNG seed, which every player's actions move, guessed
+ * ones too: a PC running ahead on another player's guessed inputs rolled other dice, showed jams the
+ * game never had (the click, "hit reload") and missed real ones until a rollback brought them
+ * (2026-11-28, test build 710bddc: in one match of 13 jams, 0 to 3 phantom jams on each of 5 PCs and
+ * 2 to 6 real ones first seen late; the same since Jamming Guns came, more with more lag). Weapon (0x170 bytes, at
  * 0x6221c0): +2 flags u16, +4 class, +8 holder, +0x48 birth, +0x56 ammo; class: +0xc2 attachment
  * count, +0xcc flags; character: +4 flags (0x40 infinite ammo), +0x194 the weapon in hand.
  *
@@ -214,6 +219,7 @@ static u8 *g_scorch;                        /* d_SCORCH */
 #define JAM_ROLL_TICKS          18    /* a gun rolls at most once in each 300 ms window */
 #define JAM_DROP_CHANCE         10    /* percent of jams that also want a drop (reloadable guns) */
 #define JAM_CLICK_TICKS         15    /* a held trigger clicks this often */
+#define JAM_MAG_MAX             2     /* jams a magazine at most (user, 2026-11-29): no roll after that until a reload fills it */
 
 typedef struct {
 	u32 born;           /* the weapon's birth time: another weapon in the slot isn't jammed (or rolled) */
@@ -221,6 +227,7 @@ typedef struct {
 	u8 drops, reloads;  /* still needed */
 	u32 click;          /* the tick of its last click */
 	u32 window;         /* 1 + the JAM_ROLL_TICKS window of the gun's last roll (0: none yet) */
+	u8 mag_jams;        /* its jams since a reload last filled it (JAM_MAG_MAX) */
 } Jam;
 
 /* ---- Short Grabs ---- */
@@ -431,12 +438,15 @@ static void ONI_FC pulse_hook(u8 *w, u32 shooter, u8 *attachment)
 		if (j->born != WEAPON_BORN(w)) {   /* another weapon in the slot: it hasn't rolled yet */
 			j->born = WEAPON_BORN(w);
 			j->window = 0;
+			j->mag_jams = 0;
 		}
-		if (CHR_TYPE(owner) == 0 && j->window != window) {   /* a player's shot, the gun's first in this window */
+		/* a player's shot, the gun's first in this window, in a magazine that hasn't jammed JAM_MAG_MAX times */
+		if (CHR_TYPE(owner) == 0 && j->window != window && j->mag_jams < JAM_MAG_MAX) {
 			u32 slot = (u32)(j - g_jam);
-			u32 r = mix(GS_TICK(gs) * 0x9e3779b9u ^ mix(UUgRandomSeed ^ slot << 24 ^ WEAPON_BORN(w) ^ (u32)WEAPON_AMMO(w) << 8));
+			u32 r = mix(GS_TICK(gs) * 0x9e3779b9u ^ mix(players_spawn_seed() ^ slot << 24 ^ WEAPON_BORN(w) ^ (u32)WEAPON_AMMO(w) << 8));
 			j->window = window;
 			if (mix(r ^ 0x3c6ef372u) % 100 < JAM_CHANCE) {
+				j->mag_jams++;
 				jam_start(w, j, owner, r);
 				WEAPON_FLAGS(w) |= WEAPON_DEFER_STOP;   /* the trigger lets go at the weapon's next update */
 				return;
@@ -469,8 +479,11 @@ static void reload_done(const u8 *w);
 /* The reload animation reloaded the weapon in hand (a jammed one: only the jam, its rounds stay) */
 static void ONI_FC reload_hook(u8 *w)
 {
-	Jam *j = jam_of(w);
+	Jam *j = jam_of(w), *e = g_jam_on ? jam_entry(w) : 0;
 	u16 ammo = WEAPON_AMMO(w);
+
+	/* a reload that fills the magazine (not a jammed gun's, whose rounds stay): its jams count from 0 */
+	if (e && e->born == WEAPON_BORN(w) && !(j && j->reloads)) e->mag_jams = 0;
 
 	((void (ONI_FC *)(u8 *))WPrNotifyReload)(w);
 	reload_done(w);

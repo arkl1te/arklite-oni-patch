@@ -106,6 +106,7 @@ static int g_line_height;         /* on screen, set by corner_begin */
 static float g_screen = 1.0f;     /* the screen's height / REFERENCE_HEIGHT, set by corner_begin */
 static int g_points, g_fight_points, g_vote_points, g_ready_points;   /* the text's size, "FIGHT!"'s, a vote's first line's, "Name is ready"'s */
 static int g_minute_points;       /* "1 minute remain..."'s */
+static int g_jam_points;          /* Jamming Guns' "Gun jammed!" and its line's */
 static u8 *g_shade;               /* a vote's panel: black, drawn see-through (hud_solid) */
 static void *g_family_was;        /* the context's family, put back by corner_end */
 
@@ -166,6 +167,9 @@ static void text(const char *s, int x, int y, int align, u32 color)
 #define VOTE_SCALE       1.35f
 #define READY_SCALE      2.0f   /* "Name is ready": between the text and "FIGHT!" (user, 2026-11-26) */
 #define MINUTE_SCALE     4.0f   /* "1 minute remain..." (user, 2026-11-27: size 4) */
+#define JAM_SCALE        1.30f  /* "Gun jammed!" (user, 2026-11-29: size 7 of docs/arklite-font-sizes.md, the music player's
+                                 * clock: its digits are 24 px at 1440 px; Tahoma's are 0.727 of the em, 96/72 px a point:
+                                 * 24.7 points, 1.30 times the text's 19, under a vote's 1.35, size 8) */
 
 /* A big centered line at points, fading out over its last FIGHT_FADE_MS; the y under it */
 static int draw_big(const char *what, int ms, int points, u32 color, int width, int y)
@@ -290,6 +294,7 @@ static void sizes(void)
 	g_vote_points = (int)(g_points * VOTE_SCALE + 0.5f);
 	g_ready_points = (int)(g_points * READY_SCALE + 0.5f);
 	if (g_ready_points > FIGHT_MAX_POINTS) g_ready_points = FIGHT_MAX_POINTS;
+	g_jam_points = (int)(g_points * JAM_SCALE + 0.5f);
 	g_minute_points = (int)(g_points * MINUTE_SCALE + 0.5f);
 	if (g_minute_points > FIGHT_MAX_POINTS) g_minute_points = FIGHT_MAX_POINTS;
 }
@@ -303,7 +308,7 @@ static u32 corner_begin(void *ctx)
 	sizes();
 	text_multibyte_begin();   /* names and chat beyond ASCII (text.c) */
 	g_family_was = CONTEXT_FAMILY(ctx);
-	CONTEXT_FAMILY(ctx) = big_font_family(g_family_was, g_points, g_fight_points, g_vote_points, g_ready_points, g_minute_points);
+	CONTEXT_FAMILY(ctx) = big_font_family(g_family_was, g_points, g_fight_points, g_vote_points, g_ready_points, g_minute_points, g_jam_points);
 	TSrContext_SetSize(ctx, (u32)g_points);   /* that size, else Oni's nearest smaller one */
 	g_line_height = font_height(ctx);
 	return size;
@@ -326,7 +331,7 @@ void mp_hud_prepare(void)
 	if (!g_shade) g_shade = hud_solid(0x8000, "arklite_vote_shade");   /* (made now: none while rollback may rewind) */
 	if (!ctx) return;
 	sizes();
-	big_font_family(CONTEXT_FAMILY(ctx), g_points, g_fight_points, g_vote_points, g_ready_points, g_minute_points);
+	big_font_family(CONTEXT_FAMILY(ctx), g_points, g_fight_points, g_vote_points, g_ready_points, g_minute_points, g_jam_points);
 	big_clock_prepare(M3rScreen_Height());   /* (the finale's digits: made now, not as it starts) */
 }
 
@@ -739,8 +744,13 @@ static void draw_jam(int width, int height)
 	int drops, reloads;
 	char line[96], d[16], r[16];
 
+	void *ctx = ONgTextContext;
+	int big_h;
+
 	if (!mutators_jammed(net_view_character(), &drops, &reloads)) return;
 	int y = height * 3 / 5;
+	TSrContext_SetSize(ctx, (u32)g_jam_points);   /* (size 7, JAM_SCALE) */
+	big_h = font_height(ctx);
 	text("Gun jammed!", width / 2, y, CENTER, RED);
 	if (drops < 3) str_cpy(d, sizeof d, times[drops]);
 	else fmt(d, "%d times", drops);
@@ -749,7 +759,8 @@ static void draw_jam(int width, int height)
 	if (drops && reloads) fmt(line, "Reload it %s and drop it %s", r, d);
 	else if (drops) fmt(line, "Drop it %s", d);
 	else fmt(line, "Reload it %s", r);
-	text(line, width / 2, y + g_line_height + GAP2, CENTER, WHITE);
+	text(line, width / 2, y + big_h + GAP2, CENTER, WHITE);
+	TSrContext_SetSize(ctx, (u32)g_points);
 }
 
 /* Another PC went quiet or is gone */

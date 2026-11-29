@@ -336,6 +336,7 @@ void rollback_tick_end(void);
  * returns 1, or 0 when the caller runs it */
 int  rollback_test_tick(void *action, void (*body)(void *));
 int  rollback_net_begin(void);            /* net.c: snapshots from the next tick on */
+void rollback_free_space(u32 *total_mb, u32 *largest_mb);   /* Oni's free address space, in MB */
 void rollback_net_end(void);
 void rollback_phase_text(char *out, u32 size);   /* a tick's parts' average time since the last call (net.c's 30 s line) */
 void rollback_gap_allow(void);            /* net.c hooked the frame's camera call after the tick loop... */
@@ -766,7 +767,8 @@ float big_clock_cover(int c, float x, float y, float ink);   /* a clock characte
 void  big_clock_draw(const char *s, float cx, float cy, float ink, u32 rgb, u32 alpha);   /* centred */
 /* The family to draw with: family itself, or a copy with Tahoma points (plain and bold),
  * big_points, vote_points, ready_points and minute_points (bold) appended where family lacks them, made from the system's Tahoma */
-void *big_font_family(void *family, int points, int big_points, int vote_points, int ready_points, int minute_points);
+void *big_font_family(void *family, int points, int big_points, int vote_points, int ready_points, int minute_points,
+                      int jam_points);
 void *big_font_private(void *font);   /* a font's private data: big_font.c's own, or Oni's */
 u16   big_font_unicode(int code);      /* a byte of Oni's text (its font's code page) as Unicode, 0: none */
 int  mp_hud_text_width(const char *s, int n);   /* the first n characters (n < 0: all), trailing spaces included */
@@ -1080,11 +1082,13 @@ void lagometer_link(u32 lost);   /* net.c, an input packet came in: the packets 
 void lagometer_draw(int width, int height);                         /* mp_hud.c */
 void net_ping_text(char *out, u32 size);   /* net.c: each other player's ping, for the Lag-o-meter */
 const char *bug_report(const char *text);   /* bug.c: /bug <text>; returns what the chat says */
+void bug_mark(void);                      /* bug.c: the chat opens in a network game: the moment its /bug reports */
 void bug_frame(void);                     /* lockstep.c, every level frame */
 void bug_camera_text(char *out);          /* bug.c: "camera at X Y Z, looking X Y Z (the view x1000), F degrees high" (96 bytes), or "no camera" */
 void lagometer_note(char *out, u32 size); /* lagometer.c: its last samples as text (bug.c) */
 int  net_rec_snapshot(const char *path);  /* net.c: the session's recording so far, 0 if none */
 void screenshot_request_to(const char *stem);   /* screenshot.c: the next frame as stem.png */
+void screenshot_request_quiet(const char *stem);   /* ...without the sound and the log line (bug.c's chat-opening frame) */
 int  screenshot_written(char *out, u32 size);   /* that shot is on disk: 1 once, its path */
 void report_bug(const char *session, int slot, u32 tick, const char *note, const char *shot, const char *rec);
 int  report_on(void);                     /* report.c: reports are sent */

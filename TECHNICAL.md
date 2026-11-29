@@ -115,7 +115,7 @@ Display tab; **Reset All** puts every default back. The rest is only in the file
 | | `fast_plasma` | 0 | The Fast Plasma mutator: the Plasma Rifle fires twice as fast |
 | | `bombs` | 0 | The Bombs For Days mutator: everyone dies as the Mad Bomber does, a blast three seconds later. With or without it, a bomb's body vanishes when it goes off and leaves a black scorch |
 | | `fast_ball` | 0 | The Fast Ball mutator: the Super Ball Gun's ball flies twice as fast |
-| | `jamming_guns` | 0 | The Jamming Guns mutator: a player's shot jams the gun 5% of the time (that shot isn't fired, its round stays), but a gun rolls at most once every 0.3 seconds, so a fast gun jams no more often per second of firing than one firing every 0.3 seconds, and holding a gun without firing it never counts. A jammed gun clicks instead of firing until it has been reloaded 1 to 3 times and, for 1 jam in 10, dropped once (a drop counts when it lands), in any order; a gun that can't be reloaded wants 1 to 3 drops instead. Reloading a jammed gun only clears the jam: it works with a full magazine and without a clip, uses no clip and adds no rounds. The screen says what's left. The jam stays with the gun, whoever picks it up |
+| | `jamming_guns` | 0 | The Jamming Guns mutator: a player's shot jams the gun 5% of the time (that shot isn't fired, its round stays), but a gun rolls at most once every 0.3 seconds, so a fast gun jams no more often per second of firing than one firing every 0.3 seconds, and holding a gun without firing it never counts. A gun jams at most twice in a magazine: after that it doesn't jam again until a reload fills it (reloading a jammed gun doesn't). A jammed gun clicks instead of firing until it has been reloaded 1 to 3 times and, for 1 jam in 10, dropped once (a drop counts when it lands), in any order; a gun that can't be reloaded wants 1 to 3 drops instead. Reloading a jammed gun only clears the jam: it works with a full magazine and without a clip, uses no clip and adds no rounds. The screen says what's left, in large letters under the crosshair. The jam stays with the gun, whoever picks it up |
 | | `one_moveset` | 0 | The One Moveset mutator: each match picks one moveset at random (from every character the F2 menu can show, mods included, those the other mutators allow; characters share one when the game gives a player the same animations for everything a player can do, as Comguy, Griffin, Cop, the Scientist and Civilian do; animations only scripts play, like cutscenes and sitting, don't count), and each player starts the match as a random character and variation with it; the F2 menu shows every character with those moves, and you pick among them as usual for your next respawn. The warm-up is free. An older Arklite.ini's `one_character` counts as it |
 | | `short_grabs` | 0 | The Short Grabs mutator: throws reach 25% less far, so a thrower has to get closer to grab someone. AIs walk in that much closer to throw |
 | | `motd` | (empty) | The message of the day: a server line in the chat ("Server MOTD: ...") for each player who enters the game, only them. The host sees it too: a listen host in its chat when the first warm-up starts, a dedicated server on its console at the start and in `status`. The Host page's field saves it; up to 114 characters here, as many as fit in the field there. Empty: none |
@@ -230,10 +230,10 @@ of the game: everyone sees the same animation at the same moment.
 | `/clear` | Empties the chat |
 | `/ip` | Your internet address and port, as the internet sees your game (for a host behind a shared address, see `/punch`) |
 | `/punch 1.2.3.4:5678` | Host: lets in a player from outside your network when they can't reach you. They tell you their address (shown under "Connecting to the host..." or by their `/ip`); your game knocks toward it for 2 minutes |
-| `/bug what happened` | Sends the developer this moment: what Oni drew on your screen, your words, every player's ping, the Lag-o-meter's last 128 frames and input packets, and the game's recording so far (with the log and the machine and setup dump, see "Problem reports"). Eight a game. With `[reports] send=0` it's only saved in `AE/logs` |
+| `/bug what happened` | Sends the developer the moment you opened the chat (so you can take your time typing): what Oni drew on your screen, your words, every player's ping, the Lag-o-meter's last 128 frames and input packets, and the game's recording so far (with the log and the machine and setup dump, see "Problem reports"). Eight a game. With `[reports] send=0` it's only saved in `AE/logs` |
 | `/lagometer`, `/lag` | The Lag-o-meter, after Quake 3's: the upper graph is one bar a frame (blue up: how many ticks the game runs ahead of every player's known input, yellow past 6; red down: a rollback and its depth; gray: a frame that waited for inputs), the lower one a bar per input packet (how many ticks late it came: green up to 2, yellow past that; red the whole height: a packet lost on the way), with each player's ping, the rollbacks a second and the input packets lost in the last 10 seconds above. On again at the next start: `[hud] lagometer=1` |
 | `/spectate` | Watch instead of playing: you fly the camera (move and look as usual, jump: up, crouch: down, walk: slow), a click follows the next player (the health and weapon rings show only while you follow one). A joiner moves to a spectator's place, a few seconds of loading: their place is free for someone else, and no one's game waits for their PC any more. The host watches in place |
-| `/join` | Play again after `/spectate`, or after joining with Spectate: a few seconds of loading, when a player's place is free (else you keep watching). Your score starts from 0 |
+| `/join` | Play again after `/spectate`, or after joining with Spectate: a few seconds of loading. Your score starts from 0. With every player's place taken, or other spectators waiting already, you go in the queue to play: the chat tells you your place in it, and you join by yourself once you're first and a place is free. `/spectate` leaves the queue |
 | `/players` | Everyone in the game with their number: the host gives each internet address a number, from 1, in the order players first come, and keeps it while it hosts (a listen host is 1). Players on one PC or behind one router share it |
 | `/callvote map Name` | Calls a vote to change the map: its folder in `CustomLevels` or its name, on the host's PC (no quotes needed, a start of it is enough when only one map fits). The map needs a spawn point for everyone here |
 | `/callvote kick Who [reason]` | Calls a vote to kick a player: their name (or a start of it), or their number from `/players`. A number shared by more than one player asks for the name. The host can't be kicked |
@@ -672,7 +672,11 @@ ends with `playback: played to the end ... N hashes compared, 0 differed; camera
 `came apart at tick T` with the characters that differ, then how long the ticks took (`playback: N ticks in M
 ms`, with `playback: tick T at M ms` every 2000 ticks before it, to compare two builds or two builds of a map over
 the same ticks). A map rebuilt with even a slightly different geometry plays differently, so a recording made on
-one build of a map comes apart on another (Condemned before and after Catwalk's coordinate snap, 2026-11-19). The loading popup covers the fast part; the game shows
+one build of a map comes apart on another (Condemned before and after Catwalk's coordinate snap, 2026-11-19).
+The recording names the level0 its PC ran (a host's, when it had switched to one). When that isn't this PC's own
+but its pair is in `AE/cache/<dat>-<raw>/` (joining that host put it there), the level loads with it, as for
+joining; the log says `playback: the recording's level0 is in cache\...`. Otherwise it plays on this PC's own
+level0 and says so. The loading popup covers the fast part; the game shows
 from the realtime tick on and stands at the end, where F12 saves it. Every F12 screenshot's log line says where
 the camera was, where it looked and the field of view, as does a `/bug` note, so a view can be compared with the
 map's geometry. `tools/akn.py FILE` shows a recording; `tools/akn.py A B` compares two PCs' recordings
@@ -763,18 +767,22 @@ catching up (n%)"), checking along the way that it matches the host's. Then they
 point no one is near. The host keeps the game's inputs for about 97 minutes; after that, and when a
 replay comes out different, a new player comes in the old way:
 
-**Spectators** (the Join page's **Spectate**, a joiner's `/spectate`) have 3 places of their own past the
-players'. A spectator isn't one of the game's players: no one waits for its input, the host's time
+**Spectators** (the Join page's **Spectate**, a joiner's `/spectate`) have 3 places of their own past
+the players'. A spectator isn't one of the game's players: no one waits for its input, the host's time
 sync leaves it out, and it can't make anyone's game roll back. The host only sends it everyone's
 inputs. It joins the game in progress like anyone, as it goes on; when a match starts or ends it
 doesn't reload with the players (nobody waits for its PC to load): it goes back to its lobby and
 catches up a moment later. `/spectate` and `/join` tell the host before the reload, so it frees the
-place at once; with no place of the other kind free you keep your own (a moment of loading, back
-where you were). Spectating needs rollback: a host with input delay turns spectators away. Each
-packet of inputs the host sends shares its room between the players: when the round trip is longer
-than a player's share, it carries the inputs not sent yet and, with the rest of the share, the oldest
-ones the other PC hasn't confirmed (the oldest alone kept a player's inputs from crossing faster than
-one share per round trip, so the games of four and five players waited more for every player who came).
+place at once; with no place of the other kind free you keep your own (a moment of loading, back where
+you were). Someone who joins to play and finds no player's place free (the server filled up while they
+downloaded its map or level0) gets a spectator's place instead, and `/join` puts them in the queue to
+play (first come, first served) until a place is free. Spectators waiting in that queue come first:
+someone new who joins to play while they wait gets a spectator's place too. Spectating needs rollback:
+a host with input delay turns spectators away. Each packet of inputs the host sends shares its room
+between the players: when the round trip is longer than a player's share, it carries the inputs not
+sent yet and, with the rest of the share, the oldest ones the other PC hasn't confirmed (the oldest
+alone kept a player's inputs from crossing faster than one share per round trip, so the games of four
+and five players waited more for every player who came).
 
 With input delay, someone joining during the warm-up reloads the level on every PC a moment
 later, which starts the warm-up over (F3 stays as it was). If the countdown is running they come in

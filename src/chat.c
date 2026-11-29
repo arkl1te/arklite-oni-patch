@@ -1188,8 +1188,8 @@ static int help(void)
 		"/taunt, /t; /taunt2, /t2\ta taunt: the first, or the rare second (Konoko, Ninja's moonwalk, Tanker)",
 		"/sneeze\tsneeze (Konoko)",
 		"/idle, /i\ta special idle (most characters have one)",
-		"/spectate\twatch without playing: a spectator's place, no one waits for you",
-		"/join\tplay again after /spectate or Spectate (your score starts at 0)",
+		"/spectate\twatch without playing: a spectator's place, no one waits for you; leaves the queue to play",
+		"/join\tplay again after /spectate or Spectate (your score starts at 0); a full roster: the queue to play",
 		"/ready, /unready\tready up for the match, or not (as F3 does)",
 		"/players\tthe players and their numbers (one per internet address, from 1)",
 		"/callvote map Name\tvote to change the map (its folder or its name)",
@@ -1396,6 +1396,7 @@ static int allowed(void)
 static void open_chat(void)
 {
 	if (g_open) return;
+	bug_mark();   /* (the moment a /bug from this chat reports, bug.c) */
 	g_open = 1;
 	g_hold = 0;
 	g_in[0] = 0;

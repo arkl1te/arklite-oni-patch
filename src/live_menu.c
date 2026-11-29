@@ -283,12 +283,22 @@ void live_menu_notice_request(void)
 	g_notice_pending = 1;
 }
 
-/* The F1 screen as the main loop opens it (0x4d4899): the cheat-code hook on while it's up */
+/* The F1 screen as the main loop opens it (0x4d4899), in a network game: without the cheat-code
+ * hook in a release build. A cheat changes the game on the PC that typed it only, outside every input,
+ * so no other PC's game and no replay of it can follow: 2026-11-28 (v0.6.0) a host alone in a warm-up
+ * typed codes on this screen (thedayismine logged, its developer mode turned off again by chat.c, the
+ * others not logged), had a hypo its inputs never gave it, used it, and the next joiner's catch-up came
+ * apart there (tick 23160, the replay's hypo count 0 throughout). Test builds keep the hook, as they
+ * keep developer mode in network games (chat.c, user, 2026-11-16). */
 static void run_help(void)
 {
+#ifdef ARKLITE_TEST
 	LIrInputEvent_CheatHook(ONiCheatCode_Hook);
+#endif
 	ONrPauseScreen_Display();
+#ifdef ARKLITE_TEST
 	LIrInputEvent_CheatHook(0);
+#endif
 }
 
 /* The text console page a script asked for inside the tick, as 0x504c30 opens it */
@@ -388,7 +398,20 @@ static void main_loop_sound(void)
 	if (g_notice_pending) {   /* before the pause menu: OK opens it (and the Join page) */
 		g_notice_pending = 0;
 		g_menu_level = ONrLevel_GetCurrent();   /* (level_running compares with it) */
-		if (level_running() && !g_open && !char_menu_open() && !music_menu_open()) net_join_notice_run();
+		if (level_running() && !g_open && !char_menu_open() && !music_menu_open()) {
+			/* over a running game (a joiner out of memory as it comes in): the menus' mode, as the pause
+			 * menu's, or the game keeps the mouse and no cursor shows (2026-11-29, laptop test) */
+			u32 input = LIrMode_GetGameInput();
+			if (input) {
+				WMrUIMode_Enter();
+				LIrMode_SetGameInput(0);
+			}
+			net_join_notice_run();
+			if (input) {
+				LIrMode_SetGameInput(1);
+				WMrUIMode_Leave();
+			}
+		}
 		else net_join_notice_skip();   /* (asked again next frame) */
 	}
 	if (g_pending) {

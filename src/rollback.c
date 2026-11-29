@@ -72,6 +72,35 @@ static void *alloc_own(u32 bytes)
 	return p;
 }
 
+static void free_own(void *p)
+{
+	if (!p) return;
+	for (u32 i = 0; i < g_nown; i++)
+		if (g_own_lo[i] == (u32)p) {
+			g_nown--;
+			g_own_lo[i] = g_own_lo[g_nown];
+			g_own_hi[i] = g_own_hi[g_nown];
+			break;
+		}
+	VirtualFree(p, 0, 0x8000 /* MEM_RELEASE */);
+}
+
+/* Oni's free address space: all of it and the largest piece, in MB (a 32-bit Oni has 2 GB) */
+void rollback_free_space(u32 *total_mb, u32 *largest_mb)
+{
+	MEMORY_BASIC_INFORMATION m;
+	u32 a = 0x10000, total = 0, largest = 0;
+	while (a < 0x7fff0000u && VirtualQuery((const void *)a, &m, sizeof m) == sizeof m && m.RegionSize) {
+		if (m.State == 0x10000 /* MEM_FREE */) {
+			total += m.RegionSize >> 10;
+			if (m.RegionSize >> 10 > largest) largest = m.RegionSize >> 10;
+		}
+		a = (u32)m.BaseAddress + m.RegionSize;
+	}
+	*total_mb = total >> 10;
+	*largest_mb = largest >> 10;
+}
+
 static int own(u32 addr)
 {
 	for (u32 i = 0; i < g_nown; i++)
@@ -2781,22 +2810,40 @@ static u32 WINAPI rb_watchdog(void *unused)
 	return 0;
 }
 
+/* All or nothing: what a failed try got is given back. net.c tried every frame, and each try kept
+ * up to ~110 MB (2026-11-28, test build 710bddc: 72 tries on a joiner short of memory, then the GL
+ * driver crashed for want of it) */
 static int rb_alloc(void)
 {
+	Engine *e;
+	int ok;
 	if (g_e) return 1;
-	g_e = alloc_own(sizeof *g_e);
-	if (!g_e) return 0;
-	g_e->flag = alloc_own(PAGES);
-	g_e->index = alloc_own(PAGES * 2);
-	g_e->regs = alloc_own(MAX_REGIONS * sizeof(Region));
-	g_e->gimg = alloc_own(RB_MAX_CHARS * NET_CHAR_IMAGE_SIZE);
-	g_e->gnow = alloc_own(NET_CHAR_IMAGE_SIZE);
-	g_e->omask = alloc_own(RB_MAX_PAGES * 128);
-	g_e->tmask = alloc_own(RB_MAX_PAGES * 128);
-	g_e->endc = alloc_own(RB_MAX_PAGES * 0x1000);
-	if (!g_e->flag || !g_e->index || !g_e->regs || !g_e->gimg || !g_e->gnow || !g_e->omask || !g_e->tmask || !g_e->endc) return 0;
-	for (u32 s = 0; s < RB_SLOTS; s++)
-		if (!(g_e->slot[s] = alloc_own(RB_MAX_PAGES * 0x1000))) return 0;
+	if (!(e = alloc_own(sizeof *e))) return 0;
+	e->flag = alloc_own(PAGES);
+	e->index = alloc_own(PAGES * 2);
+	e->regs = alloc_own(MAX_REGIONS * sizeof(Region));
+	e->gimg = alloc_own(RB_MAX_CHARS * NET_CHAR_IMAGE_SIZE);
+	e->gnow = alloc_own(NET_CHAR_IMAGE_SIZE);
+	e->omask = alloc_own(RB_MAX_PAGES * 128);
+	e->tmask = alloc_own(RB_MAX_PAGES * 128);
+	e->endc = alloc_own(RB_MAX_PAGES * 0x1000);
+	ok = e->flag && e->index && e->regs && e->gimg && e->gnow && e->omask && e->tmask && e->endc;
+	for (u32 s = 0; ok && s < RB_SLOTS; s++)
+		ok = (e->slot[s] = alloc_own(RB_MAX_PAGES * 0x1000)) != 0;
+	if (!ok) {
+		free_own(e->flag);
+		free_own(e->index);
+		free_own(e->regs);
+		free_own(e->gimg);
+		free_own(e->gnow);
+		free_own(e->omask);
+		free_own(e->tmask);
+		free_own(e->endc);
+		for (u32 s = 0; s < RB_SLOTS; s++) free_own(e->slot[s]);
+		free_own(e);
+		return 0;
+	}
+	g_e = e;
 	CreateThread(0, 0x10000, rb_watchdog, 0, 0, 0);
 	rb_hook_alloc();
 	return AddVectoredExceptionHandler(1, (void *)rb_fault) != 0;
@@ -2812,7 +2859,18 @@ static int alloc_tables(void)
 	g_n_frame = alloc_own(PAGES * 2);
 	g_n_seen = alloc_own(PAGES * 2);
 	g_regions = alloc_own(MAX_REGIONS * sizeof(Region));
-	return g_h0 && g_h1 && g_n_async && g_n_tick && g_n_frame && g_n_seen && g_regions;
+	if (g_h0 && g_h1 && g_n_async && g_n_tick && g_n_frame && g_n_seen && g_regions) return 1;
+	free_own(g_h0);   /* (g_h0 alone said "done" to the next try) */
+	free_own(g_h1);
+	free_own(g_n_async);
+	free_own(g_n_tick);
+	free_own(g_n_frame);
+	free_own(g_n_seen);
+	free_own(g_regions);
+	g_h0 = g_h1 = 0;
+	g_n_async = g_n_tick = g_n_frame = g_n_seen = 0;
+	g_regions = 0;
+	return 0;
 }
 
 /* ---- Step 4d: net.c's rollback ------------------------------------------------------------ */
@@ -2821,8 +2879,10 @@ static int alloc_tables(void)
 int rollback_net_begin(void)
 {
 	if (!alloc_tables() || !rb_alloc()) {
-		log_msg("rollback: out of memory, the game can't roll back");
-		g_e = 0;
+		u32 total, largest;
+		rollback_free_space(&total, &largest);
+		log_msg("rollback: out of memory, the game can't roll back (Oni's free address space: %u MB, the largest piece %u MB)",
+		        total, largest);
 		return 0;
 	}
 	if (g_e->active) rb_reset("a new match");
