@@ -898,6 +898,12 @@ static void ONI_FC timer_display(void *timer)
 			y += g_line_height + LINE_GAP;
 		}
 		if (players_one_moveset()) y = draw_one_moveset(width, y);
+		if (players_one_family() >= 0) {   /* One Character: who everyone plays */
+			char line[80];
+			fmt(line, "Everyone plays %s", char_menu_family_label(players_one_family()));
+			text(line, width / 2, y, CENTER, YELLOW);
+			y += g_line_height + LINE_GAP;
+		}
 	}
 	if (h.state == NETHUD_MATCH && h.warmup && !char_menu_open()) y = draw_lobby(&h, width, y);
 	if ((h.state == NETHUD_LOBBY || (h.state == NETHUD_MATCH && h.warmup && !h.over)) && !char_menu_open())

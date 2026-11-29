@@ -33,7 +33,7 @@ Arklite's aim is to be the Oni update that never came.
 
 - **HUD scaling** (50–300%) and **HUD centering** for wide screens.
 - **Bigger menus and mouse arrow** that stay sharp.
-- **Rebind every key**, and set up **player 2's controller**.
+- **Rebind every key**.
 - **Mouse sensitivity** with a slider or an exact value.
 - **Sound, Music and Voice volume**, and an **FPS counter**.
 - **Transparent pause menu**, with the music still playing if you like.

@@ -15,7 +15,7 @@
  *             [reports] send turns them off, under a warning: a 2-player match needs both PCs'.)
  *   Input     Mouse sensitivity (more_options.c), Invert mouse (Oni's), the key bindings table
  *             (keys.c: Oni's actions in key_config.txt, Arklite's keys in Arklite.ini).
- *   Controller  Player 2's controller (players.c): which one (and whether it's connected), aim
+ *   Controller  (greyed out for now: PAGE_OFF) Player 2's controller (players.c): which one (and whether it's connected), aim
  *             speed, vertical aim, dead zone, Invert Y, fine aim, left-handed sticks, and its
  *             buttons in a table like the keys' (a click on a cell, then a button).
  *   Other     Screenshots: JPEG, PNG or BMP and the JPEG quality (screenshot.c); "Skip original
@@ -114,6 +114,9 @@ enum {
 };
 enum { PAGE_DISPLAY, PAGE_AUDIO, PAGE_GAMEPLAY, PAGE_INPUT, PAGE_CONTROLLER, PAGE_OTHER, PAGES };
 static const char *const g_pageNames[PAGES] = { "Display", "Audio", "Gameplay", "Input", "Controller", "Other" };
+/* The Controller tab is greyed out for now (user, 2026-11-29: "We'll enable it later"); its page
+ * is still built, only never shown */
+#define PAGE_OFF(p) ((p) == PAGE_CONTROLLER)
 
 #define BUTTON_W   130
 #define BUTTON_H   40
@@ -319,6 +322,20 @@ static void show_sens_field(void)
 
 static void show_status(void);
 
+/* Menu UI Scale: 100% up to what this resolution fits, greyed out when 100% is all; a setting above
+ * that shows, and works, as the most it fits. The range too: Apply changes what fits. */
+static void show_menu_scale(void)
+{
+	int fit = menu_scale_fit(), menu = g_cur.mo[MO_MENU_SCALE] < fit ? g_cur.mo[MO_MENU_SCALE] : fit;
+	WMtWindow *s = item(ID_MENU_SCALE);
+	if (s) {
+		WMrSlider_SetRange(s, 0, (fit - 100) / MO_MENU_SCALE_STEP);
+		WMrWindow_SetEnabled(s, fit > 100);
+	}
+	set_slider(ID_MENU_SCALE, (menu - 100) / MO_MENU_SCALE_STEP);
+	value_percent(V_MENU_SCALE, menu);
+}
+
 static void show_all(void)
 {
 	char text[16];
@@ -342,11 +359,7 @@ static void show_all(void)
 	value_percent(V_PAUSE_BG, g_cur.mo[MO_PAUSE_BG]);
 	set_slider(ID_CURSOR, (g_cur.mo[MO_CURSOR] - MO_CURSOR_MIN) / MO_CURSOR_STEP);
 	value_percent(V_CURSOR, g_cur.mo[MO_CURSOR]);
-	{   /* (a setting above what this resolution fits shows, and works, as the most it fits) */
-		int menu = g_cur.mo[MO_MENU_SCALE] < menu_scale_fit() ? g_cur.mo[MO_MENU_SCALE] : menu_scale_fit();
-		set_slider(ID_MENU_SCALE, (menu - 100) / MO_MENU_SCALE_STEP);
-		value_percent(V_MENU_SCALE, menu);
-	}
+	show_menu_scale();
 	set_check(ID_FPS, g_cur.mo[MO_SHOW_FPS]);
 	set_check(ID_SKIP_STOCK, g_cur.mo[MO_SKIP_STOCK]);
 	set_check(ID_MENU_REDRAW, g_cur.mo[MO_MENU_REDRAW]);
@@ -655,13 +668,14 @@ static int g_lastPage = PAGE_DISPLAY;
 
 static void show_page(int page)
 {
+	if (PAGE_OFF(page)) page = PAGE_DISPLAY;
 	WMrWindow_SetFocus(g_dialog);   /* a field being edited is done before it hides */
 	if (g_capRow >= 0) capture_end();
 	for (int p = 0; p < PAGES; p++)
 		for (int i = 0; i < g_pageN[p]; i++) WMrWindow_SetVisible(g_pageWin[p][i], p == page);
 	g_page = page;
 	WMrDialog_CheckRadio(g_dialog, ID_TAB, ID_TAB + PAGES - 1, ID_TAB + (u32)page);
-	for (int p = 0; p < PAGES; p++) if (g_tabs[p]) WIN_TEXTCOLOR(g_tabs[p]) = p == page ? WHITE : UI_ORANGE;
+	for (int p = 0; p < PAGES; p++) if (g_tabs[p]) WIN_TEXTCOLOR(g_tabs[p]) = PAGE_OFF(p) ? UI_GRAY : p == page ? WHITE : UI_ORANGE;
 	if (g_pageTitle) ui_set_text(g_pageTitle, g_pageNames[page]);
 	show_status();
 }
@@ -818,10 +832,9 @@ static void build_display(void)
 	slider(ID_PAUSE_BG, UI_Y(6), 0, 100, V_PAUSE_BG);
 	label("Cursor Scale:", LABEL_X, UI_Y(7), LABEL_W);
 	slider(ID_CURSOR, UI_Y(7), 0, (MO_CURSOR_MAX - MO_CURSOR_MIN) / MO_CURSOR_STEP, V_CURSOR);
-	/* Menu UI Scale: 100% up to what fits this resolution (menu_scale.c); greyed out when 100% is all */
+	/* Menu UI Scale (menu_scale.c): its range and greying from what fits, in show_menu_scale */
 	label("Menu UI Scale:", LABEL_X, UI_Y(8), LABEL_W);
 	slider(ID_MENU_SCALE, UI_Y(8), 0, (menu_scale_fit() - 100) / MO_MENU_SCALE_STEP, V_MENU_SCALE);
-	if (item(ID_MENU_SCALE)) WMrWindow_SetEnabled(item(ID_MENU_SCALE), menu_scale_fit() > 100);
 	/* (narrow: its row sits level with Apply, which starts at x VALUE_X + VALUE_W - 25 - BUTTON_W) */
 	checkbox("Show FPS", ID_FPS, LABEL_X, UI_Y(9), VALUE_X + VALUE_W - 25 - BUTTON_W - 10 - LABEL_X);
 #undef UI_Y
@@ -1047,6 +1060,7 @@ static void options_init(WMtWindow *dialog)
 	for (int p = 0; p < PAGES; p++)
 		g_tabs[p] = ui_add(dialog, g_row, close, 0, WIN_STYLE(close) | BNcStyle_Toggle, g_pageNames[p], ID_TAB + (u32)p,
 		                   39, 68 + 48 * p, BUTTON_W, BUTTON_H);   /* (user, 2026-11-20: 4 right and 22 down of 35, 46) */
+	for (int p = 0; p < PAGES; p++) if (g_tabs[p] && PAGE_OFF(p)) WMrWindow_SetEnabled(g_tabs[p], 0);
 	ui_add(dialog, g_row, close, 0, ~0u, "Reset All", ID_RESET, 440, 428, BUTTON_W, BUTTON_H);
 	ui_set_text(close, "Back");
 	ui_set_frame(close, 30, 428, BUTTON_W, BUTTON_H);
@@ -1118,6 +1132,9 @@ static void apply_resolution(void)
 	log_msg("options: resolution item %d applied", g_cur.res);
 	g_original(g_dialog, WMcMessage_MenuCommand, (u32)g_cur.res, (u32)res);
 	g_saved.res = g_cur.res = current_mode();
+	g_refreshing = 1;
+	show_menu_scale();   /* (the desktop has its new size now: WMrSetResolution, in the stock handler) */
+	g_refreshing = 0;
 }
 
 /* ---- Messages ---------------------------------------------------------------------------------- */
@@ -1202,6 +1219,7 @@ static int check_of(u32 id) { WMtWindow *b = item(id); return b && WMrCheckBox_G
 static void note_click(u32 id)
 {
 	if (id >= ID_TAB && id < ID_TAB + PAGES) {
+		if (PAGE_OFF((int)(id - ID_TAB))) return;
 		show_page((int)(id - ID_TAB));
 		return;
 	}

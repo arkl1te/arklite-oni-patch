@@ -1205,6 +1205,18 @@ void ui_list_draw_text(u32 p2, int x, int width, const char *text, u32 color)
 	list_draw_text_font(p2, x, width, text, color, 0);
 }
 
+/* A line through text drawn at x in the row. Oni's window draw has no lines (DCrDraw_Line is empty in
+ * OniFoxed) and its text no strikeout, so it's hyphens, which sit at a strike's height: half a
+ * hyphen apart so their gaps close, the last one ending where the text does. bold: the font's style */
+static void list_strike_text(u32 p2, int x, const char *text, u32 color, const UiFont *font, int bold)
+{
+	int w = ui_text_width_style(text, bold), hw = ui_text_width_style("-", bold), step = hw / 2 > 0 ? hw / 2 : 1;
+
+	if (hw <= 0 || w < hw) return;
+	for (int px = 0; px + hw < w; px += step) list_draw_text_font(p2, x + px, hw + 2, "-", color, font);
+	list_draw_text_font(p2, x + w - hw, hw + 2, "-", color, font);
+}
+
 int ui_list_draw_row(u32 p2, u32 color)
 {
 	if (!p2) return 0;
@@ -1405,6 +1417,7 @@ static u32 g_hostMapBytes;
  * ROW_RULE a line across) */
 enum { ROW_MOD, ROW_HEAD, ROW_PAIR, ROW_ITEM, ROW_TEXT, ROW_COLS, ROW_PLAYER, ROW_PICTURE, ROW_RULE };
 typedef struct { char name[64], size[64], third[16]; int kind, arg; } ModRow;
+#define ROW_STRUCK 1   /* a ROW_ITEM's arg: struck through, in gray (a mutator another one cancels) */
 static ModRow g_mods[MAX_MODS + 1];
 static int g_nmods;
 
@@ -1927,7 +1940,9 @@ static int mods_draw_row(u32 p2)
 			else return 1;
 		}
 		if (!m->size[0] || m->kind == ROW_PAIR) {
-			list_draw_text_font(p2, x, width - 6 - x, m->kind == ROW_PAIR ? m->size : m->name, UI_ORANGE, &g_rowPlain);
+			int struck = m->kind == ROW_ITEM && m->arg == ROW_STRUCK;
+			list_draw_text_font(p2, x, width - 6 - x, m->kind == ROW_PAIR ? m->size : m->name, struck ? UI_GRAY : UI_ORANGE, &g_rowPlain);
+			if (struck) list_strike_text(p2, x, m->name, UI_GRAY, &g_rowPlain, 0);
 			return 1;
 		}
 		sw = ui_text_width_style(m->size, 0);
@@ -1962,17 +1977,21 @@ static const Mutator g_mutatorList[] = {
 	{ NET_MUT_FAST_BALL, "Fast Ball", "The Super Ball Gun's ball flies twice as fast." },
 	{ NET_MUT_BOMBS, "Bombs For Days", "Everyone dies as the Mad Bomber does: a blast 3 seconds later." },
 	{ NET_MUT_JAMMING, "Jamming Guns", "A shot may jam its gun (5%, max once per 0.3 s): reload it 1-3 times." },
-	{ NET_MUT_ONE_MOVESET, "One Moveset", "A match picks one random moveset; everyone starts as a random character with it." },
+	{ NET_MUT_ONE_MOVESET, "One Moveset", "Everyone starts as a random character of the match's random moveset." },
+	{ NET_MUT_ONE_CHARACTER, "One Character", "A match picks one random character for all: any of its variations." },
 	{ NET_MUT_SHORT_GRABS, "Short Grabs", "Throws grab from 25% less far: get closer to throw." },
 };
 #define MUTATORS ((int)(sizeof g_mutatorList / sizeof g_mutatorList[0]))
 enum { ID_MUT_OK = 1, ID_MUT_CANCEL = 2, ID_MUT_AVAILABLE = 100, ID_MUT_ENABLED = 101 };
 #define MUT_W 560
-#define MUT_H 330
+#define MUT_H 350
+#define MUT_DIM_ALPHA 51   /* the dark layer over the Host page while the popup is open: 20% */
 
 static u32 g_hostMutators, g_mutEdit;     /* the Host page's, and the popup's while it's open */
-static WMtWindow *g_hostMutLabel, *g_mutList[2], *g_mutAbout;
+static WMtWindow *g_hostMutLabel, *g_mutList[2], *g_mutAbout, *g_mutWhy;
 static int g_mutSel[2] = { -1, -1 };
+static int g_mutShown = -1;               /* the mutator whose description shows */
+static u32 g_mutShownEdit;                /* ...and g_mutEdit then (the reason follows its changes) */
 static void *g_mutHookOld;
 
 static int mutators_count(u32 bits)
@@ -1991,6 +2010,25 @@ static void mutators_label(void)
 	ui_set_text_fit(g_hostMutLabel, text);
 }
 
+/* Mutator i's description, and under it, when it's enabled but another one cancels it, why it's gray */
+static void mutators_show(int i)
+{
+	char why[128];
+	u32 bit;
+
+	g_mutShown = i;
+	g_mutShownEdit = g_mutEdit;
+	why[0] = 0;
+	if (i < 0 || i >= MUTATORS) return;
+	ui_set_text_fit(g_mutAbout, g_mutatorList[i].about);
+	bit = g_mutatorList[i].bit;
+	if (net_mutators_cancelled(g_mutEdit) & bit)
+		for (int j = 0; j < MUTATORS && !why[0]; j++)   /* the one without which it would play */
+			if (j != i && (g_mutEdit & g_mutatorList[j].bit) && !(net_mutators_cancelled(g_mutEdit & ~g_mutatorList[j].bit) & bit))
+				fmt(why, "Incompatible with %s", g_mutatorList[j].name);
+	if (g_mutWhy) ui_set_text_fit(g_mutWhy, why);
+}
+
 /* The two lists from g_mutEdit; select: the mutator to select where it is now (-1 none) */
 static void mutators_fill(int select)
 {
@@ -2005,7 +2043,7 @@ static void mutators_fill(int select)
 		}
 		g_mutSel[l] = g_mutList[l] ? (int)WMrMessage_Send(g_mutList[l], LBcMessage_GetSelection, 0, 0) : -1;
 	}
-	if (select >= 0) ui_set_text_fit(g_mutAbout, g_mutatorList[select].about);
+	if (select >= 0) mutators_show(select);
 }
 
 static int mutators_selected(int l)
@@ -2024,8 +2062,9 @@ static void mutators_frame(void)
 		if (row == g_mutSel[l]) continue;
 		g_mutSel[l] = row;
 		int i = mutators_selected(l);
-		if (i >= 0) ui_set_text_fit(g_mutAbout, g_mutatorList[i].about);
+		if (i >= 0) mutators_show(i);
 	}
+	if (g_mutEdit != g_mutShownEdit) mutators_show(g_mutShown);
 }
 
 static u8 ONI_FC mutators_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
@@ -2040,7 +2079,8 @@ static u8 ONI_FC mutators_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 		WMtWindow *outline = find_child(dialog, 0, 0);
 		int gap = (MUT_W - 2 * BUTTON_W) / 3;
 
-		g_mutList[0] = g_mutList[1] = g_mutAbout = 0;
+		g_mutList[0] = g_mutList[1] = g_mutAbout = g_mutWhy = 0;
+		g_mutShown = -1;
 		if (!label || !ok || !cancel || !outline) {
 			log_msg("mutators: the New Game popup's controls are missing");
 			return 1;
@@ -2063,13 +2103,30 @@ static u8 ONI_FC mutators_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 		WIN_STYLE(label) &= ~0x60000u;   /* left */
 		ui_set_frame(label, 25, 236, MUT_W - 50, 20);
 		ui_set_text(label, "Double-click a mutator to move it to the other list.");
+		g_mutWhy = ui_label(dialog, label, label, "", 25, 256, MUT_W - 50, 20, UI_LEFT);
+		if (g_mutWhy) WIN_TEXTCOLOR(g_mutWhy) = UI_YELLOW;
 		ui_set_text(ok, "OK");
-		ui_set_frame(ok, gap, 274, BUTTON_W, BUTTON_H);
+		ui_set_frame(ok, gap, 294, BUTTON_W, BUTTON_H);
 		ui_set_text(cancel, "Cancel");
-		ui_set_frame(cancel, 2 * gap + BUTTON_W, 274, BUTTON_W, BUTTON_H);
+		ui_set_frame(cancel, 2 * gap + BUTTON_W, 294, BUTTON_W, BUTTON_H);
 		mutators_fill(-1);
 		if (g_mutList[0]) WMrWindow_SetFocus(g_mutList[0]);
 		return 1;
+	}
+	if (msg == WMcMessage_Paint) {   /* the Host page behind it darker (drawn before the popup's children) */
+		WMtWindow *desktop = *(WMtWindow **)0x5e9970;   /* WMgDesktop (the popup is top-level: no parent) */
+		if (desktop && (g_symWhite || (g_symWhite = hud_solid(0xffff, "arklite_menu_white"))))
+			hud_rect_shade(g_symWhite, 0, 0, WIN_W(desktop), WIN_H(desktop), 0xff000000u, MUT_DIM_ALPHA);
+		return 0;
+	}
+	if (msg == LBcMessage_DrawRow && id == ID_MUT_ENABLED && p2) {   /* a cancelled one struck through, in gray */
+		u32 i = *(const u32 *)(p2 + 0x1c);   /* the item data: its g_mutatorList index */
+		WMtWindow *list = *(WMtWindow *const *)(p2 + 4);
+		if (i < (u32)MUTATORS && (net_mutators_cancelled(g_mutEdit) & g_mutatorList[i].bit)) {
+			ui_list_draw_row(p2, UI_GRAY);
+			list_strike_text(p2, 0, g_mutatorList[i].name, UI_GRAY, 0, !list || WIN_BOLD(list));
+			return 1;
+		}
 	}
 	if (msg == LBcMessage_DrawRow && (id == ID_MUT_AVAILABLE || id == ID_MUT_ENABLED)) return (u8)ui_list_draw_row(p2, UI_ORANGE);
 	if (msg != WMcMessage_Command) return 0;
@@ -2098,7 +2155,7 @@ static void mutators_open(void)
 	g_mutHookOld = ui_frame_hook(mutators_frame);
 	WMrDialog_ModalBegin(WMcDialogID_NewGame, 0, mutators_proc, 0, &ok);
 	ui_frame_hook(g_mutHookOld);
-	g_mutList[0] = g_mutList[1] = g_mutAbout = 0;
+	g_mutList[0] = g_mutList[1] = g_mutAbout = g_mutWhy = 0;
 	if (ok == 1) {
 		g_hostMutators = g_mutEdit;
 		mutators_label();
@@ -2339,6 +2396,7 @@ static int host_read(WMtWindow *dialog, char *name, u32 *port, u32 *players, u32
 	WritePrivateProfileStringA("host", "jamming_guns", *rules & NET_MUT_JAMMING ? "1" : "0", ini_path());
 	WritePrivateProfileStringA("host", "one_moveset", *rules & NET_MUT_ONE_MOVESET ? "1" : "0", ini_path());
 	WritePrivateProfileStringA("host", "short_grabs", *rules & NET_MUT_SHORT_GRABS ? "1" : "0", ini_path());
+	WritePrivateProfileStringA("host", "one_character", *rules & NET_MUT_ONE_CHARACTER ? "1" : "0", ini_path());
 	{
 		char motd[NET_MOTD_MAX];
 		edit_text(WMrDialog_GetItemByID(dialog, ID_HOST_MOTD), motd, sizeof motd);
@@ -3063,7 +3121,8 @@ static void join_contents_rows(const Bookmark *b)
 	else {
 		int any = 0;
 		for (int m = 0; m < MUTATORS; m++)
-			if (b->info.rules & g_mutatorList[m].bit) mods_row_kind(ROW_ITEM, g_mutatorList[m].name, ""), any = 1;
+			if (b->info.rules & g_mutatorList[m].bit)
+				mods_row_full(ROW_ITEM, g_mutatorList[m].name, "", "", net_mutators_cancelled(b->info.rules) & g_mutatorList[m].bit ? ROW_STRUCK : 0), any = 1;
 		if (!any) mods_row_kind(ROW_ITEM, "None", "");
 	}
 	mods_row_kind(ROW_HEAD, "Mods:", "");

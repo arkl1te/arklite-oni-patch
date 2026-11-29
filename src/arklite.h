@@ -412,13 +412,17 @@ void net_menu_host(u32 port, const char *name, u32 max_players, u32 time_limit, 
 #define NET_MUT_JAMMING       512 /* each shot may jam the gun: drops and a reload fix it (mutators.c) */
 #define NET_MUT_ONE_MOVESET   1024 /* a match: everyone plays a random character with the one moveset it picks (players.c, char_menu.c) */
 #define NET_MUT_SHORT_GRABS   2048 /* throws grab from 25% less far (mutators.c) */
-#define NET_MUTATORS_ALL      4095
+#define NET_MUT_ONE_CHARACTER 4096 /* a match: everyone plays one character the match picks, any of its variations;
+                                      it cancels One Moveset (net_mutators_cancelled; players.c, char_menu.c) */
+#define NET_MUTATORS_ALL      8191
 int  net_mutator(u32 bit);             /* the game has that mutator (never when not networked) */
+u32  net_mutators_cancelled(u32 rules); /* the mutators of rules that another one of them turns off (One Character: One Moveset) */
 u32  net_char_rules(void);             /* NET_CHARS_*: the game's (every one when not networked) */
 u32  net_protocol(void);              /* this Arklite's network protocol (net.c PROTO) */
 int  net_mutator_daodan(void);         /* the game has the Daodan mutator (never when not networked) */
 /* the mutators Arklite.ini saved: [host] mutant_muro, shinatama_hasegawa, mini_striker, daodan,
- * no_weapons, fast_screamer, fast_plasma, bombs, fast_ball, jamming_guns, one_moveset, short_grabs */
+ * no_weapons, fast_screamer, fast_plasma, bombs, fast_ball, jamming_guns, one_moveset, short_grabs,
+ * one_character */
 u32  net_host_char_rules_saved(void);
 #define NET_PLAYERS_MAX     4      /* the Host dialog's Max players: 2 to this (a dedicated server's too) */
 #define NET_PLAYER_SLOTS    5      /* the players' places: slot 0 is the host's (a dedicated server's own,
@@ -714,6 +718,7 @@ enum { UI_LEFT, UI_CENTER, UI_RIGHT };
 #define UI_ORANGE      0xffff7f00   /* the menus' text */
 #define UI_BLUE        0xff689be4   /* the Options dialog's frame headers */
 #define UI_GRAY        0xff808080   /* what can't be chosen (the Join list's other versions) */
+#define UI_YELLOW      0xffffc857   /* warnings: done, but worth a look (red only for errors) */
 #define LBcStyle_OwnerDraw 0x100000 /* the list asks its dialog to draw each row's text (msg 0x36) */
 #define LBcMessage_DrawRow 0x36
 int  ui_list_draw_row(u32 p2, u32 color);   /* from the dialog proc on msg 0x36: that row's text in color */
@@ -897,6 +902,11 @@ int  char_menu_moveset_pick(int who);       /* ...player who's random class (ONC
 void char_menu_moveset_label(char *out, unsigned size);   /* ...its characters, "Comguy, Cop" */
 void char_menu_moveset_level(void);        /* ...a level is being set up: found again when next asked */
 int  players_one_moveset(void);             /* One Moveset in a match: char_menu_moveset's id, 0 none */
+int  char_menu_pick_family(u32 seed);       /* One Character: a character (family) for this seed, the same on every PC; -1 none */
+int  char_menu_family_main(int family);     /* ...its first class (ONCC number), -1 none */
+int  char_menu_family_has(int family, int number);   /* ...the class is one of its variations, allowed */
+const char *char_menu_family_label(int family);
+int  players_one_family(void);              /* One Character in a match: the family everyone plays, -1 none */
 const char *net_ready_command(int on);      /* /ready (1), /unready (0): 0 asked, else why not */
 int  char_menu_class_female(const char *name);   /* a woman (the Daodan mutator's particles) */
 void respawn_fx_level0_changed(void);  /* its base classes come from the new level 0 */

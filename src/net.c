@@ -175,12 +175,13 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           33   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+#define PROTO           34   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
                                  28: and a sequence number with the receiver's counts ("Lost input packets");
                                  29: their inputs as changes ("Inputs as changes"); 30: packed ("Compact input packets");
                                  31: the Short Grabs mutator (NET_MUT_SHORT_GRABS); 32: One Moveset, the Female
                                  Scientist's moves on multiplayer maps, and the server info's version (PktInfo);
-                                 33: the queue to play (PktStatus.queue, "The queue to play") */
+                                 33: the queue to play (PktStatus.queue, "The queue to play"); 34: the One Character
+                                 mutator again, beside One Moveset (NET_MUT_ONE_CHARACTER) */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -1251,14 +1252,15 @@ static void set_char_rules(u32 rules, const char *whose)
 {
 	if (rules == g_char_rules) return;
 	g_char_rules = rules;
-	log_msg("net: %s mutators %03x: Mutant Muro %s, Shinatama and Hasegawa %s, Mini Striker %s, Daodan %s, No Weapons %s, "
-	        "Fast Screamer %s, Fast Plasma %s, Fast Ball %s, Bombs For Days %s, Jamming Guns %s, One Moveset %s, Short Grabs %s", whose, rules,
+	log_msg("net: %s mutators %04x: Mutant Muro %s, Shinatama and Hasegawa %s, Mini Striker %s, Daodan %s, No Weapons %s, "
+	        "Fast Screamer %s, Fast Plasma %s, Fast Ball %s, Bombs For Days %s, Jamming Guns %s, One Moveset %s, Short Grabs %s, "
+	        "One Character %s", whose, rules,
 	        rules & NET_CHARS_MUTANT_MURO ? "on" : "off", rules & NET_CHARS_SHINATAMA ? "on" : "off",
 	        rules & NET_CHARS_MINI_STRIKER ? "on" : "off", rules & NET_MUT_DAODAN ? "on" : "off",
 	        rules & NET_MUT_NO_WEAPONS ? "on" : "off", rules & NET_MUT_FAST_SCREAMER ? "on" : "off",
 	        rules & NET_MUT_FAST_PLASMA ? "on" : "off", rules & NET_MUT_FAST_BALL ? "on" : "off",
-	        rules & NET_MUT_BOMBS ? "on" : "off", rules & NET_MUT_JAMMING ? "on" : "off", rules & NET_MUT_ONE_MOVESET ? "on" : "off",
-	        rules & NET_MUT_SHORT_GRABS ? "on" : "off");
+	        rules & NET_MUT_BOMBS ? "on" : "off", rules & NET_MUT_JAMMING ? "on" : "off", rules & NET_MUT_ONE_MOVESET ? net_mutators_cancelled(rules) & NET_MUT_ONE_MOVESET ? "cancelled" : "on" : "off",
+	        rules & NET_MUT_SHORT_GRABS ? "on" : "off", rules & NET_MUT_ONE_CHARACTER ? "on" : "off");
 	char_menu_rules_changed();
 }
 
@@ -11198,7 +11200,13 @@ void net_menu_local(void)
 u32 net_char_rules(void) { return g_mode == NET_OFF ? NET_CHARS_ALL : g_char_rules & NET_CHARS_ALL; }
 
 u32 net_protocol(void) { return PROTO; }
-int net_mutator(u32 bit) { return g_mode != NET_OFF && (g_char_rules & bit); }
+int net_mutator(u32 bit) { return g_mode != NET_OFF && (g_char_rules & bit) && !(net_mutators_cancelled(g_char_rules) & bit); }
+
+/* Both may be on (the Mutators popup and the Join page's Contents strike the cancelled one through) */
+u32 net_mutators_cancelled(u32 rules)
+{
+	return rules & NET_MUT_ONE_CHARACTER ? rules & NET_MUT_ONE_MOVESET : 0;
+}
 int net_mutator_daodan(void) { return net_mutator(NET_MUT_DAODAN); }
 
 u32 net_host_char_rules_saved(void)
@@ -11213,9 +11221,9 @@ u32 net_host_char_rules_saved(void)
 	       (GetPrivateProfileIntA("host", "bombs", 0, ini_path()) ? NET_MUT_BOMBS : 0) |
 	       (GetPrivateProfileIntA("host", "fast_ball", 0, ini_path()) ? NET_MUT_FAST_BALL : 0) |
 	       (GetPrivateProfileIntA("host", "jamming_guns", 0, ini_path()) ? NET_MUT_JAMMING : 0) |
-	       (GetPrivateProfileIntA("host", "one_moveset", GetPrivateProfileIntA("host", "one_character", 0, ini_path()), ini_path()) ?
-	        NET_MUT_ONE_MOVESET : 0) |
-	       (GetPrivateProfileIntA("host", "short_grabs", 0, ini_path()) ? NET_MUT_SHORT_GRABS : 0);
+	       (GetPrivateProfileIntA("host", "one_moveset", 0, ini_path()) ? NET_MUT_ONE_MOVESET : 0) |
+	       (GetPrivateProfileIntA("host", "short_grabs", 0, ini_path()) ? NET_MUT_SHORT_GRABS : 0) |
+	       (GetPrivateProfileIntA("host", "one_character", 0, ini_path()) ? NET_MUT_ONE_CHARACTER : 0);
 }
 
 void net_menu_host(u32 port, const char *name, u32 max_players, u32 time_limit, int score_limit, u32 char_rules)

@@ -73,7 +73,11 @@
  * its moves (no choice, as the F2 menu sends until a player picks in the match) becomes that
  * player's own random pick, a character and variation with those moves, from the seed and the
  * player's slot: everyone changes into theirs at the match's start, and picks only among the
- * moveset's characters, at the next respawn, until the match ends. Elsewhere (the warm-up, a game alone) a living player doesn't have to
+ * moveset's characters, at the next respawn, until the match ends. With One Character
+ * (NET_MUT_ONE_CHARACTER, players_one_family; it cancels One Moveset) a match picks one
+ * character from its spawn seed, and every choice the tick notes that isn't one of its variations
+ * becomes its main class: everyone changes into it at the match's start, and picks only among its
+ * variations, at the next respawn, until the match ends. Elsewhere (the warm-up, a game alone) a living player doesn't have to
  * die: a new choice changes their class at once, wherever they are, as the shapeshifter cheat does (0x4d7c30: ECX the character, EDX the ONCC; called from
  * utility input at 0x4f62fb). It swaps the class (char +0xc) and its animations in place, so
  * position, health, weapons and inventory stay. Choosing the map's class goes back to the class
@@ -775,6 +779,11 @@ static void note_choice(int who, const u32 *rec)
 	}
 	/* One Moveset (char_menu.c): a choice without the match's moves is the player's random pick */
 	if (players_one_moveset() && !char_menu_moveset_has(g_class[who])) g_class[who] = char_menu_moveset_pick(who);
+	/* One Character (char_menu.c): a match holds every choice to its character's variations */
+	{
+		int f = players_one_family(), main;
+		if (f >= 0 && !char_menu_family_has(f, g_class[who]) && (main = char_menu_family_main(f)) >= 0) g_class[who] = main;
+	}
 	g_noted[who] = 1;
 	daodan_log(who);
 	emote_tick(who, rec[11]);
@@ -1621,9 +1630,28 @@ u32 players_over_tick(void) { return g_limits_on ? g_over_tick : 0; }
 
 u32 players_sudden_tick(void) { return g_limits_on ? g_sudden : 0; }
 
+/* One Character: the match's character, from its spawn seed (the same on every PC: set before the
+ * level loads from the host's match seed, net.c); -1 in the warm-up, the lobby, or without the
+ * mutator. Picked again when the seed or the host's rules change, so a new match picks anew. */
+int players_one_family(void)
+{
+	static u32 seed, rules;
+	static int family = -1, known;
+
+	if (!g_limits_on || !net_mutator(NET_MUT_ONE_CHARACTER)) return -1;
+	if (!known || seed != g_spawn_seed || rules != net_char_rules()) {
+		known = 1;
+		seed = g_spawn_seed;
+		rules = net_char_rules();
+		family = char_menu_pick_family(seed ^ 0x6a09e667u);
+		log_msg("players: One Character: everyone plays %s this match", family >= 0 ? char_menu_family_label(family) : "(no character found)");
+	}
+	return family;
+}
+
 /* One Moveset: the match's moveset (char_menu.c), from its spawn seed (the same on every PC: set
  * before the level loads from the host's match seed, net.c); 0 in the warm-up, the lobby, or
- * without the mutator. Picked again when the seed or the host's rules change, so a new match
+ * without the mutator (One Character cancels it: net_mutators_cancelled). Picked again when the seed or the host's rules change, so a new match
  * picks anew. */
 int players_one_moveset(void)
 {

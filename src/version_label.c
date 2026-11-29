@@ -4,7 +4,8 @@
  *
  * Drawn with OpenGL right before the swap, as a test build's label (test_build.c, the same hook in
  * screenshot.c, so F12 shots have it), but from a real font: GDI draws the line once in Tahoma at
- * the menus' size (Oni's menu text is 9 point, a 12 px em, times Menu UI Scale), white on black
+ * the menus' size (Oni's menu text is 9 point, a 12 px em, times the scale the menus are drawn at:
+ * Menu UI Scale, at most what the resolution fits, so it follows Apply), white on black
  * with grayscale antialiasing, and its coverage becomes the alpha of white pixels that
  * glDrawPixels puts on screen. No texture: Oni names its own GL textures. Every GL state touched is
  * pushed and popped. The version is the VERSION file's (ARKLITE_VERSION up to its "+commit"). */
@@ -256,7 +257,7 @@ void version_label_present(void *dc)
 
 	if (ONrLevel_GetCurrent()) return;   /* a level (its pause menu too): no label */
 	if (g_failed || !(win = WindowFromDC(dc)) || !GetClientRect(win, &r) || r.right <= 0 || r.bottom <= 0 || !gl_load()) return;
-	scale = menu_scale_percent();
+	scale = (int)(menu_scale_now() * 100.0f + 0.5f);   /* the menus' own: the setting, at most what this resolution fits */
 	if (scale < 100) scale = 100;
 	em = (EM_PX * scale + 50) / 100;
 	if (em != g_em) make(em);
