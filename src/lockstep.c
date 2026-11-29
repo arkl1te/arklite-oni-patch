@@ -1608,6 +1608,7 @@ void lockstep_glass_rewound(void)
 
 static void ai_rules(int on);   /* ("AIs in network games", below) */
 static void phys_check_level(void);   /* ("Physics contexts in network games", below) */
+static void corpses_level_begin(void);   /* ("Corpses in multiplayer games", below) */
 
 /* In place of the level load's call to ONrParticle3_LevelBegin */
 static u32 glass_level_begin(void)
@@ -1621,6 +1622,7 @@ static u32 glass_level_begin(void)
 	if (net_active()) ONgGlassDetailLevel = ONcGlass_MaxDetail;   /* the same shards on every PC, whatever its graphics quality */
 	ai_rules(net_active());   /* (before any frame of the level is drawn: "AIs in network games") */
 	phys_check_level();       /* ("Physics contexts in network games") */
+	corpses_level_begin();    /* ("Corpses in multiplayer games") */
 	return r;
 }
 
@@ -1634,7 +1636,8 @@ static void glass_install(void)
 	const u8 *c = (const u8 *)ONcParticle3_LevelBeginCall;
 	if (!code_matches(ONcGlass_FlagSet - 14, site, sizeof site) || !code_matches(ONrParticle3_LevelBegin, begin, sizeof begin) ||
 	    c[0] != 0xe8 || ONcParticle3_LevelBeginCall + 5 + *(const u32 *)(c + 1) != ONrParticle3_LevelBegin) {
-		log_msg("glass: 0x%x changed: a rollback over a pane's break leaves it broken (network games can desync)", ONcGlass_FlagSet);
+		log_msg("glass: 0x%x changed: a rollback over a pane's break leaves it broken (network games can desync); "
+		        "corpses keep Oni's ring", ONcGlass_FlagSet);
 		return;
 	}
 	u8 call[5] = { 0xe8 };
@@ -1730,6 +1733,155 @@ static void corpse_install(void)
 	*(u32 *)(code + 1) = (u32)corpse_detail_stub - (0x4dcee8 + 5);
 	patch_write(0x4dcee8, code, sizeof code);
 	log_msg("dead AIs: in network games a dead AI becomes its corpse when it lies still, on every PC alike");
+}
+
+/* ---- Corpses in multiplayer games -------------------------------------------------------- *
+ * A body that stays in the level is a corpse in the level's ring (ONgLevel +0x2f8, the level's CRSA
+ * instance; OniFoxed ONtCorpseArray): +0xc static_corpses (placed in the level), +0x10 next,
+ * +0x14 max_corpses, 0x44c-byte entries from +0x18 (+0xa0 the class: 0 draws nothing). Every PC
+ * writes it in the tick: a dead AI lying still (0x4ef340 from the character update 0x4dccf0), a
+ * death delay's end (the same code inlined in 0x4ebb60), a player's respawn or leave (players.c),
+ * trigvolume_corpse (0x4dcbd0) and corpse_reset (0x4d9d50). The draw pass (0x4e1540) draws each
+ * entry with a class, the level's start (0x4d87b0) finds the placed ones' nodes. Every one of them
+ * reads the ring through ONgLevel +0x2f8. Every level has 20 entries (retail: 0-17 placed, the
+ * four Arklite maps none), so up to 20 bodies lay about a match. The ring is level data, which no
+ * rollback snapshot holds ("Broken glass in network games"): a re-run tick made its corpse again in
+ * the next entry (one body, two entries), and a corpse of a death the real input took back stayed.
+ *
+ * Now every level's load (after Oni's corpse setup) swaps the level's ring for a copy held as tick
+ * state, entry for entry (rewound with the game; Oni's own code does the rest), and both makers
+ * note the tick each entry was made (their store of next, 0x4ef439 and 0x4ebd5b, calls
+ * corpse_stub_*). In a multiplayer game (multiplayer_active: a network game, its playback, or a
+ * player 2), the end of every tick takes away each corpse made CORPSE_SECONDS ago, and every one
+ * but the newest CORPSE_KEEP, whatever the number of players. Placed corpses are the level's own
+ * and stay. Single player keeps every corpse, as stock. */
+#define ONgLevelInstance     (*(u8 **)0x5ece80)
+#define LEVEL_CORPSES        0x2f8   /* ONtLevel corpseArray */
+#define CRSA_STATIC          0xc
+#define CRSA_NEXT            0x10
+#define CRSA_MAX             0x14
+#define CRSA_ENTRIES         0x18
+#define CORPSE_SIZE          0x44c
+#define CORPSE_CLASS(e)      (*(u32 *)((e) + 0xa0))
+#define CORPSE_KEEP          6                   /* corpses kept besides the placed ones */
+#define CORPSE_SECONDS       25                  /* each one's time */
+#define CORPSE_ROOM          24                  /* entries in the copy (every level known has 20) */
+#define CORPSE_STAMPS        64
+#define ONcCorpse_MakeNext   0x4ef433            /* in 0x4ef340: mov eax,[edx+0x2f8]; mov [eax+0x10],ebx */
+#define ONcCorpse_DieNext    0x4ebd55            /* in 0x4ebb60: mov eax,[edx+0x2f8]; mov [eax+0x10],ebp */
+
+static struct {
+	u8 head[8];                                        /* the instance's header, before the pointer Oni keeps */
+	u8 ring[CRSA_ENTRIES + CORPSE_ROOM * CORPSE_SIZE];
+} g_corpses TICK_STATE __attribute__((aligned(16)));
+static u32 g_corpse_made[CORPSE_STAMPS] TICK_STATE;   /* each entry: the tick + 1 it was made in, 0: not seen made */
+static u8 *g_level_corpses;   /* the level's own ring that the copy replaces */
+static int g_corpse_stamps_on;
+
+static u8 *corpse_ring(void)
+{
+	u8 *level = ONgLevelInstance;
+	return level ? *(u8 **)(level + LEVEL_CORPSES) : 0;
+}
+
+/* A maker is about to store next: the entry at next is the one it just made */
+__attribute__((used)) static void __cdecl corpse_made(u8 *ring)
+{
+	u32 slot = *(u32 *)(ring + CRSA_NEXT);
+	if (slot < CORPSE_STAMPS && ONgGameState) g_corpse_made[slot] = GS_TICK(ONgGameState) + 1;
+}
+
+/* In place of the 9 bytes at 0x4ef433 / 0x4ebd55 (the ring into EAX, the new next into [EAX+0x10]) */
+__attribute__((naked)) static void corpse_stub_make(void)
+{
+	__asm__ volatile(
+		"movl 0x2f8(%%edx), %%eax\n\t"
+		"pushl %%eax\n\t" "pushl %%ecx\n\t" "pushl %%edx\n\t"
+		"pushl %%eax\n\t" "call %c0\n\t" "addl $4, %%esp\n\t"
+		"popl %%edx\n\t" "popl %%ecx\n\t" "popl %%eax\n\t"
+		"movl %%ebx, 0x10(%%eax)\n\t"   /* 0x4ef340's new next */
+		"ret\n" :: "i"(corpse_made));
+}
+
+__attribute__((naked)) static void corpse_stub_die(void)
+{
+	__asm__ volatile(
+		"movl 0x2f8(%%edx), %%eax\n\t"
+		"pushl %%eax\n\t" "pushl %%ecx\n\t" "pushl %%edx\n\t"
+		"pushl %%eax\n\t" "call %c0\n\t" "addl $4, %%esp\n\t"
+		"popl %%edx\n\t" "popl %%ecx\n\t" "popl %%eax\n\t"
+		"movl %%ebp, 0x10(%%eax)\n\t"   /* 0x4ebb60's new next */
+		"ret\n" :: "i"(corpse_made));
+}
+
+static void corpses_install(void)
+{
+	static const u8 make[] = { 0x8b, 0x82, 0xf8, 0x02, 0x00, 0x00, 0x89, 0x58, 0x10 };
+	static const u8 die[] = { 0x8b, 0x82, 0xf8, 0x02, 0x00, 0x00, 0x89, 0x68, 0x10 };
+	u8 code[9] = { 0xe8, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90 };
+	if (!code_matches(ONcCorpse_MakeNext, make, sizeof make) || !code_matches(ONcCorpse_DieNext, die, sizeof die)) {
+		log_msg("corpses: 0x%x or 0x%x changed: in multiplayer games corpses don't go after %d s (the newest %d still stay)",
+		        ONcCorpse_MakeNext, ONcCorpse_DieNext, CORPSE_SECONDS, CORPSE_KEEP);
+		return;
+	}
+	*(u32 *)(code + 1) = (u32)corpse_stub_make - (ONcCorpse_MakeNext + 5);
+	patch_write(ONcCorpse_MakeNext, code, sizeof code);
+	*(u32 *)(code + 1) = (u32)corpse_stub_die - (ONcCorpse_DieNext + 5);
+	patch_write(ONcCorpse_DieNext, code, sizeof code);
+	g_corpse_stamps_on = 1;
+	log_msg("corpses: in multiplayer games the newest %d stay, each for %d s, rewound with the game", CORPSE_KEEP, CORPSE_SECONDS);
+}
+
+/* At every level's load, after Oni's corpse setup (0x4d87b0 runs in 0x4f5350, before the glass hook) */
+static void corpses_level_begin(void)
+{
+	u8 *level = ONgLevelInstance, *ring;
+	u32 placed, max;
+
+	if (!level) return;
+	ring = *(u8 **)(level + LEVEL_CORPSES);
+	if (ring == g_corpses.ring) ring = g_level_corpses;   /* (the level stayed loaded with the copy in) */
+	*(u8 **)(level + LEVEL_CORPSES) = ring;
+	memset(g_corpse_made, 0, sizeof g_corpse_made);
+	if (!ring) return;
+	placed = *(u32 *)(ring + CRSA_STATIC);
+	max = *(u32 *)(ring + CRSA_MAX);
+	if (placed > max || max > CORPSE_ROOM || *(u32 *)(ring + CRSA_NEXT) >= (max > placed ? max : placed + 1)) {
+		log_msg("corpses: the level's ring (%u placed, %u entries, next %u) doesn't fit the copy: Oni's own ring, which "
+		        "rollbacks don't put back", placed, max, *(u32 *)(ring + CRSA_NEXT));
+		return;
+	}
+	memset(&g_corpses, 0, sizeof g_corpses);
+	memcpy(g_corpses.head, ring - sizeof g_corpses.head, sizeof g_corpses.head);
+	memcpy(g_corpses.ring, ring, CRSA_ENTRIES + max * CORPSE_SIZE);
+	g_level_corpses = ring;
+	*(u8 **)(level + LEVEL_CORPSES) = g_corpses.ring;
+}
+
+/* The end of every tick: in a multiplayer game, only the newest CORPSE_KEEP corpses younger than CORPSE_SECONDS stay */
+static void corpses_tick(void)
+{
+	u8 *ring = corpse_ring();
+	u32 placed, max, next, n, now, kept = 0;
+
+	if (!ring || !ONgGameState || !multiplayer_active()) return;
+	placed = *(u32 *)(ring + CRSA_STATIC);
+	max = *(u32 *)(ring + CRSA_MAX);
+	next = *(u32 *)(ring + CRSA_NEXT);
+	if (placed >= max || next < placed || next >= max) return;
+	n = max - placed;
+	now = GS_TICK(ONgGameState) + 1;
+	for (u32 k = 1; k <= n; k++) {   /* newest first: the entry before next, then back round the ring */
+		u32 slot = placed + (next - placed + n - k) % n, made;
+		u8 *e = ring + CRSA_ENTRIES + slot * CORPSE_SIZE;
+		if (!CORPSE_CLASS(e)) continue;
+		made = slot < CORPSE_STAMPS ? g_corpse_made[slot] : 0;
+		if (kept < CORPSE_KEEP && !(made && now - made >= CORPSE_SECONDS * 60u)) {
+			kept++;
+			continue;
+		}
+		CORPSE_CLASS(e) = 0;   /* (as trigvolume_corpse takes one away) */
+	}
 }
 
 /* ---- A staggered character's stun outside a stagger animation ---------------------------- *
@@ -2532,6 +2684,7 @@ static void tick_body(void *action)
 	played_tick_begin(GS_TICK(ONgGameState));
 	ONrGameState_Tick(action);
 	mutators_tick();   /* bombs going off: the scorch, the body (mutators.c) */
+	corpses_tick();    /* ("Corpses in multiplayer games") */
 	if (g_frame_particles) P3rUpdate(GS_TICK(ONgGameState) + 1, 0);   /* as the tick's own (0x4fa9bd) */
 	phys_check_end();
 }
@@ -2701,6 +2854,7 @@ void lockstep_install(void)
 	col_install();
 	glass_install();
 	corpse_install();
+	corpses_install();
 	stun_animation_install();
 	/* the tick hook tells the local RNG when a tick is running, so it's always in */
 	if (tick_ok) {

@@ -512,7 +512,8 @@ A game with player 2 is a **multiplayer game**, and in one:
   a joiner whose host stops answering goes back to its own warm-up.
 - **Players respawn**: 1.5 seconds after dying (`respawn_delay`), a dead player presses an
   attack button (punch, kick or any fire) to come back at a spawn point, with the starting
-  health and weapon of their placement. The body stays as a corpse. On custom levels a particle
+  health and weapon of their placement. The body stays as a corpse for 25 seconds, and at most
+  6 corpses (players' and AIs') lie about at once: the oldest goes when another comes. On custom levels a particle
   effect and sound mark the spot; they're built from your own level 0 and left out if it isn't
   the one they were made from.
 - **Items respawn**: a weapon or power-up placed in the level comes back at its spot 30 seconds

@@ -563,7 +563,7 @@ static int faces_ready(void)
 
 /* ---- Fonts --------------------------------------------------------------------------------- */
 
-#define FONTS_MAX 40
+#define FONTS_MAX 80   /* level0's 15 Tahoma fonts, 15 more for each swap (level0_swap.c GHOSTS_MAX 3), big_font.c's 7 */
 
 typedef struct {
 	u8  *font;                            /* set when the arrays are the font's (fonts_publish) */
@@ -581,6 +581,7 @@ typedef struct {
 static Font g_font[FONTS_MAX];
 static int  g_nfonts;
 static u32  g_tsft_seen = 0xffffffffu;
+static u8  *g_family_seen;   /* the Tahoma family last scanned */
 
 /* Pixels: never freed (a font's few KB stay if big_font.c drops it) */
 static u8 *g_pool;
@@ -828,8 +829,14 @@ static void fonts_scan(void)
 	last = now;
 	if (TMrInstance_GetDataPtr(TAG_TSFF, "Tahoma", &family)) family = 0;
 	if (family && FAMILY_COUNT(family) <= 64) in_family = FAMILY_COUNT(family);
-	if (n + in_family * 0x10000 == g_tsft_seen) return;
+	/* The family itself, not only the counts: a level0 swap (level0_swap.c) brings another Tahoma family of
+	 * the same 15 fonts, and the in-game text draws with it; unseen, chat beyond ASCII drew nothing until Oni
+	 * restarted (v0.7.0). The old file's fonts keep their arrays: its menus still draw with them. */
+	if (n + in_family * 0x10000 == g_tsft_seen && family == g_family_seen) return;
+	if (g_family_seen && family && family != g_family_seen)
+		log_msg("text: another Tahoma family (a level0 swap): its fonts get the characters beyond ASCII too");
 	g_tsft_seen = n + in_family * 0x10000;
+	g_family_seen = family;
 	for (u32 i = 0; i < in_family; i++)
 		if (FAMILY_FONTS(family)[i]) text_font_add(FAMILY_FONTS(family)[i]);
 	for (u32 i = 0; i < n; i++) {
