@@ -6,7 +6,8 @@ rem
 rem Kept unless /purge: AE\Arklite.ini (settings), Arklite's logs (AE\logs) and a test build beside it
 rem (AE\arklite-test, which can't run without Arklite's loader). Always kept: custom levels in
 rem AE\GameDataFolder\CustomLevels (an empty folder is removed), recordings (*.akr), persist.dat
-rem and persist.dat.before-arklite (the save file as it was before the first install).
+rem and persist.dat.before-arklite (the save file as it was before the first install). Removed with Arklite:
+rem AE\Oni-4GB.exe (install.bat's copy of Oni.exe) and the desktop shortcut to it, "Oni Arklite".
 setlocal EnableExtensions
 set "HERE=%~dp0"
 set "PURGE="
@@ -39,6 +40,8 @@ if exist "%AE%\bink_orig.dll" del /f "%AE%\bink_orig.dll"
 :bink_done
 
 if exist "%AE%\Arklite.dll" del /f "%AE%\Arklite.dll" || goto denied
+if exist "%AE%\Oni-4GB.exe" del /f "%AE%\Oni-4GB.exe" || goto denied
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$l = [Environment]::GetFolderPath('Desktop') + '\Oni Arklite.lnk'; if ((Test-Path $l) -and (New-Object -ComObject WScript.Shell).CreateShortcut($l).TargetPath -like '*\Oni-4GB.exe') { Remove-Item $l }" >nul 2>nul
 rem The dedicated server's scripts (only Arklite's own), and the console files a server writes.
 for %%S in (server.bat server.sh) do if exist "%AE%\%%S" findstr /c:"Arklite dedicated server" "%AE%\%%S" >nul && del /f "%AE%\%%S"
 del /f "%AE%\Arklite-console.sh" "%AE%\Arklite-console.key" 2>nul

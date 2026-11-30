@@ -104,6 +104,7 @@ __declspec(dllimport) long WINAPI CallWindowProcW(WNDPROC, void *, u32, u32, lon
 #define ONgMessageArea          (*(u8 **)0x5cb398)
 
 #define GWL_WNDPROC     (-4)
+#define WM_ENDSESSION   0x16
 #define WM_KEYDOWN      0x100
 #define WM_CHAR         0x102
 #define WM_MOUSEWHEEL   0x20a
@@ -1617,6 +1618,9 @@ static int types_char(u32 vk)
 
 static long WINAPI window_proc(void *hwnd, u32 msg, u32 wp, long lp)
 {
+	/* Windows logs off or shuts down: the process ends without ExitProcess, so the network game's goodbye goes now
+	 * (net.c "Closing the window"; Alt+F4 and the X exit through ExitProcess, which says it) */
+	if (msg == WM_ENDSESSION && wp) net_window_closing();
 	if (!g_open) {
 		if (msg == WM_KEYDOWN && ak_is_wm_key(AK_CHAT, wp) && !(lp & 0x40000000) && allowed() && !dev_mode()) {   /* (developer mode: Enter is its camera key) */
 			open_chat();

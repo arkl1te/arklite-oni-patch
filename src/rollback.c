@@ -31,6 +31,22 @@ __declspec(dllimport) void * WINAPI VirtualAlloc(void *, u32, u32, u32);
 __declspec(dllimport) int    WINAPI VirtualFree(void *, u32, u32);
 __declspec(dllimport) int    WINAPI CloseHandle(HANDLE);
 __declspec(dllimport) HANDLE WINAPI HeapCreate(u32, u32, u32);
+__declspec(dllimport) void   WINAPI GetSystemInfo(void *);
+
+/* Where Oni's own memory ends: the process's top rounded down to 1 MB, Windows' pages past it.
+ * 0x7ff00000 for Oni.exe (2 GB); 0xfff00000 for a large-address-aware copy on 64-bit Windows,
+ * whose heap lives above 2 GB too: with a fixed 2 GB end, rollback never saw it, rewound part
+ * of the game and crashed at Oni.exe+0x55bca (laptop, 2026-11-30). */
+static u32 rb_top(void)
+{
+	static u32 top;
+	if (!top) {
+		u32 si[9] = { 0 };   /* SYSTEM_INFO: lpMaximumApplicationAddress at +12 */
+		GetSystemInfo(si);
+		top = si[3] > 0x7ff00000u ? (si[3] + 1) & 0xfff00000u : 0x7ff00000u;
+	}
+	return top;
+}
 
 #define ONgGameState        (*(u8 **)0x5ece7c)
 #define GS_TICK(gs)         (*(u32 *)((gs) + 0x144))
@@ -85,12 +101,12 @@ static void free_own(void *p)
 	VirtualFree(p, 0, 0x8000 /* MEM_RELEASE */);
 }
 
-/* Oni's free address space: all of it and the largest piece, in MB (a 32-bit Oni has 2 GB) */
+/* Oni's free address space: all of it and the largest piece, in MB (2 GB, or 4 GB for a large-address-aware copy) */
 void rollback_free_space(u32 *total_mb, u32 *largest_mb)
 {
 	MEMORY_BASIC_INFORMATION m;
 	u32 a = 0x10000, total = 0, largest = 0;
-	while (a < 0x7fff0000u && VirtualQuery((const void *)a, &m, sizeof m) == sizeof m && m.RegionSize) {
+	while (a < rb_top() && VirtualQuery((const void *)a, &m, sizeof m) == sizeof m && m.RegionSize) {
 		if (m.State == 0x10000 /* MEM_FREE */) {
 			total += m.RegionSize >> 10;
 			if (m.RegionSize >> 10 > largest) largest = m.RegionSize >> 10;
@@ -587,7 +603,7 @@ static u32 rb_span(u32 base)
 {
 	MEMORY_BASIC_INFORMATION m;
 	u32 a = base;
-	while (a < 0x7ff00000u && VirtualQuery((const void *)a, &m, sizeof m) == sizeof m && (u32)m.AllocationBase == base &&
+	while (a < rb_top() && VirtualQuery((const void *)a, &m, sizeof m) == sizeof m && (u32)m.AllocationBase == base &&
 	       m.State != 0x10000 /* MEM_FREE */ && m.RegionSize)
 		a = (u32)m.BaseAddress + m.RegionSize;
 	return a - base;
@@ -658,7 +674,7 @@ static int rb_candidate(const Region *r)
 	u32 stack_base, stack_limit;
 	__asm__ volatile("movl %%fs:4, %0\n\tmovl %%fs:8, %1" : "=r"(stack_base), "=r"(stack_limit));
 
-	if (r->base >= 0x7ff00000u || r->type == MEM_MAPPED) return 0;
+	if (r->base >= rb_top() || r->type == MEM_MAPPED) return 0;
 	if (r->base < stack_base && r->base + r->size > stack_limit) return 0;
 	if (r->type == MEM_IMAGE) return rb_image_ok(r->alloc);
 	for (u32 k = 0; k < g_e->noni; k++)
@@ -1983,7 +1999,7 @@ static int rb_alloc_same(u32 base, u32 span)
 	MEMORY_BASIC_INFORMATION m;
 	u32 end = base + span;
 	if (VirtualQuery((const void *)base, &m, sizeof m) != sizeof m || !rb_ours(&m, base)) return 0;
-	if (!span || end < base || end >= 0x7ff00000u) return rb_span(base) == span;   /* (as the walk stops there) */
+	if (!span || end < base || end >= rb_top()) return rb_span(base) == span;   /* (as the walk stops there) */
 	if ((u32)m.BaseAddress + m.RegionSize < end &&
 	    (VirtualQuery((const void *)(end - 0x1000), &m, sizeof m) != sizeof m || !rb_ours(&m, base)))
 		return 0;
@@ -2054,7 +2070,7 @@ static void rb_grow(void)
 	e->grow = 0;
 	for (u32 k = 0; k < e->noni; k++) {
 		u32 base = e->oni[k];
-		for (u32 a = base; a < 0x7ff00000u && VirtualQuery((const void *)a, &m, sizeof m) == sizeof m &&
+		for (u32 a = base; a < rb_top() && VirtualQuery((const void *)a, &m, sizeof m) == sizeof m &&
 		     (u32)m.AllocationBase == base && m.RegionSize; a = (u32)m.BaseAddress + m.RegionSize) {
 			if (!writable(&m) || m.Type == MEM_MAPPED) continue;
 			u32 p = (u32)m.BaseAddress >> PAGE_SHIFT, end = p + (m.RegionSize >> PAGE_SHIFT);
@@ -3058,7 +3074,8 @@ static void rb_sound_before_restore(u32 tick)
 	rb_add_excl((u32)t, (u32)t + n * 0x58);
 	for (u32 i = 0; i < n; i++) {
 		u32 *a = t + i * 0x16;
-		if (!a[1] || music_play_owned(a[0])) continue;   /* (the music player's: never game state) */
+		if (!a[1] || music_play_owned(a[0]) || volume_kept_play(a[0])) continue;   /* (the music player's, the music kept
+		                                                                             * through a reload: never game state) */
 		for (u32 s = 0; s < RB_SLOTS; s++) {
 			if (!e->slot_valid[s] || e->slot_tick[s] < tick) continue;
 			if (a[0] - e->amb_lo[s] - 1 < e->amb_hi[s] - e->amb_lo[s]) {   /* lo < id <= hi */

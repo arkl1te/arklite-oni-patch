@@ -197,6 +197,11 @@ static u32 g_ntags;
 static u8 *g_play;          /* play being updated by SSrPlay_Update */
 static int g_starting;      /* category of the play being started, CAT_SOUND if none */
 static int g_scriptCat;     /* category of what sound_music_start or sound_ambient_start plays */
+/* the music kept through net.c's reloads ("The music through net.c's reloads") */
+static u32 g_keepId = 0xffffffffu, g_keepUntil, g_keepFadeAt;
+static void *g_keepAmbient;
+static int g_keepArmed, g_keepOwn, g_keepMatched;
+static char g_keepName[32];
 
 /* Ambients played as speech: a line is live while its ambient is here, and a character says far
  * fewer lines at once than this. Ambients are in level 0, so the pointers stay good. */
@@ -251,6 +256,7 @@ static int channel_category_play(u8 *channel, u8 **owner)
 	}
 	*owner = play;
 	if (play && music_play_owned(SSmPlay_ID(play))) return CAT_MUSIC;   /* (the player's: never left untagged) */
+	if (play && SSmPlay_ID(play) == g_keepId) return CAT_MUSIC;          /* (nor the one kept through a reload) */
 	return play ? play_category(play) : CAT_SOUND;
 }
 
@@ -281,6 +287,7 @@ u32 volume_music_playing(u32 *ids, u32 max, u32 except)
 
 /* ---- The music player (music.c) ---------------------------------------------------------- */
 
+__declspec(dllimport) u32 WINAPI GetTickCount(void);
 static volatile int g_levelMute;   /* the level's music silent (volume_level_mute) */
 static int g_levelStarting;        /* sound_music_start's play is starting: the same */
 #define MAX_LEVEL_PLAYS 16         /* a level starts one or two (a rollback's re-run may start one again) */
@@ -290,10 +297,12 @@ static u32 g_levelPlays[MAX_LEVEL_PLAYS] = { 0xffffffffu, 0xffffffffu, 0xfffffff
                                              0xffffffffu };
 static u32 g_nlevelPlays;
 
-/* A play of the level's music: one sound_music_start started (ids are never reused) */
+/* A play of the level's music: one sound_music_start started (ids are never reused), or the one
+ * kept through a reload (by its id: the ring above can let go of it in a long session) */
 static int level_music(u8 *play)
 {
 	u32 id = SSmPlay_ID(play);
+	if (id == g_keepId && !g_keepOwn) return 1;
 	for (u32 i = 0; i < MAX_LEVEL_PLAYS; i++)
 		if (g_levelPlays[i] == id) return 1;
 	return 0;
@@ -354,6 +363,8 @@ int volume_play_alive_or_ending(u32 id)
 	return there;
 }
 
+static int keep_twin(u8 *play);   /* ("The music through net.c's reloads") */
+
 /* The level's music that plays now: the newest of its plays still meant to sound (its id, and its
  * ambient's name into name[32]); 0 if none */
 int volume_level_music_now(u32 *id, char *name)
@@ -366,7 +377,7 @@ int volume_level_music_now(u32 *id, char *name)
 	SSrLock(SSgLock);
 	for (u32 i = 0; i < SSgPlayCount; i++) {
 		u8 *p = SSgPlays + i * SScPlaySize;
-		if (!stage_alive(SSmPlay_State(p)) || !level_music(p)) continue;
+		if (!stage_alive(SSmPlay_State(p)) || !level_music(p) || keep_twin(p)) continue;
 		if (!best || SSmPlay_ID(p) - SSmPlay_ID(best) < 0x80000000u) best = p;   /* (ids count up) */
 	}
 	if (best) {
@@ -406,6 +417,219 @@ void volume_level_mute(int on)
 	refresh_channels();
 }
 
+/* ---- The music through net.c's reloads ----------------------------------------------------- */
+/* A joiner loads its level 3-5 times on its way into a match (lobby, a level slot, the host's
+ * level0, warm-up, match) and the host 2-3 times; every load stopped every sound and the level's
+ * script started its music from the top, so players heard the track's start again and again (the
+ * laptop, 2026-11-30). Now the music heard as net.c reloads (volume_keep_music) goes on through it:
+ *   - its play is kept: the level unload's stops (ONrLevel_Unload 0x50555c, OSrLevel_Unload
+ *     0x514d62) and the level start's (0x4f4d89, a level with a splash screen) stop everything
+ *     else, as SSrStopAll does. Only when every sound its ambient can play (in, loop, detail, out)
+ *     and its channels' sounds are level0's: a level's own are freed by the unload. A level0 swap
+ *     calls SSrStopAll itself and stops it with the rest.
+ *   - after the load the level's script starts its music as always (the same on every PC, a tick's
+ *     work): the same ambient's new play runs unheard (DirectSound volume only, as the music
+ *     player's mute) while the kept one is heard. Another track, the level's music stopped, or no
+ *     music within KEEP_WAIT_MS: the kept one fades out over KEEP_FADE_MS and ends.
+ *   - the music player's own track (music_heard_own) is kept the same way; music.c goes on with it.
+ * Sound only: SS2's state is never game state (rollback.c keeps it out). */
+#define SSrStopAll           ((void (ONI_FC *)(void))0x483710)
+#define SSrChannel_Stop      ((void (ONI_FC *)(u8 *))0x485530)
+#define SSrAmbient_Halt      ((void (ONI_FC *)(u32))0x481d90)   /* ECX the play: at once */
+#define SSrAmbient_SetVolume ((void (ONI_FC *)(u32, u32, float, float))0x482000)   /* ECX the play, [volume], [seconds] */
+#define SSmChannel_Sound(c)  (*(u8 **)((c) + 0x24))
+#define AMB_GROUP(a, k)      (*(u8 **)((u8 *)(a) + 0x44 + (k) * 4))   /* detail, loop 1, loop 2, in, out */
+#define GROUP_PERMS(g)       (*(u8 **)((g) + 0x30))                  /* UUtMemory_Array: +4 count, +0x10 data */
+#define PERM_SOUND(p)        (*(u8 **)((p) + 0x14))                  /* 0x38-byte entries */
+#define TM_INSTANCE_FILE(i)  (*(u8 **)((u8 *)(i) - 4))              /* an instance's file (its id before that) */
+#define TMgLoadedFiles       ((u8 **)0x570198)                       /* level0_swap.c's */
+#define TMgLoadedFileCount   (*(u16 *)0x57119c)
+#define TM_FILE_LEVEL(f)     (*(u32 *)((f) + 0x20) >> 25)           /* the file's index: its level at bits 25-31 */
+#define KEEP_WAIT_MS         10000
+#define KEEP_FADE_MS         400
+static const u32 g_stopAllCalls[] = { 0x50555c, 0x514d62, 0x4f4d89 };
+
+
+static void keep_clear(void)
+{
+	g_keepId = 0xffffffffu;
+	g_keepAmbient = 0;
+	g_keepArmed = g_keepOwn = g_keepMatched = 0;
+	g_keepFadeAt = g_keepUntil = 0;
+}
+
+/* A sound of level0's files (a loaded instance file of level 0 owns it) */
+static int sound_level0(const u8 *sound)
+{
+	u8 *file;
+	if (!sound) return 1;
+	file = TM_INSTANCE_FILE(sound);
+	for (u32 i = 0; i < TMgLoadedFileCount; i++)
+		if (TMgLoadedFiles[i] == file) return TM_FILE_LEVEL(file) == 0;
+	return 0;
+}
+
+/* Every sound the ambient can play is level0's (call under the sound lock) */
+static int ambient_level0(const u8 *ambient)
+{
+	for (int k = 0; k < 5; k++) {
+		u8 *g = AMB_GROUP(ambient, k), *perms, *data;
+		if (!g || !(perms = GROUP_PERMS(g)) || !(data = *(u8 **)(perms + 0x10))) continue;
+		for (u32 i = 0, n = *(u32 *)(perms + 4); i < n; i++)
+			if (!sound_level0(PERM_SOUND(data + i * 0x38))) return 0;
+	}
+	return 1;
+}
+
+/* The kept play's twin: the same ambient's play the level's script started after the load */
+static int keep_twin(u8 *play)
+{
+	return g_keepId != 0xffffffffu && !g_keepOwn && !g_keepFadeAt && play && SSmPlay_ID(play) != g_keepId &&
+	       SSmPlay_Ambient(play) == g_keepAmbient && (level_music(play) || (g_levelStarting && play == g_play));
+}
+
+int volume_keeping(void) { return g_keepId != 0xffffffffu; }
+int volume_kept_play(u32 id) { return id != 0xffffffffu && id == g_keepId; }
+
+/* music.c's music_level_spawns: the level starts (its script's music comes now), the wait from here.
+ * Not the load's end: a match's first tick waits for every PC to load. */
+void volume_keep_level_starts(void)
+{
+	if (g_keepId != 0xffffffffu && !g_keepOwn) g_keepUntil = (GetTickCount() + KEEP_WAIT_MS) | 1;
+}
+
+/* net.c's reload_level: on (1) just before the level reloads, off (0) once it has */
+void volume_keep_music(int on)
+{
+	u32 id, own, prev;
+	u8 *play = 0;
+	char name[32];
+	const char *why = 0;
+
+	if (!on) {
+		g_keepArmed = 0;
+		return;
+	}
+	/* the one kept through the last reload, if it's still the one heard: its twin is newer, unheard */
+	prev = g_keepId != 0xffffffffu && !g_keepOwn && !g_keepFadeAt && volume_play_alive(g_keepId) ? g_keepId : 0xffffffffu;
+	keep_clear();
+	if (!SSgEnabled || !SSgPlays) return;
+	id = music_heard_own();
+	own = id != 0xffffffffu;
+	if (!own && g_levelMute) return;   /* (the level's music unheard: nothing to keep) */
+	if (!own && prev != 0xffffffffu) id = prev;
+	else if (!own && !volume_level_music_now(&id, name)) return;
+	SSrLock(SSgLock);
+	for (u32 i = 0; i < SSgPlayCount; i++) {
+		u8 *p = SSgPlays + i * SScPlaySize;
+		if (SSmPlay_ID(p) == id && stage_alive(SSmPlay_State(p))) { play = p; break; }
+	}
+	if (play && SSmPlay_Ambient(play)) {
+		u8 *c1 = SSmPlay_Chan1(play), *c2 = SSmPlay_Chan2(play);
+		str_cpy(g_keepName, sizeof g_keepName, (const char *)SSmPlay_Ambient(play));
+		if (!ambient_level0(SSmPlay_Ambient(play)) || (c1 && !sound_level0(SSmChannel_Sound(c1))) ||
+		    (c2 && !sound_level0(SSmChannel_Sound(c2))))
+			why = "its sounds aren't all level0's (the level's own go with the level)";
+		else {
+			g_keepId = id;
+			g_keepAmbient = SSmPlay_Ambient(play);
+			g_keepOwn = own;
+			g_keepArmed = 1;
+		}
+	}
+	SSrUnlock(SSgLock);
+	if (g_keepArmed) log_msg("music: %s (play %u) goes on through the reload", g_keepName, id);
+	else if (why) log_msg("music: %s starts again after the reload: %s", g_keepName, why);
+}
+
+/* SSrStopAll, the kept play and its channels left playing while net.c reloads */
+static void ONI_FC stop_all_keep(void)
+{
+	u8 *keep = 0, *c1, *c2;
+	u8 *pools[2] = { SSgChannels1, SSgChannels2 };
+	u32 counts[2] = { SSgChannelCount1, SSgChannelCount2 };
+
+	if (!g_keepArmed || !SSgEnabled || !SSgPlays) {
+		SSrStopAll();
+		return;
+	}
+	SSrLock(SSgLock);
+	for (u32 i = 0; i < SSgPlayCount && !keep; i++) {
+		u8 *p = SSgPlays + i * SScPlaySize;
+		if (SSmPlay_ID(p) == g_keepId && SSmPlay_State(p)) keep = p;
+	}
+	if (!keep) {   /* (it ended meanwhile) */
+		SSrUnlock(SSgLock);
+		keep_clear();
+		SSrStopAll();
+		return;
+	}
+	c1 = SSmPlay_Chan1(keep);
+	c2 = SSmPlay_Chan2(keep);
+	for (u32 i = 0; i < SSgPlayCount; i++) {
+		u8 *p = SSgPlays + i * SScPlaySize;
+		if (SSmPlay_State(p) && SSmPlay_ID(p) != 0xffffffffu && SSmPlay_ID(p) != g_keepId) SSrAmbient_Halt(SSmPlay_ID(p));
+	}
+	for (int k = 0; k < 2; k++) {
+		if (!pools[k]) continue;
+		for (u32 i = 0; i < counts[k]; i++) {
+			u8 *ch = pools[k] + i * SScChannelSize;
+			if (ch == c1 || ch == c2) continue;
+			SSrChannel_Stop(ch);
+			SSmChannel_Sound(ch) = 0;
+		}
+	}
+	SSrUnlock(SSgLock);
+}
+
+/* Every frame (music.c): after the load, the kept play goes on, hands over or fades out */
+void volume_keep_frame(u32 now)
+{
+	u8 *twin = 0, *other = 0;
+	const char *why = 0;
+
+	/* (SS2 off: catching up and rollback's re-runs turn it off while they run, its plays go on) */
+	if (g_keepId == 0xffffffffu || g_keepArmed || !SSgEnabled || !SSgPlays) return;
+	if (g_keepFadeAt) {
+		if ((int)(now - g_keepFadeAt) >= 0) {
+			SSrAmbient_Halt(g_keepId);
+			keep_clear();
+			refresh_channels();
+		}
+		return;
+	}
+	if (!volume_play_alive(g_keepId)) {   /* (ended or stopping: SS2's own end) */
+		keep_clear();
+		refresh_channels();
+		return;
+	}
+	if (g_keepOwn) {   /* the music player's: music.c goes on with it */
+		keep_clear();
+		return;
+	}
+	SSrLock(SSgLock);
+	for (u32 i = 0; i < SSgPlayCount; i++) {
+		u8 *p = SSgPlays + i * SScPlaySize;
+		if (!stage_alive(SSmPlay_State(p)) || !level_music(p) || SSmPlay_ID(p) == g_keepId) continue;
+		if (SSmPlay_Ambient(p) == g_keepAmbient) twin = p;
+		else if (SSmPlay_ID(p) - g_keepId < 0x80000000u) other = p;   /* (newer: ids count up) */
+	}
+	SSrUnlock(SSgLock);
+	if (other) why = "the level plays another track";
+	else if (g_keepMatched && !twin) why = "the level's music stopped";
+	else if (!g_keepMatched && !twin && g_keepUntil && (int)(now - g_keepUntil) >= 0) why = "the level started no music";
+	if (why) {
+		log_msg("music: %s fades out: %s", g_keepName, why);
+		SSrAmbient_SetVolume(g_keepId, 0, 0.0f, KEEP_FADE_MS / 1000.0f);
+		g_keepFadeAt = (now + KEEP_FADE_MS) | 1;
+		refresh_channels();
+	} else if (twin && !g_keepMatched) {
+		g_keepMatched = 1;
+		log_msg("music: the level started %s again (play %u): unheard, the one heard goes on", g_keepName, SSmPlay_ID(twin));
+		refresh_channels();
+	}
+}
+
 /* ---- Hooks -------------------------------------------------------------------------------- */
 
 /* net.c's one loading popup while joining: every channel silent until it ends (volume_hush) */
@@ -422,6 +646,7 @@ static void ONI_FC channel_set_volume(u8 *channel, u32 unused, float volume)
 
 	/* the music player's choice: the level's music unheard (a starting play of its own isn't) */
 	if (g_levelMute && cat == CAT_MUSIC && play && ((g_levelStarting && play == g_play) || level_music(play))) v = 0;
+	if (cat == CAT_MUSIC && keep_twin(play)) v = 0;   /* (the music kept through a reload is heard) */
 
 	if (v >= 100 && !fade) {
 		SSrChannel_SetVolume(channel, unused, volume);
@@ -733,6 +958,8 @@ void volume_install(void)
 	n += patch_push_imm32(ONcOptions_ProcPushAddr, ONcOptions_Proc, (u32)options_proc);
 	n += patch_call(WMcSlider_MouseCall, (u32)WMrSlider_Mouse, (u32)slider_mouse);
 	n += patch_call(WMcSlider_TimerCall, (u32)WMrSlider_Mouse, (u32)slider_timer_press);
+	for (unsigned i = 0; i < sizeof g_stopAllCalls / sizeof g_stopAllCalls[0]; i++, total++)
+		n += patch_call(g_stopAllCalls[i], (u32)SSrStopAll, (u32)stop_all_keep);
 	total += 10;
 	log_msg("volume: %d of %d patches applied (settings in %s)", n, total, ini_path());
 }

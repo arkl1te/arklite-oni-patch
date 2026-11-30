@@ -504,6 +504,12 @@ static const Track *entry_track(int i)
 
 /* ---- Playing ------------------------------------------------------------------------------- */
 
+/* volume.c's music through a reload: our track while it's the one heard, else 0xffffffff */
+u32 music_heard_own(void)
+{
+	return g_applied && g_cur && g_state == ST_PLAYING && volume_play_alive(g_play) ? g_play : 0xffffffffu;
+}
+
 int music_play_owned(u32 id)
 {
 	if (id == 0xffffffffu) return 0;
@@ -749,8 +755,11 @@ static void channels_resume(void)
 void music_level_spawns(void)
 {
 	g_dirty = 1;
-	g_levelPlay = 0xffffffffu;
-	g_levelName[0] = 0;
+	if (!volume_keeping()) {   /* (kept through the reload: the same track, its clock goes on) */
+		g_levelPlay = 0xffffffffu;
+		g_levelName[0] = 0;
+	}
+	volume_keep_level_starts();
 	/* the level's music starts silent if the choice wants it, before the first frame */
 	volume_level_mute((g_cur != 0 || g_state != ST_PLAYING) && (net_active() || multiplayer_map()));
 }
@@ -1123,6 +1132,7 @@ void music_frame(void)
 	u32 now = GetTickCount();
 
 	settings_load();
+	volume_keep_frame(now);   /* (the music kept through a reload: before the level's music is read) */
 	if (!mp_level()) {
 		if (g_open) close_menu();
 		volume_level_mute(0);   /* (out of multiplayer: the level's music as always) */

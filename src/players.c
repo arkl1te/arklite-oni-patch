@@ -182,7 +182,7 @@ static PadSettings g_ps = { 0, 8, 0, 50, 20, 1, 0, { 0 } };   /* player 2's cont
 static XInputGetState_t g_xinput;
 
 #define PL              PLAYERS_MAX
-static int g_pl[PL] TICK_STATE = { -1, -1, -1, -1 };   /* slot s's character index ([0]: Konoko, in gs+0xac), -1: none */
+static int g_pl[PL] TICK_STATE = { [0 ... PL - 1] = -1 };   /* slot s's character index ([0]: Konoko, in gs+0xac), -1: none */
 static u32 g_level;
 static u32 g_input[PL][12] TICK_STATE; /* each player's input state, like gs+0xb8 (slot 0 unused) */
 static u32 g_record[12];               /* this frame's record for player 2 (gamepad) */
@@ -204,14 +204,14 @@ static u32 g_respawn_ticks = 90;       /* dead this long, an attack button bring
 /* Score (see "Score" below) */
 #define KILL_CREDIT     600     /* 10 s */
 static int g_score[PL] TICK_STATE, g_was_dead[PL] TICK_STATE;
-static int g_class[PL] TICK_STATE = { -1, -1, -1, -1 };   /* ONCC instance number chosen with F2, -1: the placement's */
+static int g_class[PL] TICK_STATE = { [0 ... PL - 1] = -1 };   /* ONCC instance number chosen with F2, -1: the placement's */
 static int g_base_health[PL] TICK_STATE;          /* each player's maximum health with the map's class */
-static int g_as[PL] TICK_STATE = { -1, -1, -1, -1 };      /* the class each player's character is, -1: the map's */
+static int g_as[PL] TICK_STATE = { [0 ... PL - 1] = -1 };      /* the class each player's character is, -1: the map's */
 static u8 *g_map_class[PL] TICK_STATE;            /* the ONCC each player was last spawned as with the map's class */
 /* Match (not warm-up): a choice waits for the respawn, except the first one the tick sees for the
  * player (made in the warm-up or before joining), which still changes them at once */
 static u8 g_noted[PL] TICK_STATE, g_settled[PL] TICK_STATE;
-static int g_hit_by[PL] TICK_STATE = { -1, -1, -1, -1 };
+static int g_hit_by[PL] TICK_STATE = { [0 ... PL - 1] = -1 };
 static u32 g_hit_tick[PL] TICK_STATE;
 static u32 g_last_owner[PL] TICK_STATE;           /* last hit's owner handle that credited no one */
 /* The kill feed's icon (obituary.c, OBIT_*): of the hit g_hit_by credits, and of the last hit that
@@ -767,7 +767,7 @@ static void note_choice(int who, const u32 *rec)
 	g_class[who] = (int)(rec[11] & PLAYERS_CLASS_MASK) - 1;
 	/* a character the host's rules leave out (net_char_rules, the same on every PC): the map's */
 	if (!char_menu_class_allowed(g_class[who])) {
-		static int said[PL] = { -1, -1, -1, -1 };   /* (logging only: once per pick, not every tick) */
+		static int said[PL] = { [0 ... PL - 1] = -1 };   /* (logging only: once per pick, not every tick) */
 		if (said[who] != g_class[who]) {
 			u8 *p = 0;
 			said[who] = g_class[who];
@@ -797,7 +797,7 @@ void players_tick_record(const u32 *rec)
 	if (!g_enabled || !rec) return;
 	note_choice(0, rec);
 	if ((rec[11] & PLAYERS_CHOICE_MASK) == PLAYERS_CHOICE_TAG && (rec[11] & PLAYERS_PRESENT_FLAG) && ONgGameState)
-		present_tick(((rec[11] >> PLAYERS_PRESENT_SHIFT) & 0xf) << 1);   /* players 1..4 (0 is always there) */
+		present_tick(((rec[11] >> PLAYERS_PRESENT_SHIFT) & PLAYERS_PRESENT_BITS) << 1);   /* players 1..8 (0 is always there) */
 }
 
 /* Slot s's tick input, as the tick builds Konoko's (tick: this tick's index in the frame) */

@@ -383,6 +383,7 @@ void lockstep_net_record_end(const char *why);
 
 void net_install(void);        /* ARKLITE_HOST / ARKLITE_JOIN: two PCs in lockstep over UDP */
 void net_exit(void);
+void net_window_closing(void);  /* chat.c: Oni's window got WM_ENDSESSION (Windows logs off): the goodbye now */
 void net_main_menu(void);      /* the main menu opened: the network game this PC was in is over */
 void net_join_trouble_frame(void);   /* after each frame's update: a notice due while joining? (live_menu.c) */
 void net_join_notice_run(void);      /* the notice, modal; then the Join page if its button was pressed */
@@ -424,13 +425,15 @@ int  net_mutator_daodan(void);         /* the game has the Daodan mutator (never
  * no_weapons, fast_screamer, fast_plasma, bombs, fast_ball, jamming_guns, one_moveset, short_grabs,
  * one_character */
 u32  net_host_char_rules_saved(void);
-#define NET_PLAYERS_MAX     4      /* the Host dialog's Max players: 2 to this (a dedicated server's too) */
-#define NET_PLAYER_SLOTS    5      /* the players' places: slot 0 is the host's (a dedicated server's own,
-                                      always watching), so a dedicated server still takes NET_PLAYERS_MAX */
+#define NET_PLAYERS_MAX     4      /* the Host dialog's Max players: 2 to this (a dedicated server's too); the
+                                      netcode has places for 8 (roadmap step 1 B, 2026-11-29), the Host page
+                                      offers more once the 8-player lab says how many play well */
+#define NET_PLAYER_SLOTS    9      /* the players' places: slot 0 is the host's (a dedicated server's own,
+                                      always watching), so a dedicated server still takes 8 players */
 #define NET_WATCHERS_MAX    3      /* spectators' places past them (the Join page's Spectate, a joiner's
                                       /spectate): never in the session's players, so no one waits for them */
-#define NET_SLOTS           (NET_PLAYER_SLOTS + NET_WATCHERS_MAX)   /* the netcode's places (8 at most:
-                                      the history's and recordings' byte of player bits) */
+#define NET_SLOTS           (NET_PLAYER_SLOTS + NET_WATCHERS_MAX)   /* the netcode's places (32 at most: u32
+                                      masks; the players' places a u16 in the history and recordings) */
 #define NET_TIME_LIMIT_MAX  999
 #define NET_SCORE_LIMIT_MAX 999
 #define NET_MOTD_MAX        (CHAT_MAX - 13)  /* the message of the day (Arklite.ini [host] motd): a chat line after "Server MOTD: " */
@@ -862,15 +865,21 @@ void chat_set_muted(int who, int on);
  * number + 1) is the class that record's player comes back as, the tag alone the map's class.
  * Bit 31 (out of the tag's mask): PLAYERS_BUSY_FLAG, that player has the chat, F2, F1 or the pause
  * menu open (a state in every record of a network game; players.c "Busy") */
-#define PLAYERS_CHOICE_TAG 0x7fa00000u
-#define PLAYERS_CHOICE_MASK 0x7fe00000u
+/* Layout (protocol 35, recordings .akn 3, .akr 9, 2026-11-29): bits 0-10 class, 11 spectate, 12-15 emote, 16-23 who's
+ * in, 24 who's in given, 25 the tag, 26-30 free, 31 busy. Oni leaves word 11 at 0 (no key or axis of its action table
+ * writes analog 9; recordings made before Arklite used it held 0 in every record) and Arklite writes the whole word
+ * every frame, so one tag bit tells Arklite's word from an empty one (until protocol 34: a 10-bit tag 0x7fa00000 in
+ * mask 0x7fe00000 and 4 bits of who's in at 16-19, flag bit 20: net.c rec_word11_old reads those recordings) */
+#define PLAYERS_CHOICE_TAG 0x02000000u
+#define PLAYERS_CHOICE_MASK 0x02000000u
 #define PLAYERS_BUSY_FLAG  0x80000000u
 /* In the host's (Konoko's) word 11 of a network game: PLAYERS_PRESENT_FLAG | the players who
- * have a character, a bit per player 1..4 at PLAYERS_PRESENT_SHIFT (player 0, the host, is always
+ * have a character, a bit per player 1..8 at PLAYERS_PRESENT_SHIFT (player 0, the host, is always
  * there; players.c adds and removes them in that tick; net.c sets it, see "Joining a game in
  * progress") */
-#define PLAYERS_PRESENT_FLAG 0x00100000u
+#define PLAYERS_PRESENT_FLAG 0x01000000u
 #define PLAYERS_PRESENT_SHIFT 16
+#define PLAYERS_PRESENT_BITS 0xffu
 /* Bits 12-15 of anyone's word 11: an emote for that tick (PLAYERS_EMOTE_*, players.c); bit 11:
  * that player watches (/spectate, a state in every record, not a request); so the class number
  * is the low 11 bits */
@@ -1092,7 +1101,9 @@ void lagometer_frame(u32 ran, u32 guessed, u32 depth, int waited);   /* net.c, e
 void lagometer_packet(int player, int late);                        /* net.c, an input stream came in */
 void lagometer_link(u32 lost);   /* net.c, an input packet came in: the packets lost before it ("Lost input packets") */
 void lagometer_draw(int width, int height);                         /* mp_hud.c */
-void net_ping_text(char *out, u32 size);   /* net.c: each other player's ping, for the Lag-o-meter */
+void net_ping_text(char *out, u32 size);   /* net.c: each other player's ping, on one line ("   " between; /bug's report) */
+#define NET_PING_ENTRY 48                  /* "<name> 12345 ms" (a name is 23 bytes at most) */
+int  net_ping_entries(char out[][NET_PING_ENTRY], int max);   /* net.c: the same, one entry each (the Lag-o-meter's lines) */
 const char *bug_report(const char *text);   /* bug.c: /bug <text>; returns what the chat says */
 void bug_mark(void);                      /* bug.c: the chat opens in a network game: the moment its /bug reports */
 void bug_frame(void);                     /* lockstep.c, every level frame */
@@ -1173,6 +1184,12 @@ int  volume_play_alive_or_ending(u32 id);   /* still there (sounding or its out 
 int  volume_level_music_now(u32 *id, char *name);   /* the level's newest music play meant to sound; name[32] */
 void volume_music_pause(int own, int pause);   /* the player's plays' channels (own) or the level's music's: paused or on */
 void volume_level_mute(int on);         /* the level's music unheard (it plays on) */
+void volume_keep_music(int on);         /* net.c's reload_level: the music heard goes on through it (1 before, 0 after) */
+void volume_keep_frame(u32 now);        /* music.c, every frame: the kept music after the load */
+int  volume_keeping(void);              /* a play is kept through a reload */
+int  volume_kept_play(u32 id);          /* that play is the one kept (rollback.c never stops it) */
+void volume_keep_level_starts(void);    /* music.c: the level starts (its music's wait from now) */
+u32  music_heard_own(void);             /* the player's own track while heard, else 0xffffffff */
 /* menu_scale.c: drawn like the menus (their scale about their middle, copies, Tahoma) */
 int  menu_scale_overlay_begin(float *scale, float *cx, float *cy);
 void menu_scale_overlay_end(int kind);

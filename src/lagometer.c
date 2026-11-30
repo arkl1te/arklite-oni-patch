@@ -187,9 +187,37 @@ void lagometer_draw(int width, int height)
 			}
 		}
 	}
-	/* numbers */
-	net_ping_text(line, sizeof line);
-	mp_hud_text_plain(line, x0 + w, y0 - mp_hud_line_height() * 2 - px * 2, MP_RIGHT, 0xffe0e0e0u);
+	/* numbers: the pings over the rollbacks line, packed into lines that keep right of where a menu (640x480 at the
+	 * Menu UI Scale, centered: the F1 screen) stands, and at least as wide as the graph, right-aligned to it (one line
+	 * held 4 players' short names; 8 long ones ran off the screen and under the F1 screen's panel), the last line
+	 * lowest */
+	{
+		/* (a line at most PING_LINE characters: mp_hud_text_width measures 253 at most, fmt writes up to 1024) */
+		enum { PING_LINE = 200 };
+		char e[NET_SLOTS][NET_PING_ENTRY], lines[NET_SLOTS][PING_LINE + 1], test[1024];
+		int n = net_ping_entries(e, NET_SLOTS), nl = 0, maxw, lh = mp_hud_line_height();
+		{
+			float ms = menu_scale_now();
+			maxw = x0 + w - (int)((float)width / 2 + 320.0f * (ms > 0 ? ms : 1.0f)) - mp_hud_px(12);
+			if (maxw < w) maxw = w;
+		}
+		if (!n) str_cpy(lines[nl++], sizeof lines[0], "no other players");
+		for (int i = 0; i < n; i++) {
+			if (nl) {
+				char *cur = lines[nl - 1];
+				if (str_len(cur) + 3 + str_len(e[i]) <= PING_LINE) {
+					fmt(test, "%s   %s", cur, e[i]);
+					if (mp_hud_text_width_plain(test, -1) <= maxw) {
+						str_cpy(cur, sizeof lines[0], test);
+						continue;
+					}
+				}
+			}
+			str_cpy(lines[nl++], sizeof lines[0], e[i]);
+		}
+		for (int k = 0; k < nl; k++)
+			mp_hud_text_plain(lines[k], x0 + w, y0 - lh * (1 + nl - k) - px * 2, MP_RIGHT, 0xffe0e0e0u);
+	}
 	{
 		u32 pm = loss_permille();
 		fmt(line, "rollbacks %u/s, %u ticks again; waited %u frames; lost %u.%u%%", g_show_rb, g_show_rerun, g_show_wait,

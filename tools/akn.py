@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """akn.py: Arklite match recordings (<log>.<session>.akn, net.c "Match recordings").
 
+  Version 3 (protocol 35): 9 players a tick and word 11 in the new layout (arklite.h); 1-2: 5 a tick, the old one.
+
   akn.py FILE              the header, the ticks, the inputs per player, the hashes, the frame journal
   akn.py A B               two PCs' recordings of one session: the first tick whose inputs differ,
                            and the hashes both know that differ (in sync: none)
@@ -14,7 +16,7 @@ MAGIC = 0x4e524b41  # "AKRN"
 def read(path):
     data = open(path, "rb").read()
     magic, version, hlen = struct.unpack_from("<III", data, 0)
-    if magic != MAGIC or version not in (1, 2):
+    if magic != MAGIC or version not in (1, 2, 3):
         raise SystemExit(f"{path}: not an Arklite recording (magic {magic:08x}, version {version})")
     pos = 12
     header = data[pos:pos + hlen].decode("latin-1")
@@ -40,8 +42,10 @@ def read(path):
     prev = [[0] * 12 for _ in range(npl)]
     k = 0
     for _ in range(ticks):
-        mask = enc[k]
-        k += 1
+        # the players whose input changed: a bit each, in (npl + 7) // 8 bytes (5 places in versions 1-2, 9 in 3)
+        mb = (npl + 7) // 8
+        mask = int.from_bytes(enc[k:k + mb], "little")
+        k += mb
         row = [list(p) for p in prev]
         for p in range(npl):
             if not (mask >> p) & 1:

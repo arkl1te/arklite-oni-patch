@@ -24,15 +24,17 @@ setting, and how custom levels, player 2 and network games work.
    - **Linux/macOS (Wine)**: `./install.sh`, or `./install.sh "/path/to/drive_c/Program Files (x86)/Oni/AE"`.
      Without a path (or `ONI_AE_DIR`) it looks next to itself, in `~/.wine`, `~/Games/*` and Bottles
      prefixes, and in `~/Games/Oni/AE` and `~/Oni/AE`.
-4. Start Oni from `Oni/AE/` as usual. The main menu has a **Custom Game** button, and
-   the newest `AE/logs/Arklite_<date>_<time>.log` lists what was patched.
+4. Start Oni. On Windows, with the **Oni Arklite** shortcut the installer puts on the desktop
+   (`AE/Oni-4GB.exe`, below); on Linux/macOS from `Oni/AE/` as usual. The main menu has a
+   **Custom Game** button, and the newest `AE/logs/Arklite_<date>_<time>.log` lists what was patched.
 
-The installer puts three files in `AE/`:
+The installer puts these files in `AE/`:
 
 | File | What |
 | --- | --- |
 | `Arklite.dll` | The mod. |
 | `realbink.dll` | Arklite's 3.5 KB loader. Daodan loads a DLL by this name, so the loader takes it. The zip carries it as `arklite_loader.dll`, so extracting the zip into `AE/` can't overwrite AE's own `realbink.dll`. |
+| `Oni-4GB.exe` | Windows only: a copy of your `Oni.exe` with one flag in its header set, "large address aware". `Oni.exe` doesn't have it, so Windows gives Oni 2 GB of memory; the copy gets 4 GB on 64-bit Windows. Loading an 8-player match could use up 2 GB. `Oni.exe` itself is never changed. The installer makes the copy from your own `Oni.exe` at every install, only when it's the one Arklite was made for (the sha256 above), and puts an **Oni Arklite** shortcut to it on the desktop. The AE Installer's **Run Oni** still starts `Oni.exe`. The first time `Oni-4GB.exe` hosts or joins a game, Windows asks whether to let it through the firewall, as it did for `Oni.exe`: allow it. `server.bat` starts it when it's there. Not made on Linux/macOS: under Wine, `Oni.exe` has room enough. |
 | `bink_orig.dll` | AE's original `realbink.dll` (the Bink video DLL), renamed. The loader forwards Bink calls to it. It isn't part of the download: the installer renames your own copy. If that copy was overwritten (an Arklite zip of 0.4.0 or older extracted straight into `AE/`), the installer takes Bink from the AE Installer's Daodan package or `Oni/binkw32.dll`, the same file. |
 
 It also makes `AE/GameDataFolder/CustomLevels/` and, the first time, copies `AE/persist.dat`
@@ -49,14 +51,14 @@ Installer**, run Arklite's installer again: the AE Installer may put the origina
 
 Without a path, the uninstaller looks in the same places as the installer.
 
-This removes `Arklite.dll`, puts the original `realbink.dll` back and removes
-`CustomLevels/` if it's empty. Your settings (`AE/Arklite.ini`) and logs (`AE/logs/`) are kept; pass
+This removes `Arklite.dll`, `Oni-4GB.exe` and the **Oni Arklite** desktop shortcut, puts the
+original `realbink.dll` back and removes `CustomLevels/` if it's empty. Your settings (`AE/Arklite.ini`) and logs (`AE/logs/`) are kept; pass
 `/purge` (Windows) or `--purge` (Linux/macOS), before any path, to remove them too. Custom
 levels, their saves (`AE/saves/`), recordings (`*.akr`), `persist.dat` and
 `persist.dat.before-arklite` are never removed.
 
-To uninstall by hand: close Oni, delete `AE/Arklite.dll` and `AE/realbink.dll`, then rename
-`AE/bink_orig.dll` to `realbink.dll`.
+To uninstall by hand: close Oni, delete `AE/Arklite.dll`, `AE/Oni-4GB.exe` and `AE/realbink.dll`, then
+rename `AE/bink_orig.dll` to `realbink.dll`.
 
 ## Settings
 
@@ -508,8 +510,9 @@ A game with player 2 is a **multiplayer game**, and in one:
   for the player who used the console, and the game goes on behind it too.
 - **Esc always works** in a network game, even while the game stands "Waiting for" another
   player: it opens the pause menu, whose Custom Game button hosts or joins another game (Join
-  can take the same host again). A player who stops answering is dropped after 10 seconds, and
-  a joiner whose host stops answering goes back to its own warm-up.
+  can take the same host again). A player who stops answering is dropped after 10 seconds, or
+  after 4 seconds in a game of 5 or more players, and a joiner whose host stops answering goes
+  back to its own warm-up.
 - **Players respawn**: 1.5 seconds after dying (`respawn_delay`), a dead player presses an
   attack button (punch, kick or any fire) to come back at a spawn point, with the starting
   health and weapon of their placement. The body stays as a corpse for 25 seconds, and at most

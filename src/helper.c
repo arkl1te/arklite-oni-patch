@@ -80,7 +80,7 @@ enum { NAT_UNKNOWN, NAT_OPEN, NAT_STRICT };
 #define CAP_GUESS       1            /* INTRO_ACK caps: the NAT kinds are the helper's */
 #define CAP_RELAY       2            /* ...and it relays */
 #define ROUTES          4
-#define HRELAYS         8
+#define HRELAYS         (NET_SLOTS - 1)   /* host: a relay port toward each joiner (8 players and 3 spectators, protocol 35) */
 #define GUESS_MS        8000         /* the open side sprays this long after the introduction... */
 #define SPRAY_WIDTH     256          /* ...this many ports each way from the strict side's known one... */
 #define SPRAY_PER_S     500          /* ...this many knocks a second (12 bytes, 40 with the headers: 20 KB/s) */

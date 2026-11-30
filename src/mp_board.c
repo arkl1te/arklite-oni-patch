@@ -208,16 +208,18 @@ static void draw_limits(const NetHud *h)
 	text_at(line, AREA_W, 0, UI_RIGHT, UI_ORANGE, AREA_W - (w < AREA_W / 2 ? w : AREA_W / 2) - 12);
 }
 
-/* One row of a list at y: name (the host marked), the score (players only), ping and the Mute box */
-static void draw_row(const NetHud *h, int who, int y, int score)
+/* One row of a list at y: name (the host marked), the score (players only), ping and the Mute box. The row is in the
+ * area at ax, ay of the dialog (the main one, or the sub area for the spectators below: see draw_board); a spectator
+ * there says "(spectator)" after the name (spect_tag) */
+static void draw_row(const NetHud *h, int who, int y, int score, int ax, int ay, int spect_tag)
 {
 	WMtWindow *box = g_mute[who];
 	u32 color = h->state != NETHUD_OFF && who == h->local_player ? WHITE : (h->gone >> who & 1) ? UI_BLUE : UI_ORANGE;
 	char line[32];
 
 	int gone = h->state != NETHUD_OFF && (h->gone >> who & 1);
-	if (h->state != NETHUD_OFF && (who == 0 || gone)) {   /* the host plays player 1; a player who left says so */
-		const char *tag = gone ? "(left)" : "(host)";
+	if (h->state != NETHUD_OFF && (who == 0 || gone || spect_tag)) {   /* the host plays player 1; a player who left says so */
+		const char *tag = gone ? "(left)" : spect_tag ? "(spectator)" : "(host)";
 		char fit[64];
 		int tw = ui_text_width(tag);
 		ui_fit(fit, sizeof fit, mp_name(who), COL_SCORE - 60 - tw - 6);
@@ -235,7 +237,7 @@ static void draw_row(const NetHud *h, int who, int y, int score)
 	else str_cpy(line, sizeof line, "-");
 	text_at(line, COL_PING, y, UI_RIGHT, color, 45);
 	if (box && who != h->local_player && !gone) {
-		ui_set_frame(box, AREA_X + COL_MUTE, AREA_Y + y, MUTE_W, 20);
+		ui_set_frame(box, ax + COL_MUTE, ay + y, MUTE_W, 20);
 		WMrCheckBox_SetCheck(box, chat_muted(who));
 	}
 }
@@ -251,12 +253,48 @@ static void draw_header(const NetHud *h, const char *title, int y, int score)
 	}
 }
 
+/* The spectators below (user, 2026-11-30): the main area (260 high, 22 a row) holds 8 players' rows, but not a
+ * Spectator list and the line under them too. When it can't hold them all, the players stay as they are and the
+ * spectators go to the sub area under it (310x60, hidden on the Scoreboard otherwise): a row each (SUB_ROW_H), with
+ * "(spectator)" after the name, the ping and the Mute box, while no vote is shown there (a vote takes the sub area;
+ * the spectators come back after it). With 4 players and 3 spectators the main area holds them as before. */
+#define SUB_ROW_H       20
+static int g_spect_below;          /* draw_board: the spectators are the sub area's (vote_parts shows it) */
+static int g_sub_x, g_sub_y;       /* the sub area's place in the dialog (board_init) */
+
+/* The warm-up's or the match result's line under the lists, at y: the whole sentence, the warm-up's short one when it
+ * doesn't fit, nothing when neither does; draw 0: only says whether it fits (1) */
+static int draw_below_lists(const NetHud *h, int y, int draw)
+{
+	char line[96];
+	if (h->state == NETHUD_LOBBY || h->state == NETHUD_STARTING || h->warmup) {
+		fmt(line, "Warm-up: the match starts when enough players are ready (%s).", ak_text(AK_READY));
+		if (y + text_wrapped(line, y, WHITE, 0) * ROW_H <= AREA_H) {
+			if (draw) text_wrapped(line, y, WHITE, 1);
+			return 1;
+		}
+		fmt(line, "Warm-up: %s when ready.", ak_text(AK_READY));
+		if (y + text_wrapped(line, y, WHITE, 0) * ROW_H > AREA_H) return 0;
+		if (draw) text_wrapped(line, y, WHITE, 1);
+		return 1;
+	}
+	if (h->state != NETHUD_OFF && h->over) {
+		int w = players_winner(h->present);
+		if (y + ROW_H > AREA_H) return 0;
+		if (!draw) return 1;
+		if (w < 0) str_cpy(line, sizeof line, "Match over: a draw!");
+		else fmt(line, "Match over: %s wins!", mp_name(w));
+		text_at(line, 0, y, UI_LEFT, WHITE, AREA_W);
+	}
+	return 1;
+}
+
 static void draw_board(void)
 {
 	NetHud h;
-	char line[96];
-	int row = 0, y, nspect = 0;
+	int row = 0, y, nspect = 0, below, vote_on;
 	u32 shown = 0;
+	NetVote v;
 
 	net_hud(&h);
 	draw_limits(&h);
@@ -274,40 +312,57 @@ static void draw_board(void)
 		for (int who = PLAYERS_MAX; who < NET_SLOTS; who++)
 			if (players >> who & 1) order[n++] = who;
 		for (int i = 0; i < n; i++) {
-			draw_row(&h, order[i], ROWS_Y + row++ * ROW_H, 1);
+			draw_row(&h, order[i], ROWS_Y + row++ * ROW_H, 1, AREA_X, AREA_Y, 0);
 			shown |= 1u << order[i];
 		}
 	}
+	/* the main area holds the Spectator list and the line under it? (see "The spectators below") */
 	y = ROWS_Y + (row > 1 ? row : 1) * ROW_H + 10;
 	if (nspect) {
+		int end = y + (ROWS_Y - HEADER_Y) + nspect * ROW_H, rows = (end - ROWS_Y) / ROW_H;
+		below = !draw_below_lists(&h, ROWS_Y + (rows > 2 ? rows : 2) * ROW_H + 14, 0) || end > AREA_H;
+	} else {
+		below = 0;
+	}
+	g_spect_below = below;
+	vote_on = net_vote(&v);
+	if (nspect && !below) {
 		draw_header(&h, "Spectator", y, 0);
 		y += ROWS_Y - HEADER_Y;
 		for (int who = 0; who < NET_SLOTS; who++) {
 			if (!listed(&h, who) || !spectator(&h, who)) continue;
-			draw_row(&h, who, y, 0);
+			draw_row(&h, who, y, 0, AREA_X, AREA_Y, 0);
 			y += ROW_H;
 			shown |= 1u << who;
 		}
 		row = (y - ROWS_Y) / ROW_H;
+	} else if (nspect && !vote_on) {   /* their rows are the sub area's (draw_spectators_below): the boxes go there now */
+		int k = 0;
+		for (int who = 0; who < NET_SLOTS && k * SUB_ROW_H < 60; who++) {
+			WMtWindow *box = g_mute[who];
+			if (!listed(&h, who) || !spectator(&h, who)) continue;
+			if (box) ui_set_frame(box, g_sub_x + COL_MUTE, g_sub_y + k * SUB_ROW_H, MUTE_W, 20);
+			shown |= 1u << who;
+			k++;
+		}
 	}
 	for (int who = 0; who < NET_SLOTS; who++) {   /* Mute boxes only on listed rows, not this PC's */
 		WMtWindow *box = g_mute[who];
 		int show = h.state != NETHUD_OFF && (shown >> who & 1) && who != h.local_player && !(h.gone >> who & 1);
 		if (box && (WIN_VISIBLE(box) != 0) != show) WMrWindow_SetVisible(box, show);
 	}
+	draw_below_lists(&h, ROWS_Y + (row > 2 ? row : 2) * ROW_H + 14, 1);
+}
 
-	y = ROWS_Y + (row > 2 ? row : 2) * ROW_H + 14;
-	if (h.state == NETHUD_LOBBY || h.state == NETHUD_STARTING || h.warmup) {
-		char line[96];
-		fmt(line, "Warm-up: the match starts when enough players are ready (%s).", ak_text(AK_READY));
-		text_wrapped(line, y, WHITE, 1);
-		return;
-	}
-	if (h.state != NETHUD_OFF && h.over) {
-		int w = players_winner(h.present);
-		if (w < 0) str_cpy(line, sizeof line, "Match over: a draw!");
-		else fmt(line, "Match over: %s wins!", mp_name(w));
-		text_at(line, 0, y, UI_LEFT, WHITE, AREA_W);
+/* The spectators' rows in the sub area (from its top left), when they're below (draw_board) and no vote is shown */
+static void draw_spectators_below(void)
+{
+	NetHud h;
+	int k = 0;
+	net_hud(&h);
+	for (int who = 0; who < NET_SLOTS && k * SUB_ROW_H < 60; who++) {
+		if (!listed(&h, who) || !spectator(&h, who)) continue;
+		draw_row(&h, who, k++ * SUB_ROW_H, 0, g_sub_x, g_sub_y, 1);
 	}
 }
 
@@ -334,7 +389,7 @@ static void draw_vote(void)
 static void vote_parts(WMtWindow *dialog)
 {
 	NetVote v;
-	int show = g_board && net_vote(&v), buttons = show && v.state == NET_VOTE_OPEN && v.may;
+	int vote = g_board && net_vote(&v), show = vote || (g_board && g_spect_below), buttons = vote && v.state == NET_VOTE_OPEN && v.may;
 	WMtWindow *w;
 
 	if (g_board) {   /* (on the stock pages the stock proc has the sub area) */
@@ -627,6 +682,8 @@ static void board_init(WMtWindow *dialog)
 		if (g_vote_yes) WMrWindow_SetVisible(g_vote_yes, 0);
 		if (g_vote_no) WMrWindow_SetVisible(g_vote_no, 0);
 	}
+	if ((w = WMrDialog_GetItemByID(dialog, ID_SUB_AREA))) g_sub_x = WIN_X(w), g_sub_y = WIN_Y(w);
+	else g_sub_x = AREA_X, g_sub_y = AREA_Y + AREA_H;
 	for (int who = 0; who < NET_SLOTS; who++) {
 		g_mute[who] = ui_add(dialog, objective, objective, WMcClass_CheckBox, 0x10000, "Mute", ID_MUTE + who,
 		                     AREA_X + COL_MUTE, AREA_Y + ROWS_Y, MUTE_W, 20);
@@ -702,7 +759,11 @@ static u8 ONI_FC help_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 		DCrSetTextAlign(1);
 		g_ascent = (int)(DCrFont_Ascent() & 0xffff);
 		text_multibyte_begin();
-		draw_vote();
+		{
+			NetVote v;
+			if (net_vote(&v)) draw_vote();
+			else if (g_spect_below) draw_spectators_below();
+		}
 		text_multibyte_end();
 		return 1;
 	}

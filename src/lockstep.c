@@ -115,7 +115,7 @@
 #define MAX_CALLS    16384                     /* RNG callers kept per tick */
 
 #define REC_MAGIC    0x50524b41                /* "AKRP" */
-#define REC_VERSION  8
+#define REC_VERSION  9                         /* 9: word 11 in protocol 35's layout (arklite.h, 2026-11-29) */
 #define FRAME_P2     1                         /* RecFrame.flags: player 2's record follows the actions */
 #define FRAME_P2N    2                         /* network recording: player 2's record for every tick */
 #define TAG_TICK     0x4b434954                /* "TICK" */

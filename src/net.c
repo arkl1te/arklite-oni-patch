@@ -175,13 +175,15 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           34   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+#define PROTO           35   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
                                  28: and a sequence number with the receiver's counts ("Lost input packets");
                                  29: their inputs as changes ("Inputs as changes"); 30: packed ("Compact input packets");
                                  31: the Short Grabs mutator (NET_MUT_SHORT_GRABS); 32: One Moveset, the Female
                                  Scientist's moves on multiplayer maps, and the server info's version (PktInfo);
                                  33: the queue to play (PktStatus.queue, "The queue to play"); 34: the One Character
-                                 mutator again, beside One Moveset (NET_MUT_ONE_CHARACTER) */
+                                 mutator again, beside One Moveset (NET_MUT_ONE_CHARACTER); 35: places for 8 players
+                                 (NET_PLAYER_SLOTS 9: two bytes of players a tick in PKT_HIST) and word 11's new layout
+                                 (arklite.h), roadmap step 1 B */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -297,6 +299,9 @@ enum { PKT_HELLO = 1, PKT_START, PKT_INPUT, PKT_BYE, PKT_LOBBY, PKT_NAME,
 
 #define NPL             NET_SLOTS
 #define PLS             NET_PLAYER_SLOTS   /* the players' places 0..PLS-1; PLS..NPL-1: spectators' (see "Spectators") */
+_Static_assert(PLS - 1 <= 8, "word 11 has 8 bits of who's in (players 1..PLS-1)");
+_Static_assert(PLS <= 16, "the history and recordings keep the players a tick in a u16");
+_Static_assert(NPL <= 32, "every mask of places is a u32");
 
 /* key (protocol 19): the receiver's address proves the packet is from the PC playing there. The
  * host gives each address its cookie (cookie_of: a keyed hash of IP and port, with a secret made
@@ -483,6 +488,7 @@ typedef struct {
 	int scores[NPL];       /* each name's score (a spectator's: 0) */
 	int pings[NPL];        /* each name's round trip to the host in ms, -1: not known (the hosting player's own) */
 } PktInfo;
+_Static_assert(sizeof(PktInfo) <= 1400, "the server info goes in one UDP packet (NPL grew to 12 in protocol 35)");
 typedef struct { PktHead h; u32 token, sent; char version[16]; } PktInfoOther;   /* the answer to another protocol's question */
 #define INFO_VERSION_PROTO 32   /* the first protocol whose answers carry the version */
 #define INFO_SHORT ((u32)(u32)&((PktInfo *)0)->rules)   /* protocol 25's answer before Contents and Players */
@@ -1612,15 +1618,15 @@ static u32 hist_encode(u32 first, u32 max, u8 *out, u32 room, u32 *count)
 	u32 used = 0, n = 0;
 	for (; n < max && first + n < g_hist_n; n++) {
 		const u32 *row = g_hist + (first + n) * HIST_TICK, *prev = n ? row - HIST_TICK : zero;
-		u8 one[1 + PLS * (2 + 0x30)];
-		u32 k = 1;
-		one[0] = 0;
+		u8 one[2 + PLS * (2 + 0x30)];
+		u32 k = 2;
+		u16 changed = 0;   /* (two bytes: PLS places, hist_decode's and rec_write's way) */
 		for (int p = 0; p < PLS; p++) {
 			u16 words = 0;
 			for (int w = 0; w < 12; w++)
 				if (row[p * 12 + w] != prev[p * 12 + w]) words |= (u16)(1 << w);
 			if (!words) continue;
-			one[0] |= (u8)(1 << p);
+			changed |= (u16)(1 << p);
 			memcpy(one + k, &words, 2);
 			k += 2;
 			for (int w = 0; w < 12; w++)
@@ -1629,6 +1635,7 @@ static u32 hist_encode(u32 first, u32 max, u8 *out, u32 room, u32 *count)
 					k += 4;
 				}
 		}
+		memcpy(one, &changed, 2);
 		if (used + k > room) break;
 		memcpy(out + used, one, k);
 		used += k;
@@ -1644,9 +1651,10 @@ static int hist_decode(u32 first, u32 count, const u8 *in, u32 bytes)
 	memset(row, 0, sizeof row);
 	for (u32 n = 0; n < count; n++) {
 		u32 t = first + n;
-		u8 players;
-		if (i >= bytes) return 0;
-		players = in[i++];
+		u16 players;
+		if (i + 2 > bytes) return 0;
+		memcpy(&players, in + i, 2);
+		i += 2;
 		if (players >> PLS) return 0;   /* a player past the players' places */
 		for (int p = 0; p < PLS; p++) {
 			u16 words;
@@ -3806,7 +3814,9 @@ static void reload_level(u32 level, int seeds)
 		lockstep_set_seeds(g_match_seed, g_match_local_seed);
 		players_set_spawn_seed(g_match_seed);   /* every PC starts the players at the same points */
 	}
+	volume_keep_music(1);   /* the music heard goes on through the reload (volume.c) */
 	ONrGame_StartLevel(level);
+	volume_keep_music(0);
 }
 
 /* From the host's LOBBY refusal: reload the level, which downloads first (level_load) */
@@ -7616,13 +7626,29 @@ static void host_begin(void)
  * File (little-endian): "AKRN", version 1, the header's length, the header (text, "key: value"
  * lines: versions, session, level and map, this PC's Compat record, seeds, mode, slot, players and
  * names, rules and limits), the ticks, the players a tick holds (PLS), the encoded ticks' length
- * and bytes (hist_encode's way: per tick a byte of the players whose input changed since the tick
- * before, then each one's 16-bit mask of the words that changed and those words), the hashes'
- * count and {tick, hash} pairs (0: not known); version 2 adds the frame journal: the count of this PC's
- * rolling frames and 3 bytes each (ticks run, the rollback's depth, 1 when it waited for inputs): the
- * frame structure visual bugs live in (the frames without a tick of 2026-11-15). */
+ * and bytes (hist_encode's way: per tick the players whose input changed since the tick before, a bit
+ * each in (players a tick + 7) / 8 bytes, then each one's 16-bit mask of the words that changed and
+ * those words), the hashes' count and {tick, hash} pairs (0: not known); version 2 adds the frame
+ * journal: the count of this PC's rolling frames and 3 bytes each (ticks run, the rollback's depth, 1
+ * when it waited for inputs): the frame structure visual bugs live in (the frames without a tick of
+ * 2026-11-15). Version 3 (roadmap step 1 B, 2026-11-29): 9 players a tick (two bytes of them), word 11
+ * in protocol 35's layout (arklite.h); versions 1-2 hold 5 a tick (one byte), their word 11 is read
+ * in the old layout (rec_word11_old). */
 #define REC_MAGIC     0x4e524b41u   /* "AKRN" */
-#define REC_VERSION   2   /* 2: the frame journal after the hashes */
+#define REC_VERSION   3   /* 2: the frame journal after the hashes; 3: 9 players, word 11's new layout */
+#define REC_MASK_BYTES(npl) (((npl) + 7) / 8)
+
+/* Word 11 of a version 1-2 recording (protocol 34 and before) in today's layout: the 10-bit tag 0x7fa00000 (mask
+ * 0x7fe00000), who's in at bits 16-19 with its flag at bit 20; class, spectate and emote (bits 0-15) and busy (31)
+ * stayed where they were. An untagged word was ignored then and still is (only busy kept). */
+static u32 rec_word11_old(u32 w)
+{
+	u32 out = w & PLAYERS_BUSY_FLAG;
+	if ((w & 0x7fe00000u) != 0x7fa00000u) return out;
+	out |= PLAYERS_CHOICE_TAG | (w & 0xffffu);
+	if (w & 0x00100000u) out |= PLAYERS_PRESENT_FLAG | ((w >> 16 & 0xfu) << PLAYERS_PRESENT_SHIFT);
+	return out;
+}
 #define REC_MIN_TICKS (30 * 60)
 
 static void rec_line(char *text, u32 size, const char *line)
@@ -7660,7 +7686,7 @@ static void rec_write_to(const char *given, const char *why, int send)
 	}
 	if (given) str_cpy(path, sizeof path, given);
 	else fmt(path, "%s.%s.akn", name, g_session);
-	cap = ticks * (1 + PLS * (2 + 0x30)) + 64;
+	cap = ticks * (REC_MASK_BYTES(PLS) + PLS * (2 + 0x30)) + 64;
 	enc = VirtualAlloc(0, cap, 0x3000, 4);
 	if (!enc) { log_msg("net: no memory to write this session's recording"); return; }
 	if (g_mode == NET_JOIN && g_live_from && g_slot > 0 && g_slot < PLS) {
@@ -7675,14 +7701,14 @@ static void rec_write_to(const char *given, const char *why, int send)
 		static const u32 zero[HIST_TICK];
 		for (u32 t = 0; t < ticks; t++) {
 			const u32 *row = g_hist + t * HIST_TICK, *prev = t ? row - HIST_TICK : zero;
-			u32 k = used + 1;
-			enc[used] = 0;
+			u32 k = used + REC_MASK_BYTES(PLS);
+			memset(enc + used, 0, REC_MASK_BYTES(PLS));
 			for (int p = 0; p < PLS; p++) {
 				u16 words = 0;
 				for (int x = 0; x < 12; x++)
 					if (row[p * 12 + x] != prev[p * 12 + x]) words |= (u16)(1 << x);
 				if (!words) continue;
-				enc[used] |= (u8)(1 << p);
+				enc[used + p / 8] |= (u8)(1 << (p & 7));
 				memcpy(enc + k, &words, 2);
 				k += 2;
 				for (int x = 0; x < 12; x++)
@@ -7800,7 +7826,7 @@ static u32 pb_field(const char *text, const char *line, const char *key, int hex
 static int pb_load(const char *path)
 {
 	HANDLE f = CreateFileA(path, 0x80000000, 1, 0, 3, 0x80, 0);
-	u32 size, got = 0, pos, ticks, npl, enc_len, k = 0;
+	u32 size, got = 0, pos, ticks, npl, enc_len, k = 0, version;
 	u8 *data;
 	char *text;
 	const char *v;
@@ -7811,13 +7837,15 @@ static int pb_load(const char *path)
 	ReadFile(f, data, size, &got, 0);
 	CloseHandle(f);
 	if (got < 24 || *(u32 *)data != REC_MAGIC || *(u32 *)(data + 4) < 1 || *(u32 *)(data + 4) > REC_VERSION) { log_msg("playback: %s isn't a recording", path); return 0; }
+	version = *(u32 *)(data + 4);
 	pos = 12 + *(u32 *)(data + 8);
 	text = VirtualAlloc(0, pos, 0x3000, 4);
 	memcpy(text, data + 12, pos - 12);
 	text[pos - 12] = 0;
 	ticks = *(u32 *)(data + pos); npl = *(u32 *)(data + pos + 4); enc_len = *(u32 *)(data + pos + 8);
 	pos += 12;
-	if (npl != PLS || pos + enc_len + 4 > got) { log_msg("playback: %s holds %u players a tick, this Arklite %d", path, npl, PLS); return 0; }
+	if (npl < 1 || npl > PLS || pos + enc_len + 4 > got) { log_msg("playback: %s holds %u players a tick, this Arklite %d at most", path, npl, PLS); return 0; }
+	if (npl < PLS) log_msg("playback: %s is a version %u recording of %u players a tick: the places past them stay empty", path, version, npl);
 	g_pb.ticks = ticks;
 	g_pb.rows = VirtualAlloc(0, ticks * HIST_TICK * 4 + 16, 0x3000, 4);
 	if (!g_pb.rows) return 0;
@@ -7826,14 +7854,19 @@ static int pb_load(const char *path)
 		u32 prev[HIST_TICK];
 		memset(prev, 0, sizeof prev);
 		for (u32 t = 0; t < ticks && k < enc_len; t++) {
-			u8 mask = enc[k++];
-			for (int p = 0; p < PLS; p++) {
+			const u8 *mask = enc + k;
+			k += REC_MASK_BYTES(npl);
+			for (u32 p = 0; p < npl; p++) {
 				u16 words;
-				if (!(mask >> p & 1)) continue;
+				if (!(mask[p / 8] >> (p & 7) & 1)) continue;
 				memcpy(&words, enc + k, 2);
 				k += 2;
 				for (int x = 0; x < 12; x++)
-					if (words >> x & 1) { memcpy(&prev[p * 12 + x], enc + k, 4); k += 4; }
+					if (words >> x & 1) {
+						memcpy(&prev[p * 12 + x], enc + k, 4);
+						if (x == 11 && version < 3) prev[p * 12 + 11] = rec_word11_old(prev[p * 12 + 11]);
+						k += 4;
+					}
 			}
 			memcpy(g_pb.rows + t * HIST_TICK, prev, sizeof prev);
 		}
@@ -8004,14 +8037,32 @@ static void session_end(const char *why)
 	g_state = S_IDLE;
 }
 
-/* host: a joiner of the match that's been silent for LOST_MS is gone */
+/* A silent player in a match (2026-11-29, the user's rule): while they're silent every game stands (rollback runs at most
+ * 10 ticks past their last input), so in a game of LOST_MANY_PLAYERS or more (the players in it: the gone and absent left
+ * out, and a dedicated server's own watcher) the host drops them after LOST_MANY_MS, in a smaller one after LOST_MS as
+ * before. Either way everyone is told who ("Waiting for <name>...", then "<name> stopped answering"). A silent host
+ * still gets LOST_MS from its joiners: without it the game can't go on anyway, and it may come back. */
+#define LOST_MANY_PLAYERS 5
+#define LOST_MANY_MS      4000
+
+static u32 players_playing(void)
+{
+	u32 n = bits(present_mask());
+	return g_dedicated && g_mode == NET_HOST && n ? n - 1 : n;
+}
+
+static int silent_limit_ms(void) { return players_playing() >= LOST_MANY_PLAYERS ? LOST_MANY_MS : LOST_MS; }
+
+/* host: a joiner of the match that's been silent for silent_limit_ms is gone (one still coming in: LOST_MS) */
 static void host_check_silence(u32 now)
 {
+	int limit = silent_limit_ms();
 	for (int l = NPL - 1; l >= 1; l--)
 		if (g_link[l].used && (g_link[l].waiting || g_link[l].joining || spect_place(l)) && (int)(now - g_link[l].last_recv) > LOST_MS)
 			lobby_leave(l);
 	for (int l = 1; l < (int)g_nplayers; l++)
-		if (g_link[l].used && !gone(l) && (int)(now - g_link[l].last_recv) > LOST_MS) {
+		if (g_link[l].used && !gone(l) && (int)(now - g_link[l].last_recv) > limit) {
+			if (limit != LOST_MS) log_msg("net: %s (player %d) silent for %d s in a game of %u players", mp_name(l), l + 1, limit / 1000, players_playing());
 			mark_gone(l, 0, "stopped answering", 1);
 			report_net(REPORT_DROP, g_session, net_local_slot(), g_ticks, 0, 0, 0);
 		}
@@ -8090,7 +8141,7 @@ static void make_input(void)
 	in[11] = char_menu_record_word() | players_emote_take() | players_spectate_word() | busy_word();
 	if (g_mode == NET_HOST) {             /* and who has a character (players.c, "Joining and leaving") */
 		u32 present = 1;
-		for (int p = 1; p < PLS; p++)   /* (players 1..4: the bits word 11 has; spectators never have a character) */
+		for (int p = 1; p < PLS; p++)   /* (players 1..8: the bits word 11 has; spectators never have a character) */
 			if (g_on_from[p] <= g_gen && g_gen < g_off_from[p]) present |= 1u << p;
 		in[11] |= PLAYERS_PRESENT_FLAG | (present >> 1) << PLAYERS_PRESENT_SHIFT;   /* (player 0 is always there) */
 	}
@@ -8624,18 +8675,31 @@ static int ahead(void)
 static const char *others(void) { return g_mode == NET_HOST ? "joiners" : "others"; }
 
 /* The 30 s log line's ping part: each link's average and worst */
-/* the lag-o-meter's ping line: each other player's last round trip */
-void net_ping_text(char *out, u32 size)
+/* Each other player's ping, "<name> 92 ms" ("<name> -" not known), one entry each (the Lag-o-meter packs them into
+ * lines that fit the screen: 8 players' long names don't fit one); returns how many */
+int net_ping_entries(char out[][NET_PING_ENTRY], int max)
 {
-	out[0] = 0;
-	for (int q = 0; q < (int)g_nplayers && q < NPL; q++) {
-		char one[48];
+	int n = 0;
+	for (int q = 0; q < (int)g_nplayers && q < NPL && n < max; q++) {
 		int ms;
 		if (q == g_slot || !remote(q)) continue;
 		ms = g_mode == NET_HOST ? (g_link[q].used ? g_link[q].ping : -1) : q == 0 ? g_link[0].ping : g_peer_ping[q];
-		if (ms < 0) fmt(one, "%s%s -", out[0] ? "   " : "", mp_name(q));
-		else fmt(one, "%s%s %d ms", out[0] ? "   " : "", mp_name(q), ms);
-		if (str_len(out) + str_len(one) < size) str_cpy(out + str_len(out), size - str_len(out), one);
+		if (ms < 0) fmt(out[n++], "%s -", mp_name(q));
+		else fmt(out[n++], "%s %d ms", mp_name(q), ms);
+	}
+	return n;
+}
+
+void net_ping_text(char *out, u32 size)
+{
+	char e[NPL][NET_PING_ENTRY];
+	int n = net_ping_entries(e, NPL);
+	out[0] = 0;
+	for (int i = 0; i < n; i++) {
+		u32 l = str_len(out);
+		if (l + (l ? 3 : 0) + str_len(e[i]) + 1 > size) break;
+		if (l) str_cpy(out + l, size - l, "   "), l += 3;
+		str_cpy(out + l, size - l, e[i]);
 	}
 	if (!out[0]) str_cpy(out, size, "no other players");
 }
@@ -11661,11 +11725,14 @@ static void ONI_FC menu_start_level(u32 level)
 	ONrGame_StartLevel(level);
 }
 
+static void exit_hook_install(void);
+
 void net_install(void)
 {
 	char host_env[32], ded_env[96] = "";
 	u32 port;
 
+	exit_hook_install();   /* the goodbye when Oni exits, while Winsock still works ("Closing the window") */
 	/* Always on: the kill camera (players_killcam) is every PC's and a local game's too; the rest
 	 * of camera_update only changes anything on a joiner */
 	if (patch_call(0x4fb141, (u32)ONrCamera_Update, (u32)camera_update) &&
@@ -11793,6 +11860,50 @@ void net_main_menu(void)
 	lobby_goodbye();
 	session_end("left to the main menu");
 }
+
+/* Closing the window (2026-11-29): Alt+F4 or the title bar's X sends Oni's window WM_CLOSE (its window procedure leaves
+ * it to DefWindowProc) and Oni then exits through its C runtime (exit -> ExitProcess at 0x51f28f). Its goodbye came
+ * only from net_exit, in DllMain at process exit, where on Windows Winsock is already shut down (sendto:
+ * WSANOTINITIALISED, dropped in send_addr): the log said "goodbye", the others heard nothing and waited LOST_MS for
+ * "stopped answering", and the host sent a drop report (Linux under Wine still sent it). Now the goodbye goes in
+ * Oni's call to ExitProcess, before any DLL lets go: every normal way out (the window closed, Quit) passes there.
+ * (Saying it at WM_CLOSE instead raced with the exit: the host then sent this PC no more inputs, and a PC that
+ * waited for them never quit.) Windows logging off ends the process without ExitProcess: chat.c's window procedure
+ * says it at WM_ENDSESSION (net_window_closing). */
+#define ONcExitProcessCall 0x51f28f   /* Oni.exe's exit: call [ExitProcess] */
+#define IAT_ExitProcess    0x52914c
+static void (WINAPI *g_exit_process)(u32);
+
+static void goodbye_now(const char *why)
+{
+	static int said;
+	if (said || g_sock == INVALID_SOCKET) return;
+	said = 1;
+	log_msg("net: %s: goodbye now", why);
+	lobby_goodbye();
+	if (g_state != S_LOBBY && !g_quiet_end && (g_state == S_RUN || g_state == S_CATCHUP || (g_state == S_OVER && !g_over_lost))) send_bye();
+}
+
+static void WINAPI exit_process_hook(u32 code)
+{
+	goodbye_now("Oni is closing");
+	g_exit_process(code);
+}
+
+static void exit_hook_install(void)
+{
+	static const u8 call[6] = { 0xff, 0x15, IAT_ExitProcess & 0xff, IAT_ExitProcess >> 8 & 0xff, IAT_ExitProcess >> 16 & 0xff, 0 };
+	void *hook = (void *)exit_process_hook;
+	if (g_exit_process) return;
+	if (!code_matches(ONcExitProcessCall, call, 6)) {
+		log_msg("net: Oni's exit isn't as expected (0x%x): closing Oni's window says goodbye only at process exit", ONcExitProcessCall);
+		return;
+	}
+	g_exit_process = *(void (WINAPI **)(u32))IAT_ExitProcess;
+	patch_write(IAT_ExitProcess, &hook, 4);
+}
+
+void net_window_closing(void) { goodbye_now("Windows is logging off"); }
 
 void net_exit(void)
 {

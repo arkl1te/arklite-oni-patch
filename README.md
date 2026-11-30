@@ -77,7 +77,8 @@ install anything: run the installer. Close Oni, then:
 ### Windows
 
 Double-click `install.bat`. If Oni is in `C:\Program Files (x86)`, right-click it and choose
-**Run as administrator**.
+**Run as administrator**. Then start Oni with the **Oni Arklite** shortcut it puts on the desktop:
+Oni gets twice the memory that way.
 
 ### Linux / macOS (Wine)
 
@@ -88,7 +89,7 @@ Double-click `install.bat`. If Oni is in `C:\Program Files (x86)`, right-click i
 It finds the game in the usual Wine, Lutris and Bottles folders. Otherwise, pass the AE folder:
 `./install.sh "/path/to/Oni/AE"`.
 
-Start Oni from `Oni/AE/` as usual: the main menu now has a **Custom Game** button.
+On Linux and macOS, start Oni from `Oni/AE/` as usual. The main menu now has a **Custom Game** button.
 
 To update, run the new version's installer, and run it again after the AE Installer. `uninstall.bat` or `./uninstall.sh` removes Arklite and keeps your saves.
 

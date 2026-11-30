@@ -10,6 +10,8 @@ rem   AE\realbink.dll   Arklite's loader (Daodan loads this name). The zip carri
 rem                     so extracting the zip into AE can't overwrite AE's own realbink.dll (Bink).
 rem   AE\bink_orig.dll  AE's original realbink.dll (Bink), renamed; the loader forwards to it
 rem   AE\server.bat     starts a dedicated server (server.sh: the same under Wine)
+rem   AE\Oni-4GB.exe    Oni.exe with Windows' "large address aware" flag set (Oni.exe itself untouched), and a
+rem                     desktop shortcut to it, "Oni Arklite": 4 GB of memory instead of 2 on 64-bit Windows
 setlocal EnableExtensions
 set "HERE=%~dp0"
 set "ONI_SHA256=363cf09684ca6b729b62f22f90701d7ebf9a33778e55b191f5040bccdcdd013d"
@@ -64,8 +66,31 @@ if exist "%AE%\arklite-test\active" del /f "%AE%\arklite-test\active" >nul 2>nul
 rem The dedicated server's scripts, next to Oni.exe where they run (zips of 0.4.1 and older have none).
 if not defined SAME for %%S in (server.bat server.sh) do if exist "%HERE%%%S" copy /y "%HERE%%%S" "%AE%\%%S" >nul || goto denied
 if not exist "%AE%\GameDataFolder\CustomLevels" mkdir "%AE%\GameDataFolder\CustomLevels"
+
+rem Oni-4GB.exe: Oni.exe isn't "large address aware", so Windows gives it 2 GB of memory, and loading an 8-player
+rem match could run out (2026-11-30). A copy with that one flag set gets 4 GB on 64-bit Windows. Made here from the
+rem player's own Oni.exe, remade at every install, and only from the Oni.exe Arklite was made for.
+set "SHORTCUT="
+if exist "%AE%\Oni-4GB.exe" del /f "%AE%\Oni-4GB.exe" >nul 2>nul
+if exist "%AE%\Oni-4GB.exe" goto denied
+certutil -hashfile "%AE%\Oni.exe" SHA256 2>nul | findstr /i /c:"%ONI_SHA256%" >nul || goto no_4gb
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$b = [IO.File]::ReadAllBytes($env:AE + '\Oni.exe'); $pe = [BitConverter]::ToInt32($b, 0x3C); $b[$pe + 0x16] = $b[$pe + 0x16] -bor 0x20; [IO.File]::WriteAllBytes($env:AE + '\Oni-4GB.exe', $b)" >nul 2>nul || goto no_copy
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$s = (New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop') + '\Oni Arklite.lnk'); $s.TargetPath = $env:AE + '\Oni-4GB.exe'; $s.WorkingDirectory = $env:AE; $s.Save()" >nul 2>nul && set "SHORTCUT=1"
 echo Arklite installed into "%AE%".
-echo Start Oni as usual; the newest log in AE\logs lists what was patched.
+if defined SHORTCUT echo Start Oni with the "Oni Arklite" shortcut on the desktop ^(AE\Oni-4GB.exe^): it has 4 GB of memory, Oni.exe 2.
+if not defined SHORTCUT echo Start Oni with AE\Oni-4GB.exe: it has 4 GB of memory, Oni.exe 2.
+echo The newest log in AE\logs lists what was patched.
+goto end
+:no_copy
+if exist "%AE%\Oni-4GB.exe" del /f "%AE%\Oni-4GB.exe" >nul 2>nul
+echo Arklite installed into "%AE%".
+echo No AE\Oni-4GB.exe: PowerShell couldn't make it. Start Oni as usual ^(2 GB of memory^).
+echo The newest log in AE\logs lists what was patched.
+goto end
+:no_4gb
+echo Arklite installed into "%AE%".
+echo No AE\Oni-4GB.exe: AE\Oni.exe isn't the one Arklite was made for. Start Oni as usual ^(2 GB of memory^).
+echo The newest log in AE\logs lists what was patched.
 goto end
 
 :denied

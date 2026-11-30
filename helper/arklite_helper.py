@@ -105,8 +105,9 @@ ADDR = struct.Struct("<4sHH")                # IPv4 address and port (both netwo
 FLAG_HIDDEN = 1                              # host: introductions only, not on the list
 RELAY_IDLE_S = 120          # a relay that passed nothing for this long closes...
 RELAY_BIND_S = 30           # ...and one both sides didn't bind in this long
-RELAY_PER_PLAYER_IP = 2
-RELAY_PER_GAME = 8
+RELAY_PER_PLAYER_IP = 2    # (--relay-per-ip: a test of many PCs behind one address needs more)
+RELAY_PER_GAME = 11        # Arklite 0.7.0+ (game protocol 35): 8 players and 3 spectators, a dedicated server's
+                           # own place being its own: up to 11 joiners a game, each its own relay
 RELAY_RATE = 2 << 20        # bytes a second through one relay (a match is ~30 KB/s each way; downloads more)...
 RELAY_BURST = 4 << 20       # ...with this many at once
 RELAY_REUSE_S = 300         # a closed relay's port waits this long before it's given again (the host forgets it)
@@ -439,8 +440,9 @@ class Reports:
 
 class Helper:
     def __init__(self, sock, per_ip=MAX_GAMES_PER_IP, relay_ports=(), relay_bind="0.0.0.0", relay_bytes_per_day=0, events=False,
-                 capture=None):
+                 capture=None, relay_per_ip=RELAY_PER_PLAYER_IP):
         self.sock = sock
+        self.relay_per_ip = relay_per_ip
         self.per_ip = per_ip
         self.relay_free = {p: 0.0 for p in relay_ports}   # port -> when it was let go (monotonic)
         self.relay_bind = relay_bind
@@ -634,8 +636,8 @@ class Helper:
         if r is None:
             self.relay_new_day()
             why = ("no relay port free" if not self.relay_free else
-                   f"{RELAY_PER_PLAYER_IP} relays for that player's IP already"
-                   if sum(1 for x in self.relays.values() if x.player[0] == addr[0]) >= RELAY_PER_PLAYER_IP else
+                   f"{self.relay_per_ip} relays for that player's IP already"
+                   if sum(1 for x in self.relays.values() if x.player[0] == addr[0]) >= self.relay_per_ip else
                    f"{RELAY_PER_GAME} relays for that game already"
                    if sum(1 for x in self.relays.values() if x.game == g.addr) >= RELAY_PER_GAME else
                    "the day's budget is spent" if self.relay_budget and self.relay_bytes >= self.relay_budget else None)
@@ -834,6 +836,8 @@ def main():
     p.add_argument("--events", action="store_true", help="log each event as it happens, addresses as tags (the dev helper)")
     p.add_argument("--relay-capture", help="folder to keep every relayed packet in, a file per relay (the dev helper); none: off")
     p.add_argument("--relay-capture-max-mb", type=int, default=2000, help="the capture folder's size limit")
+    p.add_argument("--relay-per-ip", type=int, default=RELAY_PER_PLAYER_IP,
+                   help="relays one player's IP address may hold at once (a lab of many PCs behind one address needs more)")
     a = p.parse_args()
     ports = ()
     if a.relay_ports:
@@ -844,7 +848,7 @@ def main():
     s.setblocking(False)
     print(f"Arklite helper on UDP {a.bind}:{a.port}", flush=True)
     capture = Capture(a.relay_capture, a.relay_capture_max_mb << 20) if a.relay_capture and ports else None
-    helper = Helper(s, a.games_per_ip, ports, a.bind, int(a.relay_gb_per_day * 1e9), a.events, capture)
+    helper = Helper(s, a.games_per_ip, ports, a.bind, int(a.relay_gb_per_day * 1e9), a.events, capture, a.relay_per_ip)
     if capture:
         capture.count = helper.count
     if ports:

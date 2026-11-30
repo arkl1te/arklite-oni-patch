@@ -11,4 +11,7 @@ if not exist Oni.exe ( echo error: put server.bat in Oni\AE, next to Oni.exe & p
 if "%~1"=="" ( echo usage: server.bat MapFolder [port]   ^(a folder in GameDataFolder\CustomLevels^) & pause & exit /b 1 )
 set "ARKLITE_DEDICATED=%~1"
 if not "%~2"=="" set "ARKLITE_DEDICATED=%~1:%~2"
-start "" Oni.exe -noswitch
+rem Oni-4GB.exe (install.bat's copy, 4 GB of memory) when it's there
+set "EXE=Oni.exe"
+if exist Oni-4GB.exe set "EXE=Oni-4GB.exe"
+start "" %EXE% -noswitch
