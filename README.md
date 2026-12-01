@@ -78,7 +78,7 @@ install anything: run the installer. Close Oni, then:
 
 Double-click `install.bat`. If Oni is in `C:\Program Files (x86)`, right-click it and choose
 **Run as administrator**. Then start Oni with the **Oni Arklite** shortcut it puts on the desktop:
-Oni gets twice the memory that way.
+Oni gets twice the memory that way. Started as `Oni.exe`, Oni offers to switch when you join or host a game.
 
 ### Linux / macOS (Wine)
 

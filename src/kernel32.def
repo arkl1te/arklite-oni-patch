@@ -42,6 +42,10 @@ EXPORTS
   CreateThread@24
   VirtualQuery@12
   GetSystemInfo@4
+  GetCommandLineA@0
+  OpenProcess@12
+  WaitForSingleObject@8
+  SetEnvironmentVariableA@8
   GetProcessHeaps@8
   GetModuleFileNameA@12
   HeapWalk@8

@@ -234,6 +234,7 @@ int WINAPI DllMain(void *instance, u32 reason, void *reserved)
 		log_open(log_name);
 	}
 	log_msg("Arklite %s loaded", ARKLITE_VERSION);
+	oni4gb_wait_parent();   /* (started by Oni.exe's switch to Oni-4GB.exe: before Oni's one-copy check) */
 	log_cpu();
 	/* (before any key is read or written) the config's own word for the helper players know as the Master Server */
 	ini_comment("net", "; helper: the Arklite helper, aka the Master Server (server list, introductions, problem reports), "

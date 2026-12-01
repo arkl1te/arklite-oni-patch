@@ -1051,6 +1051,16 @@ static u8 ONI_FC custom_game_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 			int chosen;
 			for (int r = 0; r < g_nrows; r++) names[r] = g_rowName[r];
 			chosen = mp_menu_host(names, g_nrows, row, host_map_dir);
+			if (chosen >= 0 && (chosen & MPMENU_HOST_4GB)) {   /* OK in the 4GB popup (oni_4gb.c) */
+				u32 index;
+				chosen &= ~MPMENU_HOST_4GB;
+				index = SEL_INDEX(row_data(chosen));
+				if (mp_menu_host_4gb(index >= ITEM_CUSTOM ? g_custom[index - ITEM_CUSTOM].folder : "",
+				                     index >= ITEM_CUSTOM ? 0 : index)) {
+					WMrDialog_ModalEnd(dialog, 0);   /* (Back: the main menu, where Oni closes) */
+					return 1;
+				}
+			}
 			if (chosen >= 0) WMrDialog_ModalEnd(dialog, row_data(chosen) | SEL_HOST);
 		}
 	} else if (id == ID_BACK && code == WMcNotify_Click) {
@@ -1200,6 +1210,11 @@ static void start_selection(WMtWindow *main_menu, u32 selection)
  * picked or Back. Returns the item data of the level to start (0: none), with net.c set to play
  * alone, host or join */
 static int g_rejoinPending;   /* custom_game_rejoin: click Custom Game (its Join page) */
+/* Oni.exe's Play carried over to Oni-4GB.exe (oni_4gb.c): Custom Game clicked at the first main menu
+ * goes into that join, not the Join page */
+static struct { int pending, spectate, have_l0; char address[256], folder[64]; u32 level, l0[2]; } g_carried;
+/* Oni.exe's Host carried over the same way: Custom Game hosts that map with those settings */
+static struct { int pending, score; char folder[64], name[NET_SERVER_NAME_MAX]; u32 level, port, players, minutes, rules; } g_carriedHost;
 
 void custom_game_rejoin(void)
 {
@@ -1218,7 +1233,24 @@ static u32 custom_game_menu(void)
 		page = (int)(selection & 0xf);   /* (its folder wasn't there, and a tab was clicked) */
 	}
 
-	for (;;) {
+	if (g_carriedHost.pending) {   /* the Host page's Host, as Oni.exe had it */
+		int i = -1;
+		g_carriedHost.pending = 0;
+		if (g_carriedHost.folder[0]) {
+			scan_custom_levels();
+			i = find_folder(g_carriedHost.folder);
+		}
+		if (i >= 0 || (!g_carriedHost.folder[0] && g_carriedHost.level && g_carriedHost.level < ITEM_CUSTOM)) {
+			net_menu_host(g_carriedHost.port, g_carriedHost.name, g_carriedHost.players, g_carriedHost.minutes,
+			              g_carriedHost.score, g_carriedHost.rules);
+			return (i >= 0 ? (u32)(ITEM_CUSTOM + i) : g_carriedHost.level) | SEL_HOST;
+		}
+		log_msg("4 GB: no map %s here: the Host page instead", g_carriedHost.folder[0] ? g_carriedHost.folder : "-");
+		page = CG_PAGE_HOST;
+	}
+
+	for (int carried = g_carried.pending;; carried = 0) {
+		g_carried.pending = 0;
 		if (page != CG_PAGE_JOIN) {
 			selection = run_level_list(page);
 			if (selection & SEL_TAB) {
@@ -1229,7 +1261,16 @@ static u32 custom_game_menu(void)
 			if (!(selection & SEL_HOST)) net_menu_local();
 			return selection;
 		}
-		int r = mp_menu_join(folder, sizeof folder, &level);
+		int r;
+		if (carried) {   /* the Join page's Play, as Oni.exe had it */
+			str_cpy(folder, sizeof folder, g_carried.folder);
+			level = g_carried.level;
+			net_menu_join_as(g_carried.address, g_carried.spectate);
+			if (g_carried.have_l0) net_join_level0(g_carried.l0);
+			r = 1;
+		} else {
+			r = mp_menu_join(folder, sizeof folder, &level);
+		}
 		if (r >= MPMENU_TAB) {
 			page = r - MPMENU_TAB;
 			continue;
@@ -1267,8 +1308,8 @@ static u8 ONI_FC main_menu_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 		return main_menu_proc(dialog, WMcMessage_Command, ID_CUSTOM_GAME | (WMcNotify_Click << 16), 0);
 	}
 
-	if (g_rejoinPending && msg != WMcMessage_InitDialog && msg != WMcMessage_Command &&
-	    WMrDialog_GetItemByID(dialog, ID_CUSTOM_GAME)) {   /* (net.c "Joining stops when the host goes") */
+	if ((g_rejoinPending || g_carried.pending || g_carriedHost.pending) && msg != WMcMessage_InitDialog && msg != WMcMessage_Command &&
+	    WMrDialog_GetItemByID(dialog, ID_CUSTOM_GAME)) {   /* (net.c "Joining stops when the host goes"; oni_4gb.c) */
 		g_rejoinPending = 0;
 		return main_menu_proc(dialog, WMcMessage_Command, ID_CUSTOM_GAME | (WMcNotify_Click << 16), 0);
 	}
@@ -1330,6 +1371,12 @@ void custom_game_install(void)
 		}
 	}
 
+	g_carried.pending = oni4gb_take_join(g_carried.address, sizeof g_carried.address, &g_carried.spectate, g_carried.folder,
+	                                     sizeof g_carried.folder, &g_carried.level, g_carried.l0, &g_carried.have_l0);
+	g_carriedHost.pending = oni4gb_take_host(g_carriedHost.folder, sizeof g_carriedHost.folder, &g_carriedHost.level,
+	                                         &g_carriedHost.port, &g_carriedHost.players, &g_carriedHost.minutes,
+	                                         &g_carriedHost.score, &g_carriedHost.rules, g_carriedHost.name,
+	                                         sizeof g_carriedHost.name);
 	patch_push_imm32(ONcMainMenu_ProcPushAddr, ONcMainMenu_Proc, (u32)main_menu_proc);
 	mp_menu_install();
 	patch_push_imm32(SLcIGMDPushAddr1, SLcIGMDFormat, (u32)g_igmdFormat);

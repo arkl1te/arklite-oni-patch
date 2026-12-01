@@ -127,6 +127,17 @@ void text_ime_spot(int x, int y, int h, int screen_w, int screen_h);   /* the IM
 
 void custom_game_install(void);
 void custom_game_rejoin(void);   /* the next main menu (the pause menu) opens Custom Game's Join page at once */
+/* oni_4gb.c: Oni-4GB.exe for network games (see the file) */
+int  oni4gb_running(void);           /* this Oni has more than 2 GB */
+int  oni4gb_offer(void);             /* Join's Play, Host's Host: ask to switch (2 GB, and Oni-4GB.exe is here) */
+int  oni4gb_switch(const char *address, int spectate, const char *folder, u32 level, const u32 *l0);   /* 1: started, this Oni closes */
+/* Host's Host: Oni-4GB.exe hosts the map (folder, or the numbered level) with these settings. 1: started, this Oni closes */
+int  oni4gb_switch_host(const char *folder, u32 level, u32 port, u32 players, u32 minutes, int score, u32 rules, const char *name);
+void oni4gb_wait_parent(void);       /* DllMain: the Oni that started this one goes first */
+int  oni4gb_take_join(char *address, u32 asize, int *spectate, char *folder, u32 fsize, u32 *level, u32 *l0, int *have_l0);
+int  oni4gb_take_host(char *folder, u32 fsize, u32 *level, u32 *port, u32 *players, u32 *minutes, int *score, u32 *rules,
+                      char *name, u32 nsize);   /* the host oni4gb_switch_host carried over (taken once): 1 if any */
+int  mp_menu_confirm(const char *title, const char *text, const char *ok, const char *cancel);   /* mp_menu.c: 1 OK, 0 Cancel/Esc */
 const char *custom_game_level_ini(u32 level);   /* level.ini of the custom level in that slot, or 0 */
 const char *custom_game_level_dir(u32 level);   /* that level's folder (ends with '\'), or 0 */
 const char *custom_game_level_folder(u32 level); /* that folder's name in CustomLevels, or 0 */
@@ -663,11 +674,14 @@ void ui_page_tabs(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *src, int page
 int  ui_page_tab(WMtWindow *dialog, u32 id, int page);
 /* 1: Host (net.c is set up), 0: Cancel; map_dir: a custom level's folder (ends with '\\'), 0 for others */
 /* Host Game: maps (the Map dropdown), start the one shown first; map_dir(i, out, size): a custom
- * level's folder, ending with '\\' (1), or 0 for an original level. The chosen map, -1: Cancel. */
+ * level's folder, ending with '\\' (1), or 0 for an original level. The chosen map (| MPMENU_HOST_4GB: OK in
+ * the 4GB popup, net.c not set up yet), -1: Cancel. */
 /* This PC's installed AE mods (package numbers of 8000 and up): up to max {number, bytes}, the count
  * of all of them returned (scanned once) */
 u32  ui_installed_mods(u32 (*out)[2], u32 max);
 int  mp_menu_host(const char *const *maps, int nmaps, int start, int (*map_dir)(int, char *, u32));
+#define MPMENU_HOST_4GB 0x40000000   /* mp_menu_host's answer | this: OK in the 4GB popup; mp_menu_host_4gb goes on */
+int  mp_menu_host_4gb(const char *folder, u32 level);   /* 1: Oni-4GB.exe hosts; 0: this Oni hosts (net.c set up) */
 /* 1: Join (net.c is set up), 0: Back, MPMENU_TAB + page: another page's tab; the host's map: its
  * CustomLevels folder ("" for a numbered level) and level */
 int  mp_menu_join(char *folder, u32 folder_size, u32 *level);

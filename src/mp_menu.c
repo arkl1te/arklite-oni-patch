@@ -1352,6 +1352,76 @@ int mp_menu_notice(int (*state)(const char **text, const char **button))
 	return pressed == 1;
 }
 
+/* ---- A question with OK and Cancel (oni_4gb.c's switch) --------------------------------------- *
+ * The same popup as the notice: a title, one line of text, the two buttons side by side. Returns 1
+ * for the first (OK), 0 for the second (Cancel) or Esc, -1 when the popup couldn't be shown. */
+static const char *g_askTitle, *g_askText, *g_askOk, *g_askCancel;
+#define ASK_DIM_ALPHA 128   /* the dark layer over the page behind it: 50% (the popup itself has no fill: the Join
+                             * page's lists and buttons showed through it, laptop 2026-11-30) */
+#define UI_OUTLINE_CTX 0x2c /* UI context: PSUI Outline (UI_OUTLINE, defined further down) */
+
+static u8 ONI_FC ask_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
+{
+	u32 id = p1 & 0xffff, code = p1 >> 16;
+
+	if (msg == WMcMessage_Paint) {   /* before its children: the page behind darker, the popup filled as the frames are */
+		WMtWindow *desktop = *(WMtWindow **)0x5e9970;   /* WMgDesktop */
+		u8 *ui;
+		void *dc, *fill;
+		short at[2] = { 0, 0 };
+		if (desktop && (g_symWhite || (g_symWhite = hud_solid(0xffff, "arklite_menu_white"))))
+			hud_rect_shade(g_symWhite, 0, 0, WIN_W(desktop), WIN_H(desktop), 0xff000000u, ASK_DIM_ALPHA);
+		if ((ui = ONiUI_GetContext()) && (fill = *(void **)(ui + UI_OUTLINE_CTX)) && (dc = DCrDraw_Begin(dialog))) {
+			DCrDrawPart(dc, fill, PS_MIDDLE_MIDDLE, at, WIN_W(dialog), WIN_H(dialog), 0xff);
+			DCrDrawPart(dc, fill, PS_MIDDLE_MIDDLE, at, WIN_W(dialog), WIN_H(dialog), 0xff);
+			DCrDraw_End(dc, dialog);
+		}
+		return 0;
+	}
+
+	if (msg == WMcMessage_InitDialog) {
+		WMtWindow *label = find_child(dialog, 35, 30);
+		WMtWindow *ok = WMrDialog_GetItemByID(dialog, ID_POPUP_NEW);
+		WMtWindow *cancel = WMrDialog_GetItemByID(dialog, ID_POPUP_CANCEL);
+		WMtWindow *outline = find_child(dialog, 0, 0);
+		int gap = 30, x = (POPUP_W - 2 * BUTTON_W - gap) / 2;
+
+		if (!label || !ok || !cancel || !outline) {
+			log_msg("menu: the question popup's controls are missing");
+			WMrDialog_ModalEnd(dialog, 3);
+			return 1;
+		}
+		ui_set_frame(dialog, WIN_X(dialog) - (POPUP_W - WIN_W(dialog)) / 2, WIN_Y(dialog) - (POPUP_H - WIN_H(dialog)) / 2,
+		             POPUP_W, POPUP_H);
+		ui_set_frame(outline, 0, 0, POPUP_W, POPUP_H);
+		ui_label(dialog, label, label, g_askTitle, 20, 12, POPUP_W - 40, 20, UI_LEFT);
+		WIN_STYLE(label) = (WIN_STYLE(label) & ~0x60000u) | 0x20000;   /* centered */
+		ui_set_frame(label, 20, 48, POPUP_W - 40, 20);
+		ui_set_text_fit(label, g_askText);
+		ui_set_frame(ok, x, 92, BUTTON_W, BUTTON_H);
+		ui_set_frame(cancel, x + BUTTON_W + gap, 92, BUTTON_W, BUTTON_H);
+		ui_set_text(ok, g_askOk);
+		ui_set_text(cancel, g_askCancel);
+		WMrWindow_SetFocus(ok);
+		return 1;
+	}
+	if (msg != WMcMessage_Command || code != WMcNotify_Click) return msg == WMcMessage_Command;
+	if (id == ID_POPUP_NEW) WMrDialog_ModalEnd(dialog, 1);
+	else if (id == ID_POPUP_CANCEL) WMrDialog_ModalEnd(dialog, 2);   /* (Esc clicks Cancel) */
+	return 1;
+}
+
+int mp_menu_confirm(const char *title, const char *text, const char *ok, const char *cancel)
+{
+	u32 pressed = 0;
+	g_askTitle = title;
+	g_askText = text;
+	g_askOk = ok;
+	g_askCancel = cancel;
+	if (WMrDialog_ModalBegin(WMcDialogID_NewGame, 0, ask_proc, 0, &pressed) || pressed == 3) return -1;
+	return pressed == 1;
+}
+
 /* ---- Host ----------------------------------------------------------------------------------- *
  * The Options dialog (152, 640x480) rebuilt over the splash screen's picture (TXMBpict_splash_screen,
  * level0's own, put into the dialog's background picture):
@@ -2405,6 +2475,9 @@ static int host_read(WMtWindow *dialog, char *name, u32 *port, u32 *players, u32
 	return 1;
 }
 
+/* Host with OK in the 4GB popup: the settings, for mp_menu_host_4gb */
+static struct { u32 port, players, minutes, rules; int score; char name[NET_SERVER_NAME_MAX]; } g_host4gb;
+
 static u8 ONI_FC host_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 {
 	u32 id = p1 & 0xffff, code = p1 >> 16;
@@ -2425,6 +2498,22 @@ static u8 ONI_FC host_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	if (code != WMcNotify_Click) return 1;
 	if (id == ID_HOST_GO) {
 		if (!host_read(dialog, name, &port, &players, &minutes, &score, &rules)) return 1;
+		/* Oni.exe (2 GB) with Oni-4GB.exe beside it: the hosting goes on there (oni_4gb.c) */
+		if (oni4gb_offer()) {
+			int r = mp_menu_confirm("Network game", "The game will now switch to 4GB limit", "OK", "Cancel");
+			log_msg("host: switch to Oni-4GB.exe? %s", r > 0 ? "OK" : r == 0 ? "Cancel" : "the popup didn't open: hosting with 2 GB");
+			if (r == 0) return 1;   /* (the Host page, as it was) */
+			if (r > 0) {   /* (the map's folder or level: custom_game.c's list knows them) */
+				g_host4gb.port = port;
+				g_host4gb.players = players;
+				g_host4gb.minutes = minutes;
+				g_host4gb.score = score;
+				g_host4gb.rules = rules;
+				str_cpy(g_host4gb.name, sizeof g_host4gb.name, name);
+				WMrDialog_ModalEnd(dialog, 2);
+				return 1;
+			}
+		}
 		net_menu_host(port, name, players, minutes, score, rules);
 		WMrDialog_ModalEnd(dialog, 1);
 	} else if (id == ID_HOST_DEDICATE) {
@@ -2461,7 +2550,17 @@ int mp_menu_host(const char *const *maps, int nmaps, int start, int (*map_dir)(i
 	ui_frame_hook(g_hostHookOld);
 	fields_end();
 	g_hostDownload = g_hostMods = g_mapMenu = g_modsList = g_hostShade = 0;
-	return go == 1 ? g_hostSel : -1;
+	return go == 1 ? g_hostSel : go == 2 ? g_hostSel | MPMENU_HOST_4GB : -1;
+}
+
+/* After mp_menu_host's MPMENU_HOST_4GB: Oni-4GB.exe hosts the map (its CustomLevels folder, or the
+ * numbered level) with the Host dialog's settings, 1; or it didn't start: this Oni hosts, 0 */
+int mp_menu_host_4gb(const char *folder, u32 level)
+{
+	if (oni4gb_switch_host(folder, level, g_host4gb.port, g_host4gb.players, g_host4gb.minutes, g_host4gb.score,
+	                       g_host4gb.rules, g_host4gb.name)) return 1;
+	net_menu_host(g_host4gb.port, g_host4gb.name, g_host4gb.players, g_host4gb.minutes, g_host4gb.score, g_host4gb.rules);
+	return 0;
 }
 
 /* ---- Join ----------------------------------------------------------------------------------- */
@@ -3465,16 +3564,31 @@ static u8 ONI_FC join_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 			log_msg("join: can't %s: %s", spectate ? "spectate" : "join", text);   /* (the dialog's line says why) */
 			return 1;
 		}
-		str_cpy(g_joinFolder, g_joinFolderSize, b->info.folder);
-		*g_joinLevel = b->info.level;
-		if (b->resolved == 1) {   /* where it answered from (the helper may have found a CGNAT host's real port) */
-			const u8 *ip = (const u8 *)&b->addr;
+		{
 			char where[32];
-			fmt(where, "%d.%d.%d.%d:%d", ip[0], ip[1], ip[2], ip[3], ((b->port & 0xff) << 8) | (b->port >> 8));
-			net_menu_join_as(where, spectate);
-		} else
-			net_menu_join_as(b->address, spectate);
-		if (b->have_info && b->info.same_version && b->info.has_download) net_join_level0(b->info.l0);   /* one load fewer */
+			const char *address = b->address;
+			int l0 = b->have_info && b->info.same_version && b->info.has_download;   /* the host's level0 known: one load fewer */
+			if (b->resolved == 1) {   /* where it answered from (the helper may have found a CGNAT host's real port) */
+				const u8 *ip = (const u8 *)&b->addr;
+				fmt(where, "%d.%d.%d.%d:%d", ip[0], ip[1], ip[2], ip[3], ((b->port & 0xff) << 8) | (b->port >> 8));
+				address = where;
+			}
+			/* Oni.exe (2 GB) with Oni-4GB.exe beside it: the join goes on there (oni_4gb.c) */
+			if (oni4gb_offer()) {
+				int r = mp_menu_confirm("Network game", "The game will now switch to 4GB limit", "OK", "Cancel");
+				log_msg("join: switch to Oni-4GB.exe? %s", r > 0 ? "OK" : r == 0 ? "Cancel" : "the popup didn't open: joining with 2 GB");
+				if (r == 0) return 1;   /* (the Join page, as it was) */
+				if (r > 0 && oni4gb_switch(address, spectate, b->info.folder, b->info.level, l0 ? b->info.l0 : 0)) {
+					bookmarks_save();
+					WMrDialog_ModalEnd(dialog, 0);   /* (the main menu, where Oni closes) */
+					return 1;
+				}
+			}
+			str_cpy(g_joinFolder, g_joinFolderSize, b->info.folder);
+			*g_joinLevel = b->info.level;
+			net_menu_join_as(address, spectate);
+			if (l0) net_join_level0(b->info.l0);
+		}
 		bookmarks_save();
 		WMrDialog_ModalEnd(dialog, 1);
 	} else if (id == ID_JOIN_REFRESH) {

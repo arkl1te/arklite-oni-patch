@@ -18,6 +18,7 @@ EXPORTS
   TranslateMessage@4
   DispatchMessageA@4
   PostQuitMessage@4
+  PostMessageA@16
   WindowFromDC@4
   ShowWindow@8
   SetWindowTextA@8

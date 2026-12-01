@@ -137,8 +137,38 @@ static u32 ONI_FC level_end_hook(u32 ecx, u32 edx)
 	return result;
 }
 
+/* A particle's death can't start its own death again (2026-11-30, a 2-player map with 113 characters: the screen went
+ * black at the warm-up's reload, Wine: "stack overflow"). Oni's kill, inlined at every call of P3rDeleteParticle
+ * (0x456ce0; OniFoxed P3rKillParticle), skips a particle flagged deleted (+4, 0x10), but flags it only after the delete,
+ * and the delete first runs the class's Die event. A class whose Die event has Fade Out (at alpha 0 it "dies right here
+ * and now") or Die kills the particle again from inside its own death, endlessly, until the 1 MB stack overflows; the
+ * level's end deletes every particle, so its unload did it. Found with the main thread's stack mid-flight (a 32 MB stack
+ * copy of Oni.exe in the lab): 0x45b170 (the Die event's actions) -> Fade Out 0x464240 -> 0x456ce0 -> 0x45b170 ...
+ * Now the flag goes on before the delete, so the nested kill is skipped as a second kill always was. Nothing else reads
+ * it (OniFoxed: only P3rKillParticle; both deletes end by setting it and freeing the particle). Game state, no random
+ * draws: the same on every PC. */
+#define P3rDeleteParticle   ((void (ONI_FC *)(u8 *, u8 *))0x456ce0)
+#define P3cParticleFlag_Deleted 0x10
+static const u32 g_delete_calls[] = { 0x455c5b, 0x4565ca, 0x4566a8, 0x456839, 0x456adf, 0x456bdf, 0x456c7c, 0x456f04,
+	0x458136, 0x45c8e3, 0x45cb6d, 0x45d4b7, 0x45f850, 0x45f8eb, 0x4641dc, 0x4642a7, 0x46542d, 0x46740a };
+
+static void ONI_FC delete_particle(u8 *cls, u8 *particle)
+{
+	*(u32 *)(particle + 4) |= P3cParticleFlag_Deleted;
+	P3rDeleteParticle(cls, particle);
+}
+
+static void death_loop_install(void)
+{
+	u32 n = 0, total = sizeof g_delete_calls / sizeof g_delete_calls[0];
+	for (u32 i = 0; i < total; i++)
+		n += patch_call(g_delete_calls[i], (u32)P3rDeleteParticle, (u32)delete_particle) ? 1 : 0;
+	log_msg("particles: a particle's death can't start it again: %u of %u deletes patched", n, total);
+}
+
 void particle_table_install(void)
 {
+	death_loop_install();
 	/* mov ecx, [esp+30h]; add esp, 10h; shl ecx, 2 */
 	static const u8 expected[10] = { 0x8b, 0x4c, 0x24, 0x30, 0x83, 0xc4, 0x10, 0xc1, 0xe1, 0x02 };
 	/* add esp, 10h; mov ecx, P3cMaxClasses * 4; nop; nop */
