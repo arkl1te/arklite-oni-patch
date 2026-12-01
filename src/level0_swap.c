@@ -232,7 +232,10 @@ int level0_swap(const char *dir)
 	g_loading = 1;
 	error = ONrLevel_LoadZero();
 	g_loading = 0;
-	log_msg("level0 swap: from %s: error %u", dir, error);
+	if (error)
+		log_msg("level0 swap: from %s: error %u", dir, error);
+	else
+		log_msg("level0 swap: from %s: loaded", dir);
 	return !error;
 }
 

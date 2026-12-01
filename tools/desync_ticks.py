@@ -45,6 +45,18 @@ def pointer(v):
     return 0x80 <= v >> 24 <= 0x87
 
 
+# Oni-4GB.exe's heap goes past 0x30000000, where pointer() can't follow (floats of 2.0 and up look the same).
+# A field whose value on one PC is a sure heap address (as a float: under 1e-9) is a pointer field: the other
+# PC's may be any address. chr+0x188 (currentPathnode), +0x8c8, +0xf7c, +0x116c, +0x1170 read as differences
+# from tick 1 with Oni-4GB on Windows against Linux (2026-11-30 StressTest dev tests)
+def low_pointer(v):
+    return 0x00100000 <= v < 0x30000000 and not v & 3
+
+
+def any_pointer(v):
+    return v == 0 or (v >= 0x00100000 and not v & 3)
+
+
 def f(v):
     return struct.unpack("<f", struct.pack("<I", v))[0]
 
@@ -86,6 +98,8 @@ def char_diffs(a, b):
         # the flags words are never pointers: 0x10009000 against 0x10008000 (BeingThrown) looked
         # like two heap addresses and was left out (2026-11-20 reports)
         if x & m == y & m or (o not in MASKS and pointer(x) and pointer(y)):
+            continue
+        if o not in MASKS and ((low_pointer(x) and any_pointer(y)) or (low_pointer(y) and any_pointer(x))):
             continue
         out.append((o, x, y))
     return out

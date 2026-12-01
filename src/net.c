@@ -2130,6 +2130,10 @@ static void head(PktHead *h, u8 type)
 static void send_addr(const void *p, u32 n, const SOCKADDR_IN *to)
 {
 	SOCKADDR_IN via = *to;
+	/* A player's place its PC left for another (switch_place) keeps no address until the next reload, and the
+	 * lobby packets still went there: 10047 on Windows (10022 on Wine) five times, the log's whole budget of send
+	 * errors (v0.7.0, 2026-11-30, a /spectate in a warm-up) */
+	if (!to->addr && !to->port) return;
 	put_key(p, to);
 	if (g_mode == NET_JOIN) helper_route_out(g_sock, &via.addr, &via.port);   /* the host by a guessed port or the relay (helper.c) */
 	if (sendto(g_sock, p, n, 0, &via, sizeof via) < 0) {
@@ -6453,7 +6457,7 @@ static u32 over_frame(u32 count, const u8 *actions, u32 now, u32 *ticks_run)
 			return 0;
 		}
 	} else if (now - g_over_at >= END_MS + 5000) {
-		back_to_lobby("nothing from the host");
+		back_to_lobby(g_over_lost ? "the host left after the match" : "nothing from the host");
 		if (ticks_run) *ticks_run = 0;
 		return 0;
 	}
