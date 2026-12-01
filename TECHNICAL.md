@@ -105,7 +105,7 @@ Display tab; **Reset All** puts every default back. The rest is only in the file
 | `[host]` | `listed` | 1 | 0: your game stays off the server list (players who know your address still get introduced) |
 | | `delay` | 0 | 0: no input delay; the other players' input is predicted and the game corrects itself when the real one arrives (rollback). 1 or more: the input delay in ticks (1/60 s each), and the game waits for the other players' input instead. The host's value is used on every PC |
 | `[host]` | `name` | New Oni multiplayer game | The server's name in other players' Join list (the Host dialog saves it) |
-| | `max_players` | 4 | The Host dialog's last value: players 2 to 4 (3 spectators can join on top, a full server too) |
+| | `max_players` | 8 | The Host dialog's last value: players 2 to 8 (3 spectators can join on top, a full server too) |
 | | `time_limit` | 10 | Minutes a match lasts; 0: no time limit (the Host dialog saves it) |
 | | `score_limit` | 20 | Points that win a match; 0: no score limit. Below 0, e.g. -5: the first player whose score goes down to it wins, by suicides (the Host dialog saves it) |
 | | `mutant_muro` | 0 | The Mutant Muro mutator: 1, players may pick Mutant Muro in the character menu (F2); 0, he's left out. The Host page's Mutators save it, and joiners get the host's |
@@ -333,7 +333,7 @@ The installer puts `server.bat` and `server.sh` in `Oni/AE`, next to `Oni.exe`.
   your desktop, or `xvfb-run` on a machine without one.
 
 The map is a folder in `GameDataFolder/CustomLevels`. The server name, max players and the limits
-are the Host page's last ones (`[host]` in Arklite.ini). A dedicated server takes up to 4 players,
+are the Host page's last ones (`[host]` in Arklite.ini). A dedicated server takes up to 8 players,
 like any host. The map needs a spawn point for each, but the server's own (unused) one counts: the
 last player starts from Konoko's placement, so a 2-spawn map takes 2 players and a 3-spawn map 3. The players' screens leave the
 server out of their lists, and the match starts when enough of them are ready (F3), as usual.
@@ -374,7 +374,7 @@ console window comes instead; `ARKLITE_SERVER_CONSOLE=wine` asks for that from t
 | `start` | Starts the match now, from the warm-up |
 | `warmup` | Ends the match and goes back to a warm-up |
 | `timelimit <minutes>`, `scorelimit <points>` | From the next match (0: none; a negative score limit is reached by suicides) |
-| `maxplayers <n>` | 2 to 4 |
+| `maxplayers <n>` | 2 to 8 |
 | `name <server name>` | As the server list shows it |
 | `quit` | Says goodbye to the players and closes Oni |
 

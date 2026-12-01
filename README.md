@@ -12,7 +12,7 @@ Arklite's aim is to be the Oni update that never came.
 
 ### Multiplayer
 
-- **Online for 2 to 4 players**: host from the menu, or join from the server list, even behind a provider's shared address.
+- **Online for 2 to 8 players**: host from the menu, or join from the server list, even behind a provider's shared address.
 - **Join any time**: a warm-up until everyone is ready (F3), and players can join a match in progress.
 - **Matches** with time and score limits, sudden death on a tie, a kill feed and a scoreboard (F1).
 - **Chat** (Enter) in any language, with commands: type /help.

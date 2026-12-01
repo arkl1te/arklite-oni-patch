@@ -436,9 +436,9 @@ int  net_mutator_daodan(void);         /* the game has the Daodan mutator (never
  * no_weapons, fast_screamer, fast_plasma, bombs, fast_ball, jamming_guns, one_moveset, short_grabs,
  * one_character */
 u32  net_host_char_rules_saved(void);
-#define NET_PLAYERS_MAX     4      /* the Host dialog's Max players: 2 to this (a dedicated server's too); the
-                                      netcode has places for 8 (roadmap step 1 B, 2026-11-29), the Host page
-                                      offers more once the 8-player lab says how many play well */
+#define NET_PLAYERS_MAX     8      /* the Host dialog's Max players: 2 to this (a dedicated server's too); 8
+                                      since roadmap step 1 (user, 2026-11-30: "Raise it once and for all"; the
+                                      netcode's places since B, 2026-11-29; Windows' 2 GB edge: Oni-4GB.exe) */
 #define NET_PLAYER_SLOTS    9      /* the players' places: slot 0 is the host's (a dedicated server's own,
                                       always watching), so a dedicated server still takes 8 players */
 #define NET_WATCHERS_MAX    3      /* spectators' places past them (the Join page's Spectate, a joiner's

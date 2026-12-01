@@ -49,6 +49,8 @@
  * doesn't change the screen's resolution first. */
 #include "arklite.h"
 
+#define SRV_STR(x)         SRV_STR_(x)
+#define SRV_STR_(x)        #x
 #define STD_INPUT_HANDLE   ((u32)-10)
 #define STD_OUTPUT_HANDLE  ((u32)-11)
 #define FILE_TYPE_DISK     1
@@ -436,7 +438,7 @@ static void help(void)
 	         "  warmup                back to a warm-up now (ends the match)\n"
 	         "  timelimit <minutes>   0: none; from the next match\n"
 	         "  scorelimit <points>   0: none, below 0: reached by suicides; from the next match\n"
-	         "  maxplayers <n>        2 to 4\n"
+	         "  maxplayers <n>        2 to " SRV_STR(NET_PLAYERS_MAX) "\n"
 	         "  name <server name>    as the server list shows it\n"
 	         "  quit                  says goodbye to the players and closes Oni");
 }
@@ -542,7 +544,7 @@ static void command(const char *text)
 			say_back(buf);
 		}
 	} else if (ieq(cmd, "maxplayers")) {
-		if (!number(args, &v) || v < 2 || v > NET_PLAYERS_MAX) say_back("Usage: maxplayers <2 to 4>");
+		if (!number(args, &v) || v < 2 || v > NET_PLAYERS_MAX) say_back("Usage: maxplayers <2 to " SRV_STR(NET_PLAYERS_MAX) ">");
 		else {
 			net_server_set_max_players((u32)v);
 			fmt(buf, "Max players: %d (players already in stay).", v);
