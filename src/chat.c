@@ -56,7 +56,8 @@
  * on both screens in pink, never over a head; /movelist or /moves prints this PC's character's
  * moves (move_list); /taunt, /taunt2, /sneeze and /idle N play an animation on this PC's player,
  * synced (players.c "Emotes"); /clear empties the chat; \/ at the start sends a line beginning
- * with / as a message.
+ * with / as a message. Typing / lists over the field the commands the line can become, and then
+ * their arguments; Tab completes, Up/Down pick ("Suggestions").
  * Their answers are this screen's lines only, in light blue (INFO). After /help and /movelist
  * the chat stays open, scrolled to the list's first line.
  *
@@ -173,6 +174,11 @@ static char g_sent[CHAT_HISTORY][CHAT_MAX];
 static int g_nsent;                 /* g_sent[0] the oldest */
 static int g_sent_at = -1;          /* the sent line in the field, or -1: the line being typed */
 static char g_draft[CHAT_MAX];      /* the line being typed when Up first went back */
+/* The command suggestions ("Suggestions" below) */
+static char g_sug_base[CHAT_MAX];   /* the line they're for: the field as last edited */
+static int g_sug_sel = -1;          /* the entry in the field, or -1: what was typed */
+static int g_sug_off;               /* a sent line brought back, not edited yet: none */
+static int g_sug_first;             /* the entry in the row nearest the field (the list scrolled) */
 
 static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -1103,6 +1109,9 @@ static void spectate(int on)
 	        : "You're back in the game.", 0, INFO);
 }
 
+/* The F1 screen's Join and Spectate buttons (mp_board.c): /join and /spectate, their answer in the chat */
+void chat_spectate(int on) { spectate(on); }
+
 /* Who /w means: the longest player name the text starts with (names can have spaces), else the
  * one player whose name starts with (or holds) the first word. *rest: the message after it.
  * -1: nobody, -2: more than one fits the word. */
@@ -1197,7 +1206,9 @@ static int help(void)
 		"/callvote kick Who [why]\tvote to kick a player (name or number from /players)",
 		"/callvote restart\tvote to restart from a warm-up: everyone reloads, back in sync",
 		"/callvote resync\tout of sync: vote to go back to the last checkpoint everyone had in sync",
-		"/yes, /no\tanswer the vote (or Y / N, or the F1 Scoreboard)",
+		"/callvote scorelimit N\tvote on the score limit from the next match (0: none, below 0: by suicides)",
+		"/callvote timelimit N\tvote on the time limit in minutes from the next match (0: none)",
+		"/vote yes, /vote no\tanswer the vote (or Y / N, or the F1 Scoreboard)",
 		"/ip\tyour internet address, for a host outside your network",
 		"/punch address\thost: let in a player outside whose host can't be reached (they tell you their /ip)",
 		"/bug what happened\tsend the developer this moment: your screen, words and the game so far",
@@ -1243,12 +1254,13 @@ static int players_list(void)
 	return n + 1;
 }
 
-/* /callvote map Name, /callvote kick Who [why], /callvote restart, /callvote resync: the host runs it (net.c "Votes"), and says it to everyone */
+/* /callvote map Name, kick Who [why], restart, resync, scorelimit N, timelimit N: the host runs it (net.c "Votes"), and says it to everyone */
 static void vote(const char *args)
 {
 	const char *err;
 	if (!*args) {
-		info("Usage: /callvote map Name, /callvote kick Who [why] (Who: a name, or a number from /players), /callvote restart, or /callvote resync", 0, INFO);
+		info("Usage: /callvote map Name, /callvote kick Who [why] (Who: a name, or a number from /players), /callvote restart, /callvote resync, "
+		     "/callvote scorelimit N or /callvote timelimit N", 0, INFO);
 		return;
 	}
 	if ((err = net_vote_call(args))) info(err, 0, INFO);
@@ -1291,8 +1303,9 @@ static int command(const char *t)
 		vote(args);
 		return 0;
 	}
-	if (ieq(cmd, "yes") || ieq(cmd, "no")) {
-		answer(ieq(cmd, "yes"));
+	if (ieq(cmd, "vote")) {   /* (user, 2026-12-01: was /yes and /no) */
+		if (ieq(args, "yes") || ieq(args, "no")) answer(ieq(args, "yes"));
+		else info("Usage: /vote yes or /vote no (or Y / N)", 0, INFO);
 		return 0;
 	}
 	if (ieq(cmd, "clear")) {
@@ -1403,6 +1416,10 @@ static void open_chat(void)
 	g_in[0] = 0;
 	g_cur = g_anchor = g_view = g_scroll = 0;
 	g_sent_at = -1;
+	g_sug_base[0] = 0;
+	g_sug_sel = -1;
+	g_sug_off = 0;
+	g_sug_first = 0;
 	g_blink_from = GetTickCount();
 }
 
@@ -1507,6 +1524,10 @@ static void replace(int lo, int hi, const char *ins)
 	buf[n] = 0;
 	memcpy(g_in, buf, n + 1);
 	move(lo + k, 0);
+	str_cpy(g_sug_base, sizeof g_sug_base, g_in);   /* the suggestions list from what's typed now */
+	g_sug_sel = -1;
+	g_sug_off = 0;
+	g_sug_first = 0;
 }
 
 static int down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
@@ -1538,6 +1559,203 @@ static void sent_show(int at)
 	str_cpy(g_in, sizeof g_in, at < 0 ? g_draft : g_sent[at]);
 	g_view = 0;   /* (the field scrolls back to the cursor as it draws) */
 	move(str_len(g_in), 0);
+	g_sug_off = 1;
+	g_sug_sel = -1;
+	g_sug_first = 0;
+}
+
+/* ---- Suggestions (user, 2026-12-01: Source's console) ----------------------------------------- *
+ * A line starting with / lists, right over the field, the commands it can still become: each with
+ * its arguments and what it does, the first nearest the field (SUG_ROWS shown, "+N" for the rest).
+ * Past a command's name the list holds what comes next: callvote's map, kick, restart and resync,
+ * or a player's name for /w and /callvote kick; else the command's usage, not to pick. Tab fills
+ * in what every entry starts with, and once nothing more is common steps through them. Up and
+ * Down step through them too, each one going in the field: Up from the field starts at the
+ * first (nearest it), Down at the list's top (user, 2026-12-01: it wraps round); Down past the
+ * first and Up past the top give back what was typed. Enter on a picked entry that needs an argument puts it in
+ * the field to go on typing; else Enter sends the field as always. Every edit lists again from
+ * the field (g_sug_base); a line brought back from the sent ones (Up) lists nothing until edited.
+ * Map names aren't listed: the host looks them up in its own CustomLevels. */
+
+#define SUG_MAX     40
+#define SUG_ROWS    8
+#define VK_TAB      0x09
+#define SUG_ARGS    0xffc8c8c8u   /* a command's arguments */
+#define SUG_SHADE   180
+
+static const struct { const char *name, *alias, *args, *desc; u8 player; } g_cmds[] = {
+	/* player: the argument is a player's name (1 /w: anyone else, 2 /callvote kick: not the host);
+	 * args in [ ] may be left out (Enter sends the line) */
+	{ "help", 0, "", "the commands", 0 },
+	{ "whisper", "w", "Name text", "only that player reads it", 1 },
+	{ "name", 0, "New Name", "change your name", 0 },
+	{ "movelist", 0, "", "your character's moves, with notes", 0 },
+	{ "moves", 0, "", "your character's moves", 0 },
+	{ "taunt", "t", "", "taunt", 0 },
+	{ "taunt2", "t2", "", "the rare second taunt", 0 },
+	{ "idle", "i", "[N]", "a special idle", 0 },
+	{ "sneeze", 0, "", "sneeze (Konoko)", 0 },
+	{ "ready", 0, "", "ready up (F3)", 0 },
+	{ "unready", 0, "", "not ready", 0 },
+	{ "callvote map", 0, "Name", "vote to change the map", 0 },
+	{ "callvote kick", 0, "Who [why]", "vote to kick a player", 2 },
+	{ "callvote restart", 0, "", "vote to restart from a warm-up", 0 },
+	{ "callvote resync", 0, "", "vote to go back in sync", 0 },
+	{ "callvote scorelimit", 0, "N", "vote on the score limit (0: none)", 0 },
+	{ "callvote timelimit", 0, "minutes", "vote on the time limit (0: none)", 0 },
+	{ "vote yes", 0, "", "answer the vote: yes", 0 },
+	{ "vote no", 0, "", "answer the vote: no", 0 },
+	{ "players", 0, "", "the players and their numbers", 0 },
+	{ "spectate", 0, "", "watch without playing", 0 },
+	{ "join", 0, "", "play again", 0 },
+	{ "lagometer", "lag", "", "the Lag-o-meter", 0 },
+	{ "ip", 0, "", "your internet address", 0 },
+	{ "punch", 0, "address", "host: let in a player from outside", 0 },
+	{ "bug", 0, "[what happened]", "send the developer this moment", 0 },
+	{ "clear", 0, "", "empty the chat", 0 },
+};
+
+typedef struct {
+	char fill[CHAT_MAX];          /* the field once picked */
+	char cmd[MP_NAME_MAX + 24];   /* in bold: "/callvote kick", or a player's name */
+	const char *args, *desc;
+	u32 color;
+	int pick;                     /* 0: a command's usage, to read only */
+} Sug;
+
+static Sug g_sug[SUG_MAX];
+static int g_nsug;
+
+static Sug *sug_new(const char *cmd, const char *args, const char *desc, u32 color, int pick)
+{
+	Sug *s = &g_sug[g_nsug++];
+	str_cpy(s->cmd, sizeof s->cmd, cmd);
+	s->args = args;
+	s->desc = desc;
+	s->color = color;
+	s->pick = pick;
+	return s;
+}
+
+/* Past command c's name (typed as nm): the players whose names start with rest, else its usage */
+static void sug_args(int c, const char *nm, const char *rest)
+{
+	NetHud h;
+	char t[MP_NAME_MAX + 24];
+	int any = 0;
+
+	if (g_cmds[c].player && !(rest[0] >= '0' && rest[0] <= '9')) {   /* (kick also takes a number from /players) */
+		net_hud(&h);
+		for (int w = 0; w < NET_SLOTS && g_nsug < SUG_MAX; w++) {
+			const char *pn = mp_name(w);
+			if (w == h.local_player || !(h.present >> w & 1) || !*pn || (g_cmds[c].player == 2 && w == 0)) continue;
+			if (!starts_i(pn, rest)) continue;
+			fmt(sug_new(pn, "", 0, ORANGE, 1)->fill, "/%s %s ", nm, pn);
+			any = 1;
+		}
+	}
+	if (!any && g_nsug < SUG_MAX) {
+		fmt(t, "/%s", nm);
+		sug_new(t, g_cmds[c].args, g_cmds[c].desc, WHITE, 0);
+	}
+}
+
+/* g_sug from g_sug_base: returns how many */
+static int sug_build(void)
+{
+	const char *b = g_sug_base + 1;
+	int bl = str_len(b);
+
+	g_nsug = 0;
+	if (!g_open || g_sug_off || g_sug_base[0] != '/') return 0;
+	for (int i = 0; i < (int)(sizeof g_cmds / sizeof g_cmds[0]) && g_nsug < SUG_MAX; i++) {
+		const char *name = g_cmds[i].name, *alias = g_cmds[i].alias, *use = 0, *a = g_cmds[i].args;
+		/* the name the line can become: the alias typed whole, else the name or alias it starts */
+		if (alias && ieq(b, alias)) use = alias;
+		else if (starts_i(name, b)) use = name;
+		else if (alias && starts_i(alias, b)) use = alias;
+		if (use) {
+			char t[MP_NAME_MAX + 24];
+			fmt(t, "/%s", use);
+			fmt(sug_new(t, a, g_cmds[i].desc, WHITE, 1)->fill, *a && *a != '[' ? "/%s " : "/%s", use);
+			continue;
+		}
+		for (int k = 0; k < 2; k++) {   /* past its name or alias and a space */
+			const char *nm = k ? alias : name;
+			int nl = nm ? str_len(nm) : 0;
+			if (nl && bl > nl && b[nl] == ' ' && str_ieq_n(b, nm, nl)) {
+				sug_args(i, nm, b + nl + 1);
+				break;
+			}
+		}
+	}
+	if (g_sug_sel >= g_nsug || (g_sug_sel >= 0 && !g_sug[g_sug_sel].pick)) g_sug_sel = -1;   /* (a player left) */
+	return g_nsug;
+}
+
+static int sug_pickable(void)
+{
+	for (int i = 0; i < g_nsug; i++) if (g_sug[i].pick) return 1;
+	return 0;
+}
+
+/* The entry to pick after at (dir 1: away from the field), or at when none; dir -1 past the first: -1 */
+static int sug_step(int at, int dir)
+{
+	for (int i = at + dir; i >= 0 && i < g_nsug; i += dir) if (g_sug[i].pick) return i;
+	return dir > 0 ? at : -1;
+}
+
+/* Entry i in the field (-1: what was typed); the list stays the one typed */
+static void sug_show(int i)
+{
+	g_sug_sel = i;
+	if (i < 0) g_sug_first = 0;   /* (back in the field: the list from its first again) */
+	str_cpy(g_in, sizeof g_in, i < 0 ? g_sug_base : g_sug[i].fill);
+	g_view = 0;
+	move(str_len(g_in), 0);
+}
+
+/* Tab: what every entry starts with, else the next entry (round again after the last) */
+static void sug_tab(void)
+{
+	const char *first = 0;
+	int common = 0, next;
+
+	for (int i = 0; i < g_nsug; i++) {
+		int k = 0;
+		if (!g_sug[i].pick) continue;
+		if (!first) {
+			first = g_sug[i].fill;
+			common = str_len(first);
+			continue;
+		}
+		while (k < common && lower(first[k]) == lower(g_sug[i].fill[k])) k++;
+		common = k;
+	}
+	if (!first) return;
+	if (g_sug_sel < 0 && common > str_len(g_sug_base)) {
+		char t[CHAT_MAX];
+		memcpy(t, first, common);
+		t[common] = 0;
+		replace(0, str_len(g_in), t);   /* (an edit: listed again from it) */
+		return;
+	}
+	next = sug_step(g_sug_sel, 1);
+	if (next == g_sug_sel) next = sug_step(-1, 1);
+	if (g_sug_sel < 0 && ieq(g_sug[next].fill, g_in)) {   /* (what's typed already: the one after) */
+		int after = sug_step(next, 1);
+		if (after != next) next = after;
+	}
+	sug_show(next);
+}
+
+static void sug_reset(void)
+{
+	g_sug_base[0] = 0;
+	g_sug_sel = -1;
+	g_sug_off = 0;
+	g_sug_first = 0;
 }
 
 static void key(u32 vk, int lines_page)
@@ -1545,9 +1763,16 @@ static void key(u32 vk, int lines_page)
 	int len = str_len(g_in), cursor = clamp(g_cur, 0, len), lo, hi, sel = selection(&lo, &hi);
 	int shift = down(VK_SHIFT), ctrl = down(VK_CONTROL);
 
+	sug_build();
 	switch (vk) {
+	case VK_TAB: sug_tab(); break;
 	case VK_RETURN: {   /* Shift+Enter: send and keep typing; a list stays open at its top */
 		int listed;
+		if (g_sug_sel >= 0 && len && g_in[len - 1] == ' ') {   /* a picked command that needs more: type it */
+			str_cpy(g_sug_base, sizeof g_sug_base, g_in);
+			g_sug_sel = -1;
+			break;
+		}
 		sent_add(g_in);
 		g_sent_at = -1;
 		listed = *g_in ? send() : 0;
@@ -1556,6 +1781,7 @@ static void key(u32 vk, int lines_page)
 			g_cur = g_anchor = g_view = 0;
 			g_scroll = 0;
 			g_list_top = listed;
+			sug_reset();
 		} else {
 			close_chat(1);
 		}
@@ -1574,13 +1800,21 @@ static void key(u32 vk, int lines_page)
 		if (sel) replace(lo, hi, "");
 		else if (cursor < len) replace(cursor, ctrl ? word_right(len, cursor) : text_next(g_in, cursor), "");
 		break;
-	case VK_UP:   /* Ctrl+Shift: the messages a line up; else the line sent before */
+	case VK_UP:   /* Ctrl+Shift: the messages a line up; else the suggestions, else the line sent before */
 		if (ctrl && shift) g_scroll++;
+		else if (sug_pickable()) {   /* past the top: round to the field */
+			int next = sug_step(g_sug_sel, 1);
+			sug_show(next == g_sug_sel ? -1 : next);
+		}
 		else if (g_nsent && g_sent_at != 0) sent_show(g_sent_at < 0 ? g_nsent - 1 : g_sent_at - 1);
 		break;
 	case VK_DOWN:
 		if (ctrl && shift) {
 			if (g_scroll) g_scroll--;
+		} else if (g_sug_sel >= 0) {
+			sug_show(sug_step(g_sug_sel, -1));
+		} else if (sug_pickable()) {   /* from the field: the list's top (the last entry), then down to the field */
+			sug_show(sug_step(g_nsug, -1));
 		} else if (g_sent_at >= 0) {
 			sent_show(g_sent_at + 1 < g_nsent ? g_sent_at + 1 : -1);
 		}
@@ -1830,6 +2064,74 @@ static void draw_input(int x, int y, int w, int lh, int screen_w, int screen_h)
 	text_ime_spot(xc, y, lh, screen_w, screen_h);   /* the IME's candidate list under the field */
 }
 
+/* The bytes of s that fit in avail px (in the style set) */
+static int fit(const char *s, int avail)
+{
+	int e = 0, len = str_len(s);
+	while (e < len && mp_hud_text_width(s, text_next(s, e)) <= avail) e = text_next(s, e);
+	return e;
+}
+
+/* The bold command and its plain arguments: how wide */
+static int sug_cmd_w(const Sug *s)
+{
+	int w;
+	mp_hud_style(g_bold);
+	w = mp_hud_text_width(s->cmd, -1);
+	mp_hud_style(0);
+	if (*s->args) w += mp_hud_text_width(" ", 1) + mp_hud_text_width(s->args, -1);
+	return w;
+}
+
+/* The suggestions ("Suggestions" above) right over the field, the first nearest it */
+static void draw_suggestions(int x, int field_y, int w, int step)
+{
+	int rows, first, col = 0, inner = w - 2 * PAD, base = field_y - mp_hud_px(2), more;
+	char t[16];
+
+	if (!sug_build()) return;
+	rows = g_nsug < SUG_ROWS ? g_nsug : SUG_ROWS;
+	if (rows > base / step - 1) rows = base / step - 1;   /* (a short screen) */
+	if (rows < 1) return;
+	/* the rows in view move only when the picked one would leave them (user, 2026-12-01: the picked
+	 * one stuck to the top row while Down went through the list) */
+	if (g_sug_sel >= 0 && g_sug_sel < g_sug_first) g_sug_first = g_sug_sel;
+	if (g_sug_sel >= g_sug_first + rows) g_sug_first = g_sug_sel - rows + 1;
+	g_sug_first = clamp(g_sug_first, 0, g_nsug - rows);
+	first = g_sug_first;
+	for (int i = 0; i < g_nsug; i++) {   /* the descriptions' column, past every entry (it doesn't move) */
+		int cw = sug_cmd_w(&g_sug[i]);
+		if (cw > col) col = cw;
+	}
+	col += mp_hud_text_width("    ", 4);
+	if (col > inner * 3 / 5) col = inner * 3 / 5;
+	hud_rect(g_black, x, base - rows * step - mp_hud_px(2), w, rows * step + mp_hud_px(2), SUG_SHADE);
+	for (int r = 0; r < rows; r++) {
+		const Sug *s = &g_sug[first + r];
+		int y = base - (r + 1) * step, tx = x + PAD, room = s->desc ? col - mp_hud_text_width("  ", 2) : inner, n;
+		if (first + r == g_sug_sel) hud_rect(g_blue, x, y - mp_hud_px(1), w, step, 220);
+		mp_hud_style(g_bold);
+		n = fit(s->cmd, room);
+		piece(s->cmd, 0, n, tx, y, s->color);
+		tx += mp_hud_text_width(s->cmd, n);
+		room -= mp_hud_text_width(s->cmd, n);
+		mp_hud_style(0);
+		if (*s->args && room > 0) {
+			n = fit(s->args, room - mp_hud_text_width(" ", 1));
+			piece(s->args, 0, n, tx + mp_hud_text_width(" ", 1), y, SUG_ARGS);
+		}
+		/* "+N": more above the top row, or below the first */
+		more = r == rows - 1 ? g_nsug - first - rows : r == 0 ? first : 0;
+		t[0] = 0;
+		if (more > 0) fmt(t, "+%d", more);
+		if (s->desc) {
+			int dw = inner - col - (*t ? mp_hud_text_width(t, -1) + mp_hud_px(6) : 0);
+			if (dw > 0) piece(s->desc, 0, fit(s->desc, dw), x + PAD + col, y, GRAY);
+		}
+		if (*t) mp_hud_text(t, x + w - PAD, y, MP_RIGHT, GRAY);
+	}
+}
+
 void chat_draw(int width, int height)
 {
 	int lh = mp_hud_line_height(), step, x = mp_hud_px(16), w, bottom, top, n, lines, total = 0;
@@ -1872,7 +2174,8 @@ void chat_draw(int width, int height)
 	fmt(chat_hint, "Press %s to chat", key_up);
 	if (hint) mp_hud_text_plain(dev_mode() ? "Press T to chat (developer mode: ENTER is its camera key)" : chat_hint,
 	                            x + PAD, hint_y, MP_LEFT, GRAY);
-	else if (g_open) mp_hud_text_plain("ESC: close | ENTER: send", x + PAD, hint_y, MP_LEFT, GRAY);
+	else if (g_open) mp_hud_text_plain(sug_build() && sug_pickable() ? "TAB: complete | ESC: close | ENTER: send" : "ESC: close | ENTER: send",
+	                                   x + PAD, hint_y, MP_LEFT, GRAY);
 
 	/* the field under the history */
 	int field_h = lh + mp_hud_px(6), field_y = bottom - field_h;
@@ -1936,6 +2239,7 @@ void chat_draw(int width, int height)
 		}
 	}
 	if (g_open && g_scroll) mp_hud_text("v", x + w - PAD, hist_bottom - step, MP_RIGHT, 0xffa0a0a0u);   /* more below */
+	if (g_open) draw_suggestions(x, field_y, w, step);
 	mp_hud_style(g_bold);
 }
 

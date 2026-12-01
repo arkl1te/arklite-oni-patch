@@ -191,7 +191,7 @@ opens in the lower left, under the messages, both on a light dark background; ty
 typing. **Esc** closes it without sending what you typed, and so does **Enter** with nothing
 typed; a gray "ESC: close | ENTER: send" under the field says so. While you type, the keyboard only goes to the chat, but the mouse still turns, aims and
 attacks. **Up**/**Down** bring back the lines you sent before (commands too; **Down** past the
-newest gives back what you were typing). **Ctrl+Shift+Up**/**Down** (or the mouse wheel, **Page
+newest gives back what you were typing), unless a list of commands shows (below). **Ctrl+Shift+Up**/**Down** (or the mouse wheel, **Page
 Up**/**Page Down** a page at a time) scroll the messages; **Left**/**Right** move the cursor, and selecting
 and deleting text works as in the menus' text fields. When another player writes, you hear the
 game-saved sound, and their message shows over their head (above their name, in a bubble, at
@@ -221,6 +221,17 @@ of the game: everyone sees the same animation at the same moment.
 **Chat commands**: a line starting with `/` isn't sent, it's a command. Only you see their answers
 (in light blue).
 
+Typing `/` lists, right over the field, the commands your line can still become, each with its
+arguments and what it does (8 at a time, "+N" for the rest). Past a command's name the list shows
+what comes next: `map`, `kick`, `restart`, `resync`, `scorelimit` or `timelimit` after `/callvote`, the players' names after
+`/w` and `/callvote kick`, else how the command is used. **Tab** fills in what all of them start
+with, then steps through them; **Up**/**Down** step through them too, each one going into the field:
+**Up** starts at the one nearest the field, **Down** at the top of the list; both wrap round
+through the field, where what you typed comes back. **Enter** on a command that needs more puts it
+in the field to go on typing; otherwise **Enter** sends the line as usual. "TAB: complete" joins the
+gray line under the field while there's something to complete. A line brought back with **Up**
+shows no list until you edit it. Map names aren't listed: the host finds them in its own maps.
+
 | Command | What it does |
 |---|---|
 | `/help` | Lists the commands |
@@ -242,17 +253,21 @@ of the game: everyone sees the same animation at the same moment.
 | `/callvote kick Who [reason]` | Calls a vote to kick a player: their name (or a start of it), or their number from `/players`. A number shared by more than one player asks for the name. The host can't be kicked |
 | `/callvote restart` | Calls a vote to restart from a warm-up, during a match or a warm-up: every PC reloads the level with new seeds and checks it starts the same, so a game that came apart is back in sync (the console's `warmup`, by vote) |
 | `/callvote resync` | While out of sync: calls a vote to go back to the last checkpoint every PC had in sync (one every 2 seconds, up to 12 seconds back) and play on from there, score kept; "FIGHT!" shows again with "Rewound N seconds..." under it. Each resync soon after another goes back one checkpoint further. With none left it's refused: "No more checkpoints available. Bug report sent. You must /callvote restart." ("Bug report sent." only when the host's report went out) |
-| `/yes`, `/no` | Answers the vote (as Y and N do) |
+| `/callvote scorelimit N` | Calls a vote on the score limit from the next match: points, -999 to 999 (0: none, below 0: reached by suicides, as in the Host dialog). The host's saved Host settings stay as they were |
+| `/callvote timelimit N` | Calls a vote on the time limit from the next match: minutes, 0 to 999 (0: none). The host's saved Host settings stay as they were |
+| `/vote yes`, `/vote no` | Answers the vote (as Y and N do) |
 | `\/text` | Sends "/text" as a message, not a command |
 
-**Votes**: `/callvote map`, `/callvote kick`, `/callvote restart` and `/callvote resync` start a 30-second vote on every screen, with a loud
-buzz (the used-console sound) and on a dark panel, its first line bigger: what it's about ("Vote: Restart match"), the Yes and No counts and the seconds left ("Yes:1 No:0 (30s)"). Every answer plays a short blip. Answer with **Y** or
-**N** (while the chat is closed), `/yes` or `/no`, or the Yes and No buttons under the F1
-Scoreboard; you can change your answer while it's on, and calling a vote counts as your Yes. Only
+**Votes**: `/callvote map`, `/callvote kick`, `/callvote restart`, `/callvote resync`, `/callvote scorelimit` and `/callvote timelimit` start a 30-second vote on every screen, with a loud
+buzz (the used-console sound) and on a dark panel, in three rows that keep their places, the first bigger: "Vote now:", what it's
+about with what it is now ("Score limit to 7 (now 20)", "Map to Condemned (now StalwartXL)"), and the Yes and No counts
+("Yes:2 No:0"). The F1 screen shows the same rows at its bottom. Every answer plays a short blip. Answer with **Y** or
+**N** (while the chat is closed), `/vote yes` or `/vote no`, or the Yes and No buttons on the F1
+screen; you can change your answer while it's on, and calling a vote counts as your Yes. Only
 players vote, never spectators. It ends after 30 seconds, or as soon as everyone answered, and
-passes when more than half of the players answered Yes (with 2 players, both): "Vote passed" with
-the console's access-granted sound, its command 3 seconds later; or "Vote failed" with its
-"access denied". One vote at a
+passes when more than half of the players answered Yes (with 2 players, both); with 3 or more, as many Yes as No
+is a tie, which a coin decides. Then "Vote passed" and what changed ("Score limit changed to 7"), with the console's access-granted sound,
+its command 3 seconds later; or "Vote failed" and what it was about, with its "access denied"; the counts go. One vote at a
 time. A passed map vote changes the map for everyone without hosting again: every PC reloads
 into the new map (a player without it, or with another version, downloads the files that
 differ), and the warm-up starts once they're all back. A passed kick keeps the player out for 5
@@ -802,12 +817,34 @@ more than two players; press **fire** (the left mouse button) to go back. Fire d
 players still hitting punch see the result first (the line counts them down). When everyone did, or after 30 seconds, the level reloads on every PC
 into the warm-up, where F3 starts the next match.
 
-**F1** opens the help screen as usual, with the game still running. In a multiplayer game its
-first tab is the **Scoreboard**: the time left (before the match, the time limit) and the score limit
-on top, then every player's name, score and ping to the host, best score first. The host is marked. A player who
-left keeps their score there, in blue and marked "(left)", with no ping or Mute box; the score in
-the top right corner lists only the players still in the game. Tick **Mute** next to a player to hide their chat messages (until you untick it
-or close Oni). The **Objective** tab says in one sentence how to win the match. The Diary tab is the
+**F1** opens the help screen as usual, with the game still running (single player's is unchanged). In a
+multiplayer game two tabs under **Close** pick its section: **Multiplayer** (the one it opens on) and **Codex** (the
+game's own pages). Whatever the section, a vote shows in the box at the bottom, with **Yes** and **No** under it,
+and **Join** and **Spectate** at the bottom of the right column do what `/join` and `/spectate` do (the one you can't
+use now is gray).
+
+**Multiplayer** has four pages:
+
+- **Scoreboard**: the time left (before the match, the time limit) and the score limit on top, then every
+  player's name, score and ping to the host, best score first. The host is marked. A player who left keeps their
+  score there, in blue and marked "(left)", with no ping or Mute box; the score in the top right corner lists only
+  the players still in the game. Tick **Mute** next to a player to hide their chat messages (until you untick it or
+  close Oni). Under **Spectators** at the bottom, the spectators' names move slowly along one row; a row too long
+  for the box has a wide gap after its last name.
+- **Call Vote**: the host's multiplayer maps (its `CustomLevels` maps with two or more player spawn points) beside
+  the selected map's preview (its folder's `preview.png`, `.jpg`, `.jpeg` or `.bmp`, or the picture its `level.ini`
+  names under `[level] preview`, looked for on your PC: "?" when you don't have the map). Double-click a map to
+  call a map vote; the map on now is gray. **Restart** and **Resync** call those votes, and **Score limit** and
+  **Time limit** each have a **Vote** button. A vote the host refuses says why there.
+- **Admin**, the hosting player's only (gray for everyone else): the server's name, message of the day, Max
+  players, time and score limits and the mutators, changed while the game goes on and saved as the Host page saves
+  them. **Apply** changes what you edited: the name, message and Max players at once, the limits from the next
+  match, the mutators when the game next restarts (in the lobby at once). If they wait, it asks whether to restart
+  now. **Restart** sends everyone back to a warm-up. The chat tells everyone of new limits and mutators.
+- **Server Info**: what the Join page's Status says of the game you're in (admin, type, uptime, limits, time left,
+  hosted or dedicated), with its name, map, players, mutators and mods.
+
+**Codex** has the game's pages. The **Objective** tab says in one sentence how to win the match. The Diary tab is the
 **Move List** there: every move of the character you play right now (another character after F2 has its own
 list), each row its input on the left and its name on the right, the situation it needs as a short tag
 ("P (running)", "K (air)"). A move the game doesn't name but a Diary page does (a mod's, like Konoko's New

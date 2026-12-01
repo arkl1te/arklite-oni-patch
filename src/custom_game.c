@@ -763,6 +763,112 @@ int custom_game_find_map(const char *what, char *folder, u32 fsize, char *name, 
 	return 1;
 }
 
+/* ---- The host's multiplayer maps (the F1 screen's Call Vote page, net.c "Map list for votes") ---- *
+ * Every CustomLevels map with 2 or more player spawn points, as custom_game_find_map would take it
+ * for /callvote map (its folder, its level.ini name), sorted by name. Counting spawns reads each
+ * map's files, too slow for a frame in a match, so a thread of its own does it, with its own copy
+ * of the folder scan (g_custom is the main thread's), and the main thread takes the list when it's
+ * done. Looked for again on request once the last look is MPMAPS_STALE_MS old. */
+#define MPMAPS_STALE_MS 10000
+static NetMapEntry g_mpWork[NET_VOTE_MAPS_MAX], g_mpMaps[NET_VOTE_MAPS_MAX];
+static int g_mpWorkN, g_mpN = -1;
+static volatile int g_mpBusy, g_mpDone;
+static u32 g_mpSerial, g_mpAt;
+
+__declspec(dllimport) HANDLE WINAPI CreateThread(void *, u32, u32 (WINAPI *)(void *), void *, u32, u32 *);
+__declspec(dllimport) u32 WINAPI GetTickCount(void);
+
+static int name_before_ci(const char *a, const char *b)
+{
+	for (; *a && to_upper(*a) == to_upper(*b); a++, b++) {}
+	return to_upper(*a) < to_upper(*b);
+}
+
+static u32 WINAPI mp_maps_thread(void *arg)
+{
+	char pattern[MAX_PATH], path[MAX_PATH], name[96];
+	WIN32_FIND_DATAA fd, ff;
+	HANDLE hd, hf;
+	(void)arg;
+
+	g_mpWorkN = 0;
+	fmt(pattern, "%sCustomLevels\\*", g_dataDir);
+	hd = g_dataDir[0] ? FindFirstFileA(pattern, &fd) : INVALID_HANDLE_VALUE;
+	if (hd != INVALID_HANDLE_VALUE) {
+		do {
+			NetMapEntry *e = &g_mpWork[g_mpWorkN];
+			int files = 0, spawns = 0;
+			if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.') continue;
+			if (!str_cpy(e->folder, sizeof e->folder, fd.cFileName)) continue;   /* (scan_custom_levels skips it too) */
+			fmt(path, "%sCustomLevels\\%s\\level*.dat", g_dataDir, e->folder);
+			if ((hf = FindFirstFileA(path, &ff)) != INVALID_HANDLE_VALUE) {   /* custom_spawns' files: scan_custom_levels' */
+				do {
+					u32 level, hash;
+					char dat[MAX_PATH];
+					if (files == MAX_LEVEL_FILES || str_contains_i(ff.cFileName, "_tools")) continue;
+					if (!parse_level_file(ff.cFileName, &level, &hash)) continue;
+					if (str_len(ff.cFileName) >= sizeof g_custom[0].files[0]) continue;
+					files++;
+					fmt(dat, "%sCustomLevels\\%s\\%s", g_dataDir, e->folder, ff.cFileName);
+					if (str_len(dat) > 4 && str_ieq_n(dat + str_len(dat) - 4, ".dat", 4)) spawns += count_spawns_file(dat);
+				} while (FindNextFileA(hf, &ff));
+				FindClose(hf);
+			}
+			if (!files || spawns < 2) continue;
+			fmt(path, "%sCustomLevels\\%s\\level.ini", g_dataDir, e->folder);
+			GetPrivateProfileStringA("level", "name", e->folder, name, sizeof name, path);
+			str_cpy(e->name, sizeof e->name, name);
+			e->spawns = (u32)spawns;
+			g_mpWorkN++;
+		} while (g_mpWorkN < NET_VOTE_MAPS_MAX && FindNextFileA(hd, &fd));
+		FindClose(hd);
+	}
+	for (int i = 1; i < g_mpWorkN; i++)   /* by name */
+		for (int j = i; j > 0 && name_before_ci(g_mpWork[j].name, g_mpWork[j - 1].name); j--) {
+			NetMapEntry t = g_mpWork[j];
+			g_mpWork[j] = g_mpWork[j - 1];
+			g_mpWork[j - 1] = t;
+		}
+	__atomic_store_n(&g_mpDone, 1, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&g_mpBusy, 0, __ATOMIC_SEQ_CST);
+	return 0;
+}
+
+int custom_game_mp_maps(const NetMapEntry **maps, u32 *serial, int refresh)
+{
+	u32 now = GetTickCount();
+
+	if (__atomic_load_n(&g_mpDone, __ATOMIC_SEQ_CST)) {
+		g_mpDone = 0;
+		int same = g_mpN == g_mpWorkN;
+		for (int i = 0; same && i < g_mpWorkN; i++)
+			same = g_mpMaps[i].spawns == g_mpWork[i].spawns && str_len(g_mpMaps[i].folder) == str_len(g_mpWork[i].folder) &&
+			       str_ieq_n(g_mpMaps[i].folder, g_mpWork[i].folder, sizeof g_mpWork[i].folder) &&
+			       str_len(g_mpMaps[i].name) == str_len(g_mpWork[i].name) && str_ieq_n(g_mpMaps[i].name, g_mpWork[i].name, sizeof g_mpWork[i].name);
+		if (!same) {
+			for (int i = 0; i < g_mpWorkN; i++) g_mpMaps[i] = g_mpWork[i];
+			g_mpN = g_mpWorkN;
+			g_mpSerial++;
+			log_msg("multiplayer maps: %d in CustomLevels (2 or more player spawns)", g_mpN);
+		}
+		g_mpAt = now | 1;
+	}
+	if (!g_mpBusy && (!g_mpAt || (refresh && now - g_mpAt >= MPMAPS_STALE_MS))) {
+		HANDLE t;
+		g_mpBusy = 1;
+		if ((t = CreateThread(0, 0x20000, mp_maps_thread, 0, 0, 0))) CloseHandle(t);
+		else {
+			g_mpBusy = 0;
+			g_mpAt = now | 1;
+			if (g_mpN < 0) g_mpN = 0;
+			log_msg("multiplayer maps: no thread to look for them");
+		}
+	}
+	*maps = g_mpMaps;
+	*serial = g_mpSerial;
+	return g_mpN;
+}
+
 /* A numbered level installed the classic way: its files in the engine's table */
 static int level_spawns(u32 level)
 {

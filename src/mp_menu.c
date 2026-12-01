@@ -616,6 +616,14 @@ static WMtWindow *box_button_add(WMtWindow *dialog, WMtWindow *anchor, WMtWindow
 	return b;
 }
 
+/* For the F1 screen (mp_board.c): a box button, and the end of a dialog's small buttons */
+WMtWindow *ui_box_button(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *src, const char *text, u32 id, int x, int y, int w, int h)
+{
+	return box_button_add(dialog, anchor, src, text, id, x, y, w, h);
+}
+
+void ui_small_buttons_end(void) { small_buttons_end(); }
+
 /* A MINI_W x MINI_H button: the button art with bands cut out (see cut_parts_draw) */
 static WMtWindow *mini_button_add(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *src, u32 style, const char *text, u32 id,
                                   int x, int y, int w, int h)
@@ -769,6 +777,15 @@ WMtWindow *ui_field_integer(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *fon
 {
 	return add_field(dialog, anchor, font, id, x, y, w, max, text, lo < 0 ? FIELD_SIGNED : FIELD_NUMBER, lo, hi);
 }
+
+WMtWindow *ui_field_text(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *font, u32 id, int x, int y, int w, u32 max,
+                         const char *text)
+{
+	return add_field(dialog, anchor, font, id, x, y, w, max, text, FIELD_TEXT, 0, 0);
+}
+
+void ui_field_get_text(WMtWindow *e, char *buf, u32 size) { edit_text(e, buf, size); }
+int  ui_field_get_number(WMtWindow *e, int *out) { return edit_number(e, out); }
 
 int ui_parse_thousandths(const char *s, int *out)
 {
@@ -1411,15 +1428,29 @@ static u8 ONI_FC ask_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	return 1;
 }
 
-int mp_menu_confirm(const char *title, const char *text, const char *ok, const char *cancel)
+static int ask_run(const char *title, const char *text, const char *ok, const char *cancel, int live)
 {
 	u32 pressed = 0;
+	u16 err;
 	g_askTitle = title;
 	g_askText = text;
 	g_askOk = ok;
 	g_askCancel = cancel;
-	if (WMrDialog_ModalBegin(WMcDialogID_NewGame, 0, ask_proc, 0, &pressed) || pressed == 3) return -1;
+	err = live ? live_menu_modal(WMcDialogID_NewGame, 0, ask_proc, 0, &pressed, 0) : WMrDialog_ModalBegin(WMcDialogID_NewGame, 0, ask_proc, 0, &pressed);
+	if (err || pressed == 3) return -1;
 	return pressed == 1;
+}
+
+int mp_menu_confirm(const char *title, const char *text, const char *ok, const char *cancel)
+{
+	return ask_run(title, text, ok, cancel, 0);
+}
+
+/* The same over a live dialog in a game (the F1 screen): live_menu.c keeps track of it, so a level reload
+ * ends it with the rest (live_menu_close) */
+int mp_menu_confirm_live(const char *title, const char *text, const char *ok, const char *cancel)
+{
+	return ask_run(title, text, ok, cancel, 1);
 }
 
 /* ---- Host ----------------------------------------------------------------------------------- *
@@ -2216,18 +2247,38 @@ static u8 ONI_FC mutators_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	return 1;
 }
 
-static void mutators_open(void)
+/* The popup over rules (live: over a live dialog in a game, see mp_menu_confirm_live); 1: OK, *rules changed */
+static int mutators_run(u32 *rules, int live)
 {
 	u32 ok = 0;
 
-	g_mutEdit = g_hostMutators;
+	g_mutEdit = *rules;
 	g_mutSel[0] = g_mutSel[1] = -1;
 	g_mutHookOld = ui_frame_hook(mutators_frame);
-	WMrDialog_ModalBegin(WMcDialogID_NewGame, 0, mutators_proc, 0, &ok);
+	if (live) live_menu_modal(WMcDialogID_NewGame, 0, mutators_proc, 0, &ok, 0);
+	else WMrDialog_ModalBegin(WMcDialogID_NewGame, 0, mutators_proc, 0, &ok);
 	ui_frame_hook(g_mutHookOld);
 	g_mutList[0] = g_mutList[1] = g_mutAbout = g_mutWhy = 0;
-	if (ok == 1) {
-		g_hostMutators = g_mutEdit;
+	if (ok != 1) return 0;
+	*rules = g_mutEdit;
+	return 1;
+}
+
+int mp_menu_mutators(u32 *rules)
+{
+	int ok = mutators_run(rules, 1);
+	log_msg("F1 screen: mutators %s: %x (%d on)", ok ? "OK" : "cancelled", *rules, mutators_count(*rules));
+	return ok;
+}
+
+int mp_menu_mutators_count(u32 rules) { return mutators_count(rules); }
+
+static void mutators_open(void)
+{
+	u32 edit = g_hostMutators;
+
+	if (mutators_run(&edit, 0)) {
+		g_hostMutators = edit;
 		mutators_label();
 		log_msg("host: mutators OK: %x (%d on)", g_hostMutators, mutators_count(g_hostMutators));
 	} else if (g_mutEdit != g_hostMutators) {
@@ -2454,19 +2505,7 @@ static int host_read(WMtWindow *dialog, char *name, u32 *port, u32 *players, u32
 	WritePrivateProfileStringA("host", "time_limit", value, ini_path());
 	fmt(value, "%d", *score);
 	WritePrivateProfileStringA("host", "score_limit", value, ini_path());
-	WritePrivateProfileStringA("host", "mutant_muro", *rules & NET_CHARS_MUTANT_MURO ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "shinatama_hasegawa", *rules & NET_CHARS_SHINATAMA ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "mini_striker", *rules & NET_CHARS_MINI_STRIKER ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "daodan", *rules & NET_MUT_DAODAN ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "no_weapons", *rules & NET_MUT_NO_WEAPONS ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "fast_screamer", *rules & NET_MUT_FAST_SCREAMER ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "fast_plasma", *rules & NET_MUT_FAST_PLASMA ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "bombs", *rules & NET_MUT_BOMBS ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "fast_ball", *rules & NET_MUT_FAST_BALL ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "jamming_guns", *rules & NET_MUT_JAMMING ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "one_moveset", *rules & NET_MUT_ONE_MOVESET ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "short_grabs", *rules & NET_MUT_SHORT_GRABS ? "1" : "0", ini_path());
-	WritePrivateProfileStringA("host", "one_character", *rules & NET_MUT_ONE_CHARACTER ? "1" : "0", ini_path());
+	net_host_char_rules_save(*rules);   /* (net_host_char_rules_saved reads them back) */
 	{
 		char motd[NET_MOTD_MAX];
 		edit_text(WMrDialog_GetItemByID(dialog, ID_HOST_MOTD), motd, sizeof motd);
@@ -3208,43 +3247,50 @@ static u32 join_panel_key(const Bookmark *b)
 	return h | 2;
 }
 
-/* The Contents rows: Map, Mutators and Mods, the mods cut to the rows left with "...and n more" */
-static void join_contents_rows(const Bookmark *b)
+/* The Contents rows after Map: Mutators and Mods, the mods cut to the rows left with "...and n more" (the F1
+ * screen's Server Info has them too) */
+static void contents_mutators_mods(const NetServerInfo *s)
 {
 	u32 shown;
 	char size[24];
 
-	mods_row_kind(ROW_PAIR, "Map:", b->info.map[0] ? b->info.map : b->info.folder[0] ? b->info.folder : "-");
 	mods_row_kind(ROW_HEAD, "Mutators:", "");
-	if (!b->info.has_contents) mods_row_kind(ROW_ITEM, "-", "");
+	if (!s->has_contents) mods_row_kind(ROW_ITEM, "-", "");
 	else {
 		int any = 0;
 		for (int m = 0; m < MUTATORS; m++)
-			if (b->info.rules & g_mutatorList[m].bit)
-				mods_row_full(ROW_ITEM, g_mutatorList[m].name, "", "", net_mutators_cancelled(b->info.rules) & g_mutatorList[m].bit ? ROW_STRUCK : 0), any = 1;
+			if (s->rules & g_mutatorList[m].bit)
+				mods_row_full(ROW_ITEM, g_mutatorList[m].name, "", "", net_mutators_cancelled(s->rules) & g_mutatorList[m].bit ? ROW_STRUCK : 0), any = 1;
 		if (!any) mods_row_kind(ROW_ITEM, "None", "");
 	}
 	mods_row_kind(ROW_HEAD, "Mods:", "");
-	if (!b->info.has_download) {
+	if (!s->has_download) {
 		mods_row_kind(ROW_ITEM, "-", "");
 		return;
 	}
-	if (!b->info.nmods) {
+	if (!s->nmods) {
 		mods_row_kind(ROW_ITEM, "None", "");
 		return;
 	}
-	shown = b->info.nmods < NET_INFO_MODS ? b->info.nmods : NET_INFO_MODS;   /* (the list scrolls) */
+	shown = s->nmods < NET_INFO_MODS ? s->nmods : NET_INFO_MODS;   /* (the list scrolls) */
 	for (u32 i = 0; i < shown; i++) {
 		char name[64];
-		mod_name(b->info.mods[i][0], name, sizeof name);
-		size_units(size, b->info.mods[i][1]);
+		mod_name(s->mods[i][0], name, sizeof name);
+		size_units(size, s->mods[i][1]);
 		mods_row_kind(ROW_ITEM, name, size);
 	}
-	if (b->info.nmods > shown) {
+	if (s->nmods > shown) {
 		char more[48];
-		fmt(more, "...and %u more", b->info.nmods - shown);
+		fmt(more, "...and %u more", s->nmods - shown);
 		mods_row_kind(ROW_ITEM, more, "");
 	}
+}
+
+/* The Contents rows: Map, Mutators and Mods */
+static void join_contents_rows(const Bookmark *b)
+{
+	mods_row_kind(ROW_PAIR, "Map:", b->info.map[0] ? b->info.map : b->info.folder[0] ? b->info.folder : "-");
+	contents_mutators_mods(&b->info);
 }
 
 /* Server Uptime: "seconds ago", "1m", "1h 12m", "2d 16h 59m" (the user's, 2026-11-22) */
@@ -3259,12 +3305,11 @@ static void uptime_text(char *out, u32 sec)
 /* The Status rows (made every frame, see mods_rows_commit): the server's settings and state, the
  * map's picture, then the players with their scores and pings, spectators after them. The uptime
  * and the time left go on from the last answer (the selected server answers every second). */
-static void join_status_rows(const Bookmark *b, u32 now)
+/* The Status tab's settings and state (the F1 screen's Server Info has them too); since: seconds from the answer */
+static void status_pairs(const NetServerInfo *s, u32 since)
 {
-	const NetServerInfo *s = &b->info;
-	u32 since = b->have_info ? (now - b->last_reply) / 1000 : 0;
-	int st = s->has_status, pw = 0, ph = 0, state;
-	char v[48], score[16], ping[16];
+	int st = s->has_status;
+	char v[48];
 
 	mods_row_kind(ROW_PAIR, "Admin name:", st && s->admin[0] ? s->admin : "-");
 	mods_row_kind(ROW_PAIR, "Type:", st ? (s->type == NET_TYPE_DEATHMATCH ? "Deathmatch" : "?") : "-");
@@ -3282,6 +3327,16 @@ static void join_status_rows(const Bookmark *b, u32 now)
 	}
 	mods_row_kind(ROW_PAIR, "Remaining Time:", st && s->time_left_s >= 0 ? v : "-");
 	mods_row_kind(ROW_PAIR, "Server Mode:", !st ? "-" : s->dedicated ? "Dedicated" : "Hosted");
+}
+
+static void join_status_rows(const Bookmark *b, u32 now)
+{
+	const NetServerInfo *s = &b->info;
+	u32 since = b->have_info ? (now - b->last_reply) / 1000 : 0;
+	int st = s->has_status, pw = 0, ph = 0, state;
+	char score[16], ping[16];
+
+	status_pairs(s, since);
 
 	/* the map's picture (map_preview.c, on its thread): MAPPIC_ROWS rows, the middle one naming
 	 * what's there instead of it */
@@ -3309,6 +3364,45 @@ static void join_status_rows(const Bookmark *b, u32 now)
 		mods_row_full(ROW_PLAYER, line, score, ping, 0);
 	}
 	if (!s->nnames) mods_row_kind(ROW_TEXT, "Nobody yet", "");
+}
+
+/* ---- The F1 screen's Server Info (mp_board.c): the Join page's Status settings and its Contents' mutators and
+ * mods, of the game this PC is in (net_game_info), in a list like the Join page's right column (no picture, no
+ * players: the Scoreboard has them). One such list at a time: the Join page's own isn't open in a game. ---- */
+WMtWindow *ui_info_list(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *font, u32 id, int x, int y, int w, int h)
+{
+	WMtWindow *src = ui_label(dialog, anchor, font, "", x, y, 10, 20, UI_LEFT), *l;   /* (a label's flags: a button's give it a box) */
+	if (!src) return 0;
+	l = mods_list_add(dialog, anchor, src, id, x, y, w, h, 1);
+	WMrWindow_SetVisible(src, 0);
+	if (!l) return 0;
+	list_row_height(l, 15);   /* the Join page's compact rows */
+	list_scroll_fit(l, 0);
+	return l;
+}
+
+void ui_info_rows(const NetServerInfo *s, u32 since_ms, int fresh)
+{
+	char v[48];
+
+	g_staging = 1;
+	g_nstage = 0;
+	mods_row_kind(ROW_PAIR, "Server name:", s->name[0] ? s->name : "-");
+	mods_row_kind(ROW_PAIR, "Map:", s->map[0] ? s->map : s->folder[0] ? s->folder : "-");
+	fmt(v, "%u of %u", s->players, s->max_players);
+	mods_row_kind(ROW_PAIR, "Players:", v);
+	status_pairs(s, since_ms / 1000);
+	contents_mutators_mods(s);
+	mods_rows_commit(fresh);
+}
+
+int ui_info_draw_row(u32 p2) { return mods_draw_row(p2); }
+
+void ui_info_list_end(void)
+{
+	g_modsList = 0;
+	g_nmods = 0;
+	g_staging = 0;
 }
 
 /* The right column's rows (rebuilt only when they change) and the Total download line in text */

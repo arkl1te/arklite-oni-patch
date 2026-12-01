@@ -631,38 +631,23 @@ static int draw_over(const NetHud *h, int width, int height)
 	return y + g_line_height + LINE_GAP;
 }
 
-/* A vote (net.c "Votes"): what it's about, the count and the time left, how to answer; then
- * "Vote passed" or "Vote failed" for a moment. On a dark panel (VOTE_SHADE), its first line in
- * the vote's bigger size (VOTE_SCALE), so it stands apart from the lobby's lines and the chat. */
+/* A vote (net.c "Votes") in three rows that keep their places (user, 2026-12-01, as the F1 screen has them,
+ * net_vote_rows): "Vote now:" (yellow), "Vote passed" (green) or "Vote failed" (red); what it's about; the count while
+ * it's open, gone once it ended. On a dark panel (VOTE_SHADE), its first row in the vote's bigger size (VOTE_SCALE),
+ * so it stands apart from the lobby's lines and the chat. */
 #define VOTE_SHADE 150   /* the panel's alpha */
 static int draw_vote(int width, int y)
 {
 	void *ctx = ONgTextContext;
 	NetVote v;
-	char what[160], first[224], line[2][96];
+	char first[256], line[2][256];
 	u32 first_color, color[2] = { WHITE, WHITE };
-	int x = width / 2, lines = 2, big_h, w, pad = mp_hud_px(8), top;
+	int x = width / 2, lines, big_h, w, pad = mp_hud_px(8), top;
 
 	if (!net_vote(&v)) return y;
-	net_vote_what(what, sizeof what, v.kind, v.subject, v.reason);
-	if (v.state != NET_VOTE_OPEN) {   /* the result alone, no count (user, 2026-11-16) */
-		if (v.state == NET_VOTE_FAILED) fmt(first, "Vote failed: %s", what);
-		else if (v.kind == NET_VOTE_RESTART) str_cpy(first, sizeof first, "Vote passed: Restarting match");
-		else if (v.kind == NET_VOTE_RESYNC) str_cpy(first, sizeof first, "Vote passed: Resyncing");
-		else if (v.kind == NET_VOTE_MAP) fmt(first, "Vote passed: Changing map to %s", v.subject);
-		else fmt(first, "Vote passed: Kicking %s", v.subject);
-		first_color = v.state == NET_VOTE_PASSED ? GREEN : RED;
-		lines = 0;
-	} else {
-		fmt(first, "Vote: %s", what);
-		first_color = YELLOW;
-		fmt(line[0], "Yes:%d No:%d (%ds)", v.yes, v.no, (v.ms_left + 999) / 1000);
-		color[0] = WHITE;
-		if (!v.may) str_cpy(line[1], sizeof line[1], "Spectators don't vote"), color[1] = HINT_GRAY;
-		else if (v.mine == 1) str_cpy(line[1], sizeof line[1], "You said Yes"), color[1] = GREEN;
-		else if (v.mine == 2) str_cpy(line[1], sizeof line[1], "You said No"), color[1] = RED;
-		else str_cpy(line[1], sizeof line[1], "Press: Y -or- N"), color[1] = WHITE;
-	}
+	net_vote_rows(&v, first, line[0], line[1], sizeof first);
+	first_color = v.state == NET_VOTE_OPEN ? YELLOW : v.state == NET_VOTE_PASSED ? GREEN : RED;
+	lines = line[1][0] ? 2 : 1;
 	/* the first line's size and width, then the panel as wide as the widest line */
 	TSrContext_SetSize(ctx, (u32)g_vote_points);
 	big_h = font_height(ctx);

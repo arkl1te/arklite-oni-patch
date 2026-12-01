@@ -9,10 +9,12 @@
  *
  * The search and the decoding (GDI+, as screenshot.c's writing) run on a thread, one job at a time;
  * the newest request waits for it and the ones in between are dropped. The picture is fitted into
- * MAPPIC_W x MAPPIC_ROWS * MAPPIC_ROW_H keeping its shape, averaged down, dithered to ARGB1555 (the
- * format the GL upload converts, char_menu.c) and kept in a few results per Join page. The list draws
- * it a row at a time, so it scrolls with the rows: MAPPIC_ROWS textures of MAPPIC_ROW_H texel rows
- * each, made once (char_menu.c's pool) and filled on the main thread. */
+ * the asker's box keeping its shape (the Join page's MAPPIC_W x MAPPIC_ROWS * MAPPIC_ROW_H; the F1
+ * screen's Call Vote page a smaller, taller one: map_preview_box), averaged down, dithered to
+ * ARGB1555 (the format the GL upload converts, char_menu.c) and kept in a few results per page. The
+ * list draws it a row at a time, so it scrolls with the rows: up to MAPPIC_SLICES textures of
+ * MAPPIC_ROW_H texel rows each, made once (char_menu.c's pool; before a match, map_preview_prepare)
+ * and filled on the main thread. */
 #include "arklite.h"
 
 void *memset(void *d, int c, unsigned n);
@@ -35,13 +37,13 @@ __declspec(dllimport) int    WINAPI MultiByteToWideChar(u32, u32, const char *, 
 #define TXMP_DIRTY(t)  (*(u8 *)((t) + 0xa0))   /* uploaded again when next drawn */
 
 typedef unsigned long long u64;
-#define PIC_H      (MAPPIC_ROWS * MAPPIC_ROW_H)
-#define MAX_KEEP   8        /* results kept while the Join page is open */
+#define MAX_KEEP   8        /* results kept while the Join page (or the F1 screen) is open */
 #define MAX_DEPTH  6        /* GameDataFolder's subfolders searched this deep */
 #define MAX_DIRS   4000     /* ...and at most this many */
 
 typedef struct {
 	char folder[64], name[48];
+	int bw, bh;                /* the box it's fitted into (map_preview_box) */
 	int state;                 /* MAPPIC_* */
 	int w, h;                  /* the picture's size (MAPPIC_READY) */
 	u16 *px;                   /* w x h ARGB1555, VirtualAlloc'd */
@@ -53,8 +55,9 @@ static Result g_job;                   /* the thread's: asked (folder, name), th
 static volatile int g_busy;            /* the thread runs g_job */
 static volatile int g_jobDone;         /* g_job's answer is in, not taken yet */
 static char g_shownFolder[64], g_shownName[48];  /* what the slices hold now */
+static int g_shownBW, g_shownBH;                 /* ...fitted into this box */
 static int g_shownState = -1, g_shownW, g_shownH;
-static u8 *g_slice[MAPPIC_ROWS];
+static u8 *g_slice[MAPPIC_SLICES];
 
 /* ---- On the thread -------------------------------------------------------------------------- */
 
@@ -160,8 +163,7 @@ static int gdip_ready(void)
 	return state == 1;
 }
 
-/* path's picture fitted into MAPPIC_W x PIC_H (its shape kept), averaged down, over black, dithered
- * to ARGB1555 */
+/* path's picture fitted into r's box (its shape kept), averaged down, over black, dithered to ARGB1555 */
 static int decode(const char *path, Result *r)
 {
 	static const u8 bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
@@ -176,8 +178,8 @@ static int decode(const char *path, Result *r)
 	if (gdip_FromFile(wide, &img) || !img) return 0;
 	if (gdip_Width(img, &sw) || gdip_Height(img, &sh) || !sw || !sh || sw > 16384 || sh > 16384) goto done;
 	/* fitted: as wide as the box unless that makes it too tall */
-	if ((u64)sw * PIC_H >= (u64)sh * MAPPIC_W) tw = MAPPIC_W, th = (int)((u64)sh * MAPPIC_W / sw);
-	else th = PIC_H, tw = (int)((u64)sw * PIC_H / sh);
+	if ((u64)sw * (u32)r->bh >= (u64)sh * (u32)r->bw) tw = r->bw, th = (int)((u64)sh * (u32)r->bw / sw);
+	else th = r->bh, tw = (int)((u64)sw * (u32)r->bh / sh);
 	if (tw < 1) tw = 1;
 	if (th < 1) th = 1;
 	all.x = all.y = 0, all.w = (int)sw, all.h = (int)sh;
@@ -250,11 +252,13 @@ out:
 
 /* ---- On the main thread --------------------------------------------------------------------- */
 
-static void job_start(const char *folder, const char *name)
+static void job_start(const char *folder, const char *name, int bw, int bh)
 {
 	HANDLE t;
 	str_cpy(g_job.folder, sizeof g_job.folder, folder);
 	str_cpy(g_job.name, sizeof g_job.name, name);
+	g_job.bw = bw;
+	g_job.bh = bh;
 	g_job.state = MAPPIC_LOOKING;
 	g_busy = 1;
 	if (!(t = CreateThread(0, 0x20000, job_thread, 0, 0, 0))) {
@@ -266,10 +270,15 @@ static void job_start(const char *folder, const char *name)
 	CloseHandle(t);
 }
 
-static Result *kept(const char *folder, const char *name)
+static int is_shown(const char *folder, const char *name, int bw, int bh)
+{
+	return ieq(folder, g_shownFolder) && ieq(name, g_shownName) && bw == g_shownBW && bh == g_shownBH;
+}
+
+static Result *kept(const char *folder, const char *name, int bw, int bh)
 {
 	for (int i = 0; i < g_nkeep; i++)
-		if (ieq(g_keep[i].folder, folder) && ieq(g_keep[i].name, name)) return &g_keep[i];
+		if (ieq(g_keep[i].folder, folder) && ieq(g_keep[i].name, name) && g_keep[i].bw == bw && g_keep[i].bh == bh) return &g_keep[i];
 	return 0;
 }
 
@@ -284,7 +293,7 @@ static void job_take(void)
 		r = &g_keep[g_keepNext];
 		g_keepNext = (g_keepNext + 1) % MAX_KEEP;
 		if (r->px) VirtualFree(r->px, 0, MEM_RELEASE);
-		if (ieq(r->folder, g_shownFolder) && ieq(r->name, g_shownName)) g_shownState = -1;
+		if (is_shown(r->folder, r->name, r->bw, r->bh)) g_shownState = -1;
 	}
 	*r = g_job;
 	g_job.px = 0;
@@ -293,13 +302,17 @@ static void job_take(void)
 /* the slices given r's picture */
 static void show(const Result *r)
 {
+	int slices = (r->h + MAPPIC_ROW_H - 1) / MAPPIC_ROW_H;
 	str_cpy(g_shownFolder, sizeof g_shownFolder, r->folder);
 	str_cpy(g_shownName, sizeof g_shownName, r->name);
+	g_shownBW = r->bw;
+	g_shownBH = r->bh;
 	g_shownState = r->state;
 	if (r->state != MAPPIC_READY) return;
-	for (int s = 0; s < MAPPIC_ROWS; s++) {
+	if (slices > MAPPIC_SLICES) slices = MAPPIC_SLICES;
+	for (int s = 0; s < slices; s++) {
 		char name[32];
-		if (!g_slice[s]) {
+		if (!g_slice[s]) {   /* (made before a match by map_preview_prepare: during one they'd be unsafe) */
 			fmt(name, "arklite_mappic_%d", s);
 			if (!(g_slice[s] = hud_texture(MAPPIC_W, MAPPIC_ROW_H, name))) {
 				g_shownState = MAPPIC_NONE;
@@ -307,7 +320,7 @@ static void show(const Result *r)
 			}
 		}
 	}
-	for (int s = 0; s < MAPPIC_ROWS; s++) {
+	for (int s = 0; s < slices; s++) {
 		u16 *t = (u16 *)TXMP_TEXELS(g_slice[s]);
 		int pitch = TXMP_W(g_slice[s]);
 		for (int y = 0; y < MAPPIC_ROW_H; y++) {
@@ -320,32 +333,41 @@ static void show(const Result *r)
 	g_shownH = r->h;
 }
 
-int map_preview(const char *folder, const char *name, int *w, int *h)
+int map_preview_box(const char *folder, const char *name, int bw, int bh, int *w, int *h)
 {
 	Result *r;
 
+	if (bw > MAPPIC_W) bw = MAPPIC_W;
+	if (bh > MAPPIC_SLICES * MAPPIC_ROW_H) bh = MAPPIC_SLICES * MAPPIC_ROW_H;
+	if (bw < 1) bw = 1;
+	if (bh < 1) bh = 1;
 	if (!folder[0] && !name[0]) return MAPPIC_MISSING;
 	if (!folder[0]) return MAPPIC_NONE;   /* a numbered level: Oni's own */
 	job_take();
-	if (g_shownState >= 0 && ieq(folder, g_shownFolder) && ieq(name, g_shownName)) {
+	if (g_shownState >= 0 && is_shown(folder, name, bw, bh)) {
 		*w = g_shownW, *h = g_shownH;
 		return g_shownState;
 	}
-	if ((r = kept(folder, name))) {
+	if ((r = kept(folder, name, bw, bh))) {
 		show(r);
 		*w = g_shownW, *h = g_shownH;
 		return g_shownState;
 	}
 	/* the thread: this one now, or once it's done with the one before (asked every frame while shown,
 	 * so only the newest is ever started) */
-	if (!g_busy && !g_jobDone) job_start(folder, name);
+	if (!g_busy && !g_jobDone) job_start(folder, name, bw, bh);
 	return MAPPIC_LOOKING;
+}
+
+int map_preview(const char *folder, const char *name, int *w, int *h)
+{
+	return map_preview_box(folder, name, MAPPIC_W, MAPPIC_ROWS * MAPPIC_ROW_H, w, h);
 }
 
 void map_preview_draw(int slice, int x, int y)
 {
 	int rows = g_shownH - slice * MAPPIC_ROW_H;
-	if (g_shownState != MAPPIC_READY || slice < 0 || slice >= MAPPIC_ROWS || !g_slice[slice] || rows <= 0) return;
+	if (g_shownState != MAPPIC_READY || slice < 0 || slice >= MAPPIC_SLICES || !g_slice[slice] || rows <= 0) return;
 	hud_rect_shade(g_slice[slice], x, y, g_shownW, rows < MAPPIC_ROW_H ? rows : MAPPIC_ROW_H, 0xffffffffu, 0xff);
 }
 
@@ -356,4 +378,17 @@ void map_preview_forget(void)
 		if (g_keep[i].px) VirtualFree(g_keep[i].px, 0, MEM_RELEASE);
 	g_nkeep = g_keepNext = 0;
 	g_shownState = -1;
+}
+
+/* hud_textures_prepare, before rollback starts: every slice made now (a texture made during a match
+ * could take the slot of one a rewind forgets, char_menu.c "Textures"), so the F1 screen's Call Vote
+ * page can show a picture in a match */
+void map_preview_prepare(void)
+{
+	for (int s = 0; s < MAPPIC_SLICES; s++) {
+		char name[32];
+		if (g_slice[s]) continue;
+		fmt(name, "arklite_mappic_%d", s);
+		g_slice[s] = hud_texture(MAPPIC_W, MAPPIC_ROW_H, name);
+	}
 }

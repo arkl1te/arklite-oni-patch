@@ -271,6 +271,58 @@ static u32 prim(u32 slot, const float *points, const void *uvs)
 static u32 ONI_FC triangle(const float *points, const void *uvs) { return prim(0x20, points, uvs); }
 static u32 ONI_FC sprite(const float *points, const void *uvs) { return prim(0x24, points, uvs); }
 
+/* Popup menus (a dropdown's list, WM_Menu.c's WMrMenu_Locate 0x46e830: ECX the menu, EDX its place,
+ * [fixed]) are fitted on the desktop: moved up, or split into columns, so every item is on the
+ * screen. That is the whole screen in the menus' pixels; at a scale only the middle of it shows
+ * (from c - c / scale to c + (size - c) / scale), and a long list (the resolutions, biggest last)
+ * went past the screen's bottom. While they're placed, the desktop's rectangle (WMrWindow_GetRect
+ * 0x474e60, called at 0x46e869) is the part that shows, from 0, 0 (Oni's fitting takes the top and
+ * left as 0); the place goes in from there and back after. Its two calls: 0x46ffe0 and 0x470ad3
+ * (WMiPopupMenu_SetMenuPosition). */
+#define WMrMenu_Locate      ((void (ONI_FC *)(WMtWindow *, short *, u32))0x46e830)
+#define WMrWindow_GetRect   ((u32 (ONI_FC *)(WMtWindow *, short *))0x474e60)
+#define WMcMenu_DesktopRect 0x46e869
+static const u32 g_locateCalls[] = { 0x46ffe0, 0x470ad3 };
+static int g_shown[2];   /* while a menu is placed at a scale: the size that shows; else 0 */
+
+static u32 ONI_FC menu_desktop_rect(WMtWindow *w, short *rect)
+{
+	u32 r = WMrWindow_GetRect(w, rect);
+	if (g_shown[0] > 0 && g_shown[1] > 0) {
+		rect[0] = rect[1] = 0;
+		rect[2] = (short)g_shown[0];
+		rect[3] = (short)g_shown[1];
+	}
+	return r;
+}
+
+static void ONI_FC menu_locate(WMtWindow *menu, short *at, u32 fixed)
+{
+	WMtWindow *d = WMgDesktop;
+	float l, t, r, b;
+	int x0, y0;
+
+	if (!d || !at || g_scale <= 1.0f) {
+		WMrMenu_Locate(menu, at, fixed);
+		return;
+	}
+	l = g_cx - g_cx / g_scale;
+	t = g_cy - g_cy / g_scale;
+	r = g_cx + (WIN_W(d) - g_cx) / g_scale;
+	b = g_cy + (WIN_H(d) - g_cy) / g_scale;
+	x0 = (int)l + ((float)(int)l < l);   /* (whole pixels inside it) */
+	y0 = (int)t + ((float)(int)t < t);
+	g_shown[0] = (int)r - x0;
+	g_shown[1] = (int)b - y0;
+	at[0] = (short)(at[0] - x0);
+	at[1] = (short)(at[1] - y0);
+	WMrMenu_Locate(menu, at, fixed);
+	g_shown[0] = g_shown[1] = 0;
+	at[0] = (short)(at[0] + x0);
+	at[1] = (short)(at[1] + y0);
+	WMrWindow_SetLocation(menu, at[0], at[1]);
+}
+
 /* `mov eax,[0x560a30]; jmp [eax+slot]` (8 bytes) becomes `jmp fn` */
 static int patch_engine_jump(u32 at, u8 slot, void *fn)
 {
@@ -300,6 +352,14 @@ void menu_scale_install(void)
 		log_msg("menu scale: WM's picture tile call changed, background pictures get the menus' redraw");
 	if (!patch_call(ONcSplash_PictureCall, (u32)M3rDraw_BigBitmap, (u32)splash_picture))
 		log_msg("menu scale: the splash screen's picture call changed, splash pictures keep their size");
+	if (patch_call(WMcMenu_DesktopRect, (u32)WMrWindow_GetRect, (u32)menu_desktop_rect)) {
+		int placed = 0;
+		for (u32 i = 0; i < sizeof g_locateCalls / sizeof g_locateCalls[0]; i++)
+			placed += patch_call(g_locateCalls[i], (u32)WMrMenu_Locate, (u32)menu_locate);
+		if (placed != (int)(sizeof g_locateCalls / sizeof g_locateCalls[0]))
+			log_msg("menu scale: %d of %u popup menu placements patched", placed, (u32)(sizeof g_locateCalls / sizeof g_locateCalls[0]));
+	} else
+		log_msg("menu scale: the popup menus' desktop call changed, a long dropdown can pass the screen's edge");
 	if (!patch_engine_jump(M3cTriangleJump, 0x20, triangle) || !patch_engine_jump(M3cSpriteJump, 0x24, sprite))
 		log_msg("menu scale: Motoko's primitives changed, scaled menus stay blurred (GL_LINEAR)");
 	log_msg("menu scale: patched (%d of %u menu draws, %d of %u mouse reads, the event; setting %d%%)", draws,

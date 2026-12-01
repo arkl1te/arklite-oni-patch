@@ -15,8 +15,9 @@ Arklite's aim is to be the Oni update that never came.
 - **Online for 2 to 8 players**: host from the menu, or join from the server list, even behind a provider's shared address.
 - **Join any time**: a warm-up until everyone is ready (F3), and players can join a match in progress.
 - **Matches** with time and score limits, sudden death on a tie, a kill feed and a scoreboard (F1).
-- **Chat** (Enter) in any language, with commands: type /help.
-- **Votes** to change the map, kick a player, restart or resync (/callvote, then Y or N).
+- **F1 screen** with a scoreboard, votes from a map list with previews, the host's server settings and the server's info.
+- **Chat** (Enter) in any language, with commands: type / to list them, Tab completes.
+- **Votes** to change the map, kick a player, restart, resync or set the score or time limit (/callvote, then Y or N).
 - **Mutators**: Daodan for All, No Weapons, Jamming Guns, One Moveset and more.
 - **Spectate** any game, a full one too; /join queues you for the next free place.
 - **Music player** (P): pick your own music for the map, in a Winamp-style player only you hear.

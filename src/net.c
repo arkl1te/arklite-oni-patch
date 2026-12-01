@@ -58,8 +58,8 @@
  * /spectate and a spectator's /join move the PC (move_frame, from the next update): HELLO phase 0
  * with watch first, then back to its lobby without a goodbye; the host gives it a new link in the
  * other range (switch_place), the old player's place leaving as a leaver's does (gone at once: no
- * one waits for the reload), and it catches up there. With no place free it keeps its own, a
- * player leaving and catching up in it again. Each move has a number (HELLO.move): the host does or
+ * one waits for the reload; its name emptied, so F1 doesn't list the PC there too), and it catches
+ * up there. With no place free it keeps its own, a player leaving and catching up in it again. Each move has a number (HELLO.move): the host does or
  * refuses it once and ignores older HELLOs (UDP reorders), and LOBBY.move_done tells the PC it's settled.
  * A player who finds no player's place free gets a spectator's (the server filled up during its
  * map or level0 download; /join puts it in "The queue to play"). Rollback only (a host with input delay refuses
@@ -175,7 +175,7 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           35   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+#define PROTO           36   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
                                  28: and a sequence number with the receiver's counts ("Lost input packets");
                                  29: their inputs as changes ("Inputs as changes"); 30: packed ("Compact input packets");
                                  31: the Short Grabs mutator (NET_MUT_SHORT_GRABS); 32: One Moveset, the Female
@@ -183,7 +183,8 @@ typedef unsigned long long u64;
                                  33: the queue to play (PktStatus.queue, "The queue to play"); 34: the One Character
                                  mutator again, beside One Moveset (NET_MUT_ONE_CHARACTER); 35: places for 8 players
                                  (NET_PLAYER_SLOTS 9: two bytes of players a tick in PKT_HIST) and word 11's new layout
-                                 (arklite.h), roadmap step 1 B */
+                                 (arklite.h), roadmap step 1 B; 36: the host's map list for the F1 screen's Call Vote
+                                 page (PKT_VMAPS, "Map list for votes") */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -295,7 +296,7 @@ __declspec(dllimport) u32  WINAPI GetCurrentThreadId(void);
 enum { PKT_HELLO = 1, PKT_START, PKT_INPUT, PKT_BYE, PKT_LOBBY, PKT_NAME,
        PKT_MAP_LIST_REQ, PKT_MAP_LIST, PKT_MAP_REQ, PKT_MAP_DATA, PKT_INFO_REQ, PKT_INFO,
        PKT_CHAT, PKT_CHAT_ACK, PKT_END, PKT_NAMES, PKT_HIST_REQ, PKT_HIST, PKT_COOKIE,
-       PKT_L0_REQ, PKT_L0_DATA, PKT_VOTE, PKT_STATUS };
+       PKT_L0_REQ, PKT_L0_DATA, PKT_VOTE, PKT_STATUS, PKT_VMAPS_REQ, PKT_VMAPS };
 
 #define NPL             NET_SLOTS
 #define PLS             NET_PLAYER_SLOTS   /* the players' places 0..PLS-1; PLS..NPL-1: spectators' (see "Spectators") */
@@ -493,6 +494,14 @@ typedef struct { PktHead h; u32 token, sent; char version[16]; } PktInfoOther;  
 #define INFO_VERSION_PROTO 32   /* the first protocol whose answers carry the version */
 #define INFO_SHORT ((u32)(u32)&((PktInfo *)0)->rules)   /* protocol 25's answer before Contents and Players */
 #define INFO_CONTENTS ((u32)(u32)&((PktInfo *)0)->admin)   /* ...and before Status */
+
+/* The host's multiplayer maps for the F1 screen's Call Vote page (protocol 36, see "Map list for votes"): a
+ * joiner asks for them from first on, the host answers with up to VMAPS_PAGE of them */
+#define VMAPS_PAGE      8
+#define VMAPS_LOOKING   0xffffffffu  /* total: the host is still looking for its maps */
+typedef struct { PktHead h; u32 first, serial; } PktVMapsReq;
+typedef struct { PktHead h; u32 serial, total, first, count; NetMapEntry e[VMAPS_PAGE]; } PktVMaps;
+_Static_assert(sizeof(PktVMaps) <= 1400, "a page of the map list goes in one UDP packet");
 
 /* Joining a session in progress: the session's inputs from its first tick. The joiner asks for
  * ticks from..from+count-1; the host answers with as many PKT_HIST as they take (up to what it has).
@@ -813,6 +822,10 @@ static u32 g_fixing_since, g_fixing_last;   /* host: refusals the joiner may fix
 /* The match's limits: the host's from Arklite.ini [host] (the Host dialog), the joiner's from LOBBY */
 static u32 g_time_limit = 10;          /* minutes, 0: none */
 static int g_score_limit = 20;         /* 0: none */
+static int g_next_time = -1;           /* host: the next match's (limits_next), -1: no change */
+static int g_next_score, g_next_score_on;
+static u32 g_next_rules;                /* host: the mutators the F1 screen's Admin page set for the next session ("The admin's settings") */
+static int g_next_rules_on;
 /* The Host dialog's character checkboxes (NET_CHARS_*): every PC applies the host's, from LOBBY,
  * before any level of a session loads, so a choice of a character left out is the map's class on
  * every PC alike (players.c, char_menu_class_allowed) */
@@ -862,6 +875,12 @@ static char g_next_folder[64];         /* the next level load mounts this Custom
 static u32 g_change_players, g_change_until;
 static int vote_frame(u32 now);
 static void vote_received(const u8 *buf, u32 n);
+static void vmaps_serve(int l, const PktVMapsReq *q);
+static void vmaps_received(const PktVMaps *p);
+static void vmaps_reset(void);
+static void ginfo_received(const u8 *buf, u32 n);
+static int info_parse(const u8 *buf, u32 n, const SOCKADDR_IN *from, NetServerInfo *out);
+static void rules_take(void);
 static void vote_message(int l, const char *text);
 static void vote_keys(void);
 static void vote_reset(void);
@@ -6022,11 +6041,68 @@ static void info_counts(u32 *players, u32 *max, u32 *spect)
 	*spect = spectators_here();   /* the spectators' places (the Join page's Spectate checks them against NET_WATCHERS_MAX) */
 }
 
+/* host: this game's info, as PKT_INFO answers it (the token and time left to the asker) */
+static void info_fill(PktInfo *p)
+{
+	const char *folder = custom_game_level_folder(g_level), *map = custom_game_level_name(g_level);
+	memset(p, 0, sizeof *p);
+	head(&p->h, PKT_INFO);
+	helper_version(p->version, sizeof p->version);
+	p->level = g_level;
+	info_counts(&p->players, &p->max_players, &p->spectators);
+	p->max_spectators = NET_WATCHERS_MAX;
+	p->in_match = g_state != S_LOBBY && !g_warm;
+	p->server_id = g_server_id;
+	str_cpy(p->name, sizeof p->name, g_server_name);
+	if (folder) str_cpy(p->folder, sizeof p->folder, folder);
+	if (map) str_cpy(p->map, sizeof p->map, map);
+	else fmt(p->map, "Level %d", g_level);
+	{
+		u32 b;
+		int r = net_join_level0_bytes(&b);   /* measured once, on a thread (the Host page's line) */
+		p->l0_bytes = r > 0 ? b : r == 0 ? NET_INFO_MEASURING : NET_INFO_UNKNOWN;
+	}
+	p->l0[0] = g_files[2];
+	p->l0[1] = g_files[3];
+	p->map_ok = 1;
+	if (folder) {
+		p->map_ok = map_can_serve() != 0;
+		p->map_hash = g_map_hash;
+		for (u32 i = 0; i < g_nserve; i++) p->map_bytes = p->map_bytes + g_serve[i].size < p->map_bytes ? 0xffffffffu : p->map_bytes + g_serve[i].size;
+	}
+	p->nmods = ui_installed_mods(p->mods, NET_INFO_MODS);
+	p->rules = g_char_rules;
+	{
+		u32 mine = g_dedicated ? ~1u : ~0u, present = g_state == S_IDLE ? !g_dedicated : present_mask() & mine;
+		int playing = g_state != S_IDLE && g_state != S_LOBBY;
+		for (int l = 0; l < NPL && p->nnames < NPL; l++) {
+			int watching = spect_place(l);
+			if (watching ? !g_link[l].used : !(present >> l & 1)) continue;
+			str_cpy(p->names[p->nnames], MP_NAME_MAX, mp_name(l));
+			if (watching) p->watching |= 1u << p->nnames;
+			p->scores[p->nnames] = playing && !watching ? players_score(l) : 0;
+			p->pings[p->nnames] = l && g_link[l].used ? g_link[l].ping : -1;
+			p->nnames++;
+		}
+		/* Status */
+		str_cpy(p->admin, sizeof p->admin, mp_name_local());
+		p->type = NET_TYPE_DEATHMATCH;
+		p->uptime_s = (GetTickCount() - g_host_since) / 1000;
+		p->score_limit = g_score_limit;
+		p->time_limit = g_time_limit;
+		p->time_left_s = -1;
+		if (playing && !g_warm && g_time_limit) {
+			int t = players_time_left();   /* ticks, 60 a second */
+			if (t >= 0) p->time_left_s = (t + 59) / 60;
+		}
+		p->dedicated = g_dedicated != 0;
+	}
+}
+
 static void answer_info(const u8 *buf, u32 n, const SOCKADDR_IN *to)
 {
 	const PktInfoReq *q = (const PktInfoReq *)buf;
 	PktInfo p;
-	const char *folder = custom_game_level_folder(g_level), *map = custom_game_level_name(g_level);
 
 	if (q->h.proto < 19) {   /* an Arklite before 0.4's (8-byte head): its token and time back, as short */
 		u32 r[5];
@@ -6047,60 +6123,9 @@ static void answer_info(const u8 *buf, u32 n, const SOCKADDR_IN *to)
 		sendto(g_sock, &a, n < sizeof a ? n : sizeof a, 0, to, sizeof *to);
 		return;
 	}
-	memset(&p, 0, sizeof p);
-	head(&p.h, PKT_INFO);
+	info_fill(&p);
 	p.token = q->token;
 	p.sent = q->sent;
-	helper_version(p.version, sizeof p.version);
-	p.level = g_level;
-	info_counts(&p.players, &p.max_players, &p.spectators);
-	p.max_spectators = NET_WATCHERS_MAX;
-	p.in_match = g_state != S_LOBBY && !g_warm;
-	p.server_id = g_server_id;
-	str_cpy(p.name, sizeof p.name, g_server_name);
-	if (folder) str_cpy(p.folder, sizeof p.folder, folder);
-	if (map) str_cpy(p.map, sizeof p.map, map);
-	else fmt(p.map, "Level %d", g_level);
-	{
-		u32 b;
-		int r = net_join_level0_bytes(&b);   /* measured once, on a thread (the Host page's line) */
-		p.l0_bytes = r > 0 ? b : r == 0 ? NET_INFO_MEASURING : NET_INFO_UNKNOWN;
-	}
-	p.l0[0] = g_files[2];
-	p.l0[1] = g_files[3];
-	p.map_ok = 1;
-	if (folder) {
-		p.map_ok = map_can_serve() != 0;
-		p.map_hash = g_map_hash;
-		for (u32 i = 0; i < g_nserve; i++) p.map_bytes = p.map_bytes + g_serve[i].size < p.map_bytes ? 0xffffffffu : p.map_bytes + g_serve[i].size;
-	}
-	p.nmods = ui_installed_mods(p.mods, NET_INFO_MODS);
-	p.rules = g_char_rules;
-	{
-		u32 mine = g_dedicated ? ~1u : ~0u, present = g_state == S_IDLE ? !g_dedicated : present_mask() & mine;
-		int playing = g_state != S_IDLE && g_state != S_LOBBY;
-		for (int l = 0; l < NPL && p.nnames < NPL; l++) {
-			int watching = spect_place(l);
-			if (watching ? !g_link[l].used : !(present >> l & 1)) continue;
-			str_cpy(p.names[p.nnames], MP_NAME_MAX, mp_name(l));
-			if (watching) p.watching |= 1u << p.nnames;
-			p.scores[p.nnames] = playing && !watching ? players_score(l) : 0;
-			p.pings[p.nnames] = l && g_link[l].used ? g_link[l].ping : -1;
-			p.nnames++;
-		}
-		/* Status */
-		str_cpy(p.admin, sizeof p.admin, mp_name_local());
-		p.type = NET_TYPE_DEATHMATCH;
-		p.uptime_s = (GetTickCount() - g_host_since) / 1000;
-		p.score_limit = g_score_limit;
-		p.time_limit = g_time_limit;
-		p.time_left_s = -1;
-		if (playing && !g_warm && g_time_limit) {
-			int t = players_time_left();   /* ticks, 60 a second */
-			if (t >= 0) p.time_left_s = (t + 59) / 60;
-		}
-		p.dedicated = g_dedicated != 0;
-	}
 	/* no longer than the question (see "Strangers"): a build of 25 before Contents or Status asks the short way */
 	send_addr(&p, n >= sizeof p ? sizeof p : n >= INFO_CONTENTS ? INFO_CONTENTS : INFO_SHORT, to);
 }
@@ -6641,6 +6666,10 @@ static int switch_place(int l, int watch, const SOCKADDR_IN *from)
 	log_msg("net: %s moves from place %d to place %d (%s)", name, l + 1, n + 1, watch ? "a spectator's" : "a player's");
 	if (session && gone(l)) {   /* a player's place: a leaver's until the next reload or someone new (free_place) */
 		memset(&g_link[l].addr, 0, sizeof g_link[l].addr);   /* (its PC is at n now: link_of must find that) */
+		/* no name: its PC is listed at n, so F1 shows no "(left)" row for it (each /spectate and /join
+		 * left one more of the same player, 2026-12-01: mp_board.c listed) */
+		g_link[l].name[0] = 0;
+		mp_name_set(l, "");
 		g_link[l].waiting = g_link[l].rejoin = g_link[l].joining = 0;
 	} else if (session) {
 		memset(&g_link[l], 0, sizeof g_link[l]);   /* a spectator's place: free */
@@ -7194,6 +7223,12 @@ static void receive(void)
 			joiner_start((const PktStart *)buf);
 		} else if (h->type == PKT_VOTE && g_mode == NET_JOIN && (u32)n >= sizeof(PktVote)) {
 			vote_received(buf, (u32)n);
+		} else if (h->type == PKT_VMAPS_REQ && g_mode == NET_HOST && (u32)n >= sizeof(PktVMapsReq)) {
+			vmaps_serve(l, (const PktVMapsReq *)buf);
+		} else if (h->type == PKT_VMAPS && g_mode == NET_JOIN && (u32)n >= sizeof(PktVMaps)) {
+			vmaps_received((const PktVMaps *)buf);
+		} else if (h->type == PKT_INFO && g_mode == NET_JOIN) {   /* the F1 screen's Server Info ("Server info in a game") */
+			ginfo_received(buf, (u32)n);
 		} else if (h->type == PKT_END && (u32)n >= sizeof(PktEnd)) {
 			end_received(l, (const PktEnd *)buf);
 		} else if (h->type == PKT_INPUT && (g_state == S_RUN || g_state == S_OVER)) {
@@ -8189,6 +8224,37 @@ static int f3_pressed(void)
 	return pressed && !live_menu_open() && !chat_blocking();
 }
 
+/* ---- Limits for the next match ----
+ * host: the score and time limits a vote (or the dedicated server's console) sets. A match's limits
+ * are game state, and a PC that joins it late replays it from its start with the limits it last
+ * heard (LOBBY), so they never change while a match is on or loading: they wait in g_next_* for
+ * start_match, whose "go" carries them to every PC. In the lobby or a warm-up (no limits) they
+ * take at once, so the F1 screens show them. */
+static int limits_take(void)
+{
+	int changed = 0;
+	if (g_next_time >= 0) changed |= g_time_limit != (u32)g_next_time, g_time_limit = (u32)g_next_time, g_next_time = -1;
+	if (g_next_score_on) changed |= g_score_limit != g_next_score, g_score_limit = g_next_score, g_next_score_on = 0;
+	if (changed) log_msg("net: limits now %u min, %d points", g_time_limit, g_score_limit);
+	return changed;
+}
+
+static void limits_next(int minutes, int score, int have_minutes, int have_score)
+{
+	if (have_minutes) g_next_time = minutes;
+	if (have_score) g_next_score = score, g_next_score_on = 1;
+	if (g_match_pending || !(g_state == S_IDLE || g_state == S_LOBBY || (g_warm && g_state == S_RUN))) {
+		log_msg("net: limits from the next match: %d min, %d points", g_next_time >= 0 ? g_next_time : (int)g_time_limit,
+		        g_next_score_on ? g_next_score : g_score_limit);
+		return;
+	}
+	if (limits_take() && g_mode == NET_HOST && g_state != S_IDLE) send_lobby_all(0);   /* the joiners' screens say them */
+}
+
+/* The limits the next match will have: the waiting ones, else the current */
+static int next_time_limit(void) { return g_next_time >= 0 ? g_next_time : (int)g_time_limit; }
+static int next_score_limit(void) { return g_next_score_on ? g_next_score : g_score_limit; }
+
 /* Reload the level for the match: every PC does it, the host when its countdown ends, the
  * joiners when "go" arrives. The next frame begins a synced session (S_WAIT, then the START
  * handshake). The level loads with as many players as the match has (players_set_count), and
@@ -8205,6 +8271,8 @@ static void start_match(void)
 		lockstep_get_seeds(&g_match_seed, &g_match_local_seed);
 		g_match_seed ^= GetTickCount() * 0x9e3779b1u;   /* the spawn points too: new each match */
 		g_go_session = g_go_session ? g_go_session + 1 : (GetTickCount() | 1);
+		limits_take();   /* (a vote's, before "go" carries them) */
+		rules_take();    /* (the Admin page's mutators, the same way) */
 		for (int i = 0; i < 3; i++) send_lobby_all(1);   /* and again for each HELLO that still says lobby */
 	}
 	log_msg("net: the %s starts: reloading level %d for %d players, this PC's is player %d (RNG %08x/%08x)",
@@ -8686,7 +8754,7 @@ int net_ping_entries(char out[][NET_PING_ENTRY], int max)
 	int n = 0;
 	for (int q = 0; q < (int)g_nplayers && q < NPL && n < max; q++) {
 		int ms;
-		if (q == g_slot || !remote(q)) continue;
+		if (q == g_slot || !remote(q) || gone(q)) continue;   /* (a gone place has no PC: its last ping is old) */
 		ms = g_mode == NET_HOST ? (g_link[q].used ? g_link[q].ping : -1) : q == 0 ? g_link[0].ping : g_peer_ping[q];
 		if (ms < 0) fmt(out[n++], "%s -", mp_name(q));
 		else fmt(out[n++], "%s %d ms", mp_name(q), ms);
@@ -9626,6 +9694,13 @@ int net_watching(void) { return !me_watching() ? -1 : flying() ? -2 : g_watch; }
 #define FLY_FRICTION            5.0f
 #define FLY_RADIUS              3.0f       /* the camera's sphere against the level */
 #define FLY_LOOK                (1.0f / 128.0f)   /* radians a mouse unit (see fly_frame) */
+/* the look's smoothing (fly_frame): a 1€ filter (Casiez, Roussel, Vogel 2012), its cutoff
+ * FLY_LOOK_HZ when the mouse barely moves, FLY_LOOK_BETA Hz more for each radian/s it turns, that
+ * speed itself smoothed at FLY_LOOK_SPEED_HZ */
+#define FLY_LOOK_HZ             3.0f
+#define FLY_LOOK_BETA           4.0f
+#define FLY_LOOK_SPEED_HZ       5.0f
+#define FLY_PI                  3.14159265f
 #define FLY_SKIP                0x48800    /* quad flags a character's collision skips (call at 0x4ebddf) */
 #define FLY_BUMPS               4
 #define GS_COLLISION(gs)        (*(u8 **)(*(u8 **)((gs) + 0x150) + 0x40))
@@ -9644,6 +9719,8 @@ __declspec(dllimport) int WINAPI QueryPerformanceCounter(u64 *);
 __declspec(dllimport) int WINAPI QueryPerformanceFrequency(u64 *);
 
 static float g_fly_yaw, g_fly_pitch, g_fly_dx, g_fly_dy, g_fly_vel[3];
+static float g_fly_to_yaw, g_fly_to_pitch;   /* where the mouse has turned to (the view glides there) */
+static float g_fly_turn;                     /* how fast it turns, radians/s (smoothed) */
 static u64 g_fly_buttons, g_fly_last, g_fly_freq;
 static int g_fly_on;          /* the camera is ours (manual mode) */
 
@@ -9765,6 +9842,9 @@ static void fly_frame(u8 *cam)
 		v = CAM_VIEW(cam);
 		g_fly_yaw = fatan2(v[0], v[2]);
 		g_fly_pitch = fatan2(v[1], fsqrt(v[0] * v[0] + v[2] * v[2]));
+		g_fly_to_yaw = g_fly_yaw;
+		g_fly_to_pitch = g_fly_pitch;
+		g_fly_turn = 0;
 		ONrCamera_EnterManual();
 		g_fly_on = 1;
 		g_fly_last = now;
@@ -9777,23 +9857,35 @@ static void fly_frame(u8 *cam)
 	if (dt > 0.1f) dt = 0.1f;
 	if (dt < 0) dt = 0;
 
-	/* look: the mouse comes once a tick (60 Hz), so each tick's movement is spread over the
-	 * following 1/60 s instead of jumping on the frames that get it; 1/60 radian a unit, as Oni's
-	 * manual camera (signs checked in game: the record's up/down is positive for the mouse going
-	 * up; Invert Look already applied by take_record). 1/128 radian a unit: aiming a pistol
-	 * (Oni.exe 0x4f7be1: mouse * 1/64 (0x52b3b4) * the weapon's MouseSensitivity * 0.5, w1_tap's 1;
-	 * other guns are slower, bare hands 1/64); it was 1/60, too fast to watch with (user, 2026-11-12) */
-	take = dt * 60.0f;
-	if (take > 1) take = 1;
-	if (ok) {
-		g_fly_yaw -= g_fly_dx * take * FLY_LOOK;
-		g_fly_pitch += g_fly_dy * take * FLY_LOOK;
-		if (g_fly_pitch > 1.55f) g_fly_pitch = 1.55f;
-		if (g_fly_pitch < -1.55f) g_fly_pitch = -1.55f;
-		g_fly_dx -= g_fly_dx * take;
-		g_fly_dy -= g_fly_dy * take;
-	} else {
+	/* look (signs checked in game: the record's up/down is positive for the mouse going up; Invert
+	 * Look already applied by take_record). 1/128 radian a unit: aiming a pistol (Oni.exe 0x4f7be1:
+	 * mouse * 1/64 (0x52b3b4) * the weapon's MouseSensitivity * 0.5, w1_tap's 1; other guns are
+	 * slower, bare hands 1/64); it was 1/60, too fast to watch with (user, 2026-11-12).
+	 * The mouse comes in whole counts (Oni: a count is 1/4 unit, 0x403414; Wine hands over whole
+	 * pixels), so a count is 0.11 degree at sensitivity 1, 3-4 pixels on a 1440 px high screen.
+	 * Each count used to be spread over 1/60 s: a slow look went in visible steps (user,
+	 * 2026-12-01). Now the view glides to where the mouse has turned to, slowly while the mouse
+	 * turns slowly (a count over about 1/20 s, so the steps run into each other) and quickly while
+	 * it turns fast (about 1/150 s at 5 radians/s), so a quick turn doesn't drag behind. */
+	{
+		float dyaw = ok ? -g_fly_dx * FLY_LOOK : 0, dpitch = ok ? g_fly_dy * FLY_LOOK : 0;
 		g_fly_dx = g_fly_dy = 0;
+		g_fly_to_yaw += dyaw;
+		g_fly_to_pitch += dpitch;
+		if (g_fly_to_pitch > 1.55f) g_fly_to_pitch = 1.55f;
+		if (g_fly_to_pitch < -1.55f) g_fly_to_pitch = -1.55f;
+		if (dt > 0) {
+			float speed = fsqrt(dyaw * dyaw + dpitch * dpitch) / dt, hz;
+			take = dt / (dt + 1.0f / (2 * FLY_PI * FLY_LOOK_SPEED_HZ));
+			g_fly_turn += (speed - g_fly_turn) * take;
+			hz = FLY_LOOK_HZ + FLY_LOOK_BETA * g_fly_turn;
+			take = dt / (dt + 1.0f / (2 * FLY_PI * hz));
+			g_fly_yaw += (g_fly_to_yaw - g_fly_yaw) * take;
+			g_fly_pitch += (g_fly_to_pitch - g_fly_pitch) * take;
+		}
+		/* (both turned back by a whole turn together: the angles stay small, and precise) */
+		if (g_fly_to_yaw > FLY_PI) g_fly_to_yaw -= 2 * FLY_PI, g_fly_yaw -= 2 * FLY_PI;
+		if (g_fly_to_yaw < -FLY_PI) g_fly_to_yaw += 2 * FLY_PI, g_fly_yaw += 2 * FLY_PI;
 	}
 	fly_view(cam);
 	v = CAM_VIEW(cam);
@@ -10202,7 +10294,7 @@ int net_server_players(NetPlayerRow *rows, int max)
 		u16 port = g_link[l].addr.port;
 		u32 real = helper_relay_peer(g_link[l].addr.addr, g_link[l].addr.port, &port);   /* a relayed player: its own */
 		const u8 *ip = (const u8 *)(real ? &real : &g_link[l].addr.addr);
-		if (!g_link[l].used) continue;
+		if (!g_link[l].used || (gone(l) && !g_link[l].name[0])) continue;   /* (a place its PC moved from: switch_place) */
 		memset(r, 0, sizeof *r);
 		r->used = 1;
 		r->slot = l;
@@ -10410,16 +10502,14 @@ void net_server_set_limits(int minutes, int score, int have_minutes, int have_sc
 {
 	char v[16];
 	if (have_minutes) {
-		g_time_limit = (u32)minutes;
 		fmt(v, "%d", minutes);
 		WritePrivateProfileStringA("host", "time_limit", v, ini_path());
 	}
 	if (have_score) {
-		g_score_limit = score;
 		fmt(v, "%d", score);
 		WritePrivateProfileStringA("host", "score_limit", v, ini_path());
 	}
-	if (g_mode == NET_HOST && g_state != S_IDLE) send_lobby_all(0);   /* the joiners' screens say them */
+	limits_next(minutes, score, have_minutes, have_score);   /* (from the next match: "Limits for the next match") */
 }
 
 void net_server_set_name(const char *name)
@@ -10445,7 +10535,9 @@ void net_server_quit(void)
 }
 
 /* ---- Votes (protocol 23) ------------------------------------------------------------------ *
- * /callvote map <name>, /callvote kick <player> [reason] and /callvote restart (chat.c), answered with Y / N, /yes / /no or
+ * /callvote map <name>, /callvote kick <player> [reason], /callvote restart, resync, and scorelimit <points> and
+ * timelimit <minutes> (2026-12-01: from the next match, "Limits for the next match"; the host's Arklite.ini
+ * keeps its own) (chat.c), answered with Y / N, /vote yes / no or
  * the F1 Scoreboard's buttons (mp_board.c). The host runs every vote: a joiner's call and answers
  * reach it as chat messages to CHAT_VOTE (the chat resends them until they're acknowledged, so
  * each arrives once, in order); a call it refuses gets a server line back, to that player alone.
@@ -10518,6 +10610,7 @@ static void vote_reset(void)
 	g_vn_id = g_vn_state = g_vn_result_at = 0;
 	g_next_folder[0] = 0;
 	g_change_until = 0;
+	vmaps_reset();
 }
 
 u32 net_player_id(int slot)
@@ -10555,11 +10648,37 @@ static void vote_count(u32 *yes, u32 *no, u32 *voters)
 	}
 }
 
+/* A limit vote's number (its subject) */
+static int vote_number(const char *s)
+{
+	int v = 0, neg = *s == '-';
+	for (s += neg; *s >= '0' && *s <= '9'; s++) v = v * 10 + (*s - '0');
+	return neg ? -v : v;
+}
+
+/* /callvote scorelimit and timelimit's number: lo..hi, nothing after it but spaces; 0: not one */
+static int vote_parse_number(const char *s, int lo, int hi, int *v)
+{
+	int n = 0, neg = *s == '-';
+	if (neg) s++;
+	if (*s < '0' || *s > '9') return 0;
+	*v = 0;
+	while (*s >= '0' && *s <= '9' && n++ < 4) *v = *v * 10 + (*s++ - '0');
+	if (neg) *v = -*v;
+	while (*s == ' ') s++;
+	return !*s && *v >= lo && *v <= hi;
+}
+
 /* "change the map to X" / "kick X (reason)" / "restart from a warm-up" (the scoreboard and the HUD too) */
 static void vote_what(char *out, u32 size, u32 kind, const char *subject, const char *reason)
 {
 	char t[200];
-	if (kind == NET_VOTE_MAP) fmt(t, "change the map to %s", subject);
+	int v = vote_number(subject);
+	if (kind == NET_VOTE_SCORE && !v) str_cpy(t, sizeof t, "remove the score limit, from the next match");
+	else if (kind == NET_VOTE_SCORE) fmt(t, v < 0 ? "set the score limit to %d (by suicides), from the next match" : "set the score limit to %d, from the next match", v);
+	else if (kind == NET_VOTE_TIME && !v) str_cpy(t, sizeof t, "remove the time limit, from the next match");
+	else if (kind == NET_VOTE_TIME) fmt(t, v == 1 ? "set the time limit to %d minute, from the next match" : "set the time limit to %d minutes, from the next match", v);
+	else if (kind == NET_VOTE_MAP) fmt(t, "change the map to %s", subject);
 	else if (kind == NET_VOTE_RESTART) str_cpy(t, sizeof t, "restart from a warm-up (everyone reloads, in sync)");
 	else if (kind == NET_VOTE_RESYNC) str_cpy(t, sizeof t, "resync (everyone goes back to the last checkpoint in sync)");
 	else if (reason[0]) fmt(t, "kick %s (%s)", subject, reason);
@@ -10707,20 +10826,54 @@ static const char *vote_check_kick(int caller, const char *args, int *target, co
 /* host: /callvote restart (and its command): a match or a warm-up running, or a match's end */
 static int restart_possible(void) { return g_mode == NET_HOST && (g_state == S_RUN || g_state == S_OVER || g_state == S_LOST); }
 
-/* On screen (the HUD, the F1 board): short, for a fast game (user, 2026-11-16): "Restart match", "Map: X",
- * "Kick X"; the chat line says it in full (vote_what) */
-void net_vote_what(char *out, u32 size, int kind, const char *subject, const char *reason)
+/* A vote's three rows on every screen, the F1 screen's and the HUD's (user, 2026-12-01): "Vote now:", "Vote passed" or
+ * "Vote failed"; what it's about (open: with what it is now, "Score limit to 7 (now 20)"; passed: what changed); the
+ * count while it's open ("Yes:2 No:0"), "" once it ended */
+void net_vote_rows(const NetVote *v, char *row1, char *row2, char *row3, u32 size)
 {
-	if (kind == NET_VOTE_MAP) fmt(out, "Map: %s", subject);   /* (subject is at most 63 bytes, out 160) */
-	else if (kind == NET_VOTE_RESTART) str_cpy(out, size, "Restart match");
-	else if (kind == NET_VOTE_RESYNC) str_cpy(out, size, "Resync");
-	else fmt(out, "Kick %s", subject);
+	int n = vote_number(v->subject), open = v->state == NET_VOTE_OPEN, passed = v->state == NET_VOTE_PASSED;
+	char was[128], val[48];   /* (was: " (now " and a level.ini name of up to 95 bytes) */
+
+	str_cpy(row1, size, open ? "Vote now:" : passed ? "Vote passed" : "Vote failed");
+	row3[0] = 0;
+	if (open) fmt(row3, "Yes:%d No:%d", v->yes, v->no);
+	was[0] = 0;
+	if (v->kind == NET_VOTE_SCORE || v->kind == NET_VOTE_TIME) {
+		int time = v->kind == NET_VOTE_TIME, now = time ? (int)g_time_limit : g_score_limit;
+		const char *what = time ? "Time limit" : "Score limit";
+		if (!n) str_cpy(val, sizeof val, "none");
+		else fmt(val, time ? "%d min" : "%d", n);
+		if (open) {
+			if (!now) fmt(was, " (now none)");
+			else fmt(was, time ? " (now %d min)" : " (now %d)", now);
+		}
+		if (passed && !n) fmt(row2, "%s removed", what);
+		else if (passed) fmt(row2, "%s changed to %s", what, val);
+		else fmt(row2, "%s to %s%s", what, val, was);
+	} else if (v->kind == NET_VOTE_MAP) {
+		const char *cur = custom_game_level_name(g_level);
+		if (open && cur) fmt(was, " (now %s)", cur);
+		if (passed) fmt(row2, "Map changed to %s", v->subject);
+		else fmt(row2, "Map to %s%s", v->subject, was);
+	} else if (v->kind == NET_VOTE_RESTART) {
+		str_cpy(row2, size, passed ? "Restarting match" : "Restart match");
+	} else if (v->kind == NET_VOTE_RESYNC) {
+		str_cpy(row2, size, passed ? "Resyncing" : "Resync");
+	} else if (passed) {
+		fmt(row2, "%s kicked", v->subject);
+	} else if (v->reason[0]) {
+		fmt(row2, "Kick %s (%s)", v->subject, v->reason);
+	} else {
+		fmt(row2, "Kick %s", v->subject);
+	}
+	row2[size - 1] = 0;
 }
 
-/* host: player p calls a vote ("map <name>" / "kick <player> [reason]" / "restart" / "resync"); 0, or why not */
+/* host: player p calls a vote ("map <name>" / "kick <player> [reason]" / "restart" / "resync" / "scorelimit <points>" /
+ * "timelimit <minutes>"); 0, or why not */
 static const char *vote_call(int p, const char *text)
 {
-	char kind[8], folder[64], name[64], what[160];
+	char kind[16], folder[64], name[64], what[160];
 	const char *args = skip_space(text), *err, *reason = "";
 	u32 n = 0, k;
 	int target = -1;
@@ -10748,8 +10901,23 @@ static const char *vote_call(int p, const char *text)
 		if ((err = rs_refusal())) return err;
 		k = NET_VOTE_RESYNC;
 		name[0] = folder[0] = 0;
+	} else if (str_len(kind) == 10 && str_ieq_n(kind, "scorelimit", 10)) {   /* (the Host dialog's range) */
+		int v;
+		if (!vote_parse_number(args, -NET_SCORE_LIMIT_MAX, NET_SCORE_LIMIT_MAX, &v))
+			return "Usage: /callvote scorelimit <points, -999 to 999; 0: none; below 0: by suicides>";
+		if (v == next_score_limit()) return v ? "That's the score limit already." : "There's no score limit already.";
+		k = NET_VOTE_SCORE;
+		fmt(name, "%d", v);
+		folder[0] = 0;
+	} else if (str_len(kind) == 9 && str_ieq_n(kind, "timelimit", 9)) {
+		int v;
+		if (!vote_parse_number(args, 0, NET_TIME_LIMIT_MAX, &v)) return "Usage: /callvote timelimit <minutes, 0 to 999; 0: none>";
+		if (v == next_time_limit()) return v ? "That's the time limit already." : "There's no time limit already.";
+		k = NET_VOTE_TIME;
+		fmt(name, "%d", v);
+		folder[0] = 0;
 	} else {
-		return "Usage: /callvote map <map>, /callvote kick <player> [reason], /callvote restart, or /callvote resync";
+		return "Usage: /callvote map <map>, kick <player> [reason], restart, resync, scorelimit <points> or timelimit <minutes>";
 	}
 	g_vote.id = g_vote.id ? g_vote.id + 1 : (GetTickCount() * 2654435761u ^ g_server_id) | 1;
 	if (!g_vote.id) g_vote.id = 1;
@@ -10856,6 +11024,15 @@ static void vote_act(void)
 		rs_start();
 		return;
 	}
+	if (g_vote.kind == NET_VOTE_SCORE || g_vote.kind == NET_VOTE_TIME) {   /* from the next match */
+		int v = vote_number(g_vote.subject), time = g_vote.kind == NET_VOTE_TIME;
+		g_vote.acted = 1;
+		vote_send_all();
+		log_msg("net: the vote sets the %s limit to %d", time ? "time" : "score", v);
+		if (g_dedicated) server_print(time ? "Time limit: %d minutes, from the next match (voted)." : "Score limit: %d, from the next match (voted).", v);
+		limits_next(v, v, time, !time);
+		return;
+	}
 	g_vote.acted = 1;
 	{
 		int l = link_of(&g_vote.target);
@@ -10947,15 +11124,18 @@ static int vote_frame(u32 now)
 	if (g_vote.state == NET_VOTE_OPEN) {
 		vote_count(&yes, &no, &voters);
 		if ((int)(now - g_vote.ends) >= 0 || yes + no >= voters) {
-			int pass = voters && yes * 2 > voters;
+			int pass = voters && yes * 2 > voters, toss = yes == no && voters > 2;
 			char what[160];
+			/* a tie: a coin, said nowhere; never with 2 players, who need a majority: both (user, 2026-12-01) */
+			if (toss) pass = ((GetTickCount() * 2654435761u) ^ g_vote.id) >> 16 & 1;
 			g_vote.final[0] = yes, g_vote.final[1] = no, g_vote.final[2] = voters;
 			g_vote.state = pass ? NET_VOTE_PASSED : NET_VOTE_FAILED;
 			g_vote.act_at = now + VOTE_ACT_MS;
 			g_vote.shown_to = now + (pass ? VOTE_ACT_MS : 0) + VOTE_SHOW_MS;
 			g_vote.last_send = 0;
 			vote_what(what, sizeof what, g_vote.kind, g_vote.subject, g_vote.reason);
-			log_msg("net: the vote to %s %s: %d yes, %d no, %d players", what, pass ? "passed" : "failed", yes, no, voters);
+			log_msg("net: the vote to %s %s: %d yes, %d no, %d players%s", what, pass ? "passed" : "failed", yes, no, voters,
+			        toss ? " (a tie: the coin said so)" : "");
 			vote_note(g_vote.id, g_vote.state, g_vote.kind, g_vote.caller_name, g_vote.subject, g_vote.reason);
 		}
 	}
@@ -11057,6 +11237,268 @@ const char *net_vote_cast(int yes)
 	chat_queue(0, (u32)g_slot, CHAT_VOTE, t);
 	g_vrx_cast_id = g_vrx.id;
 	g_vrx_cast = yes ? 1 : 2;
+	return 0;
+}
+
+/* ---- Map list for votes (protocol 36) ------------------------------------------------------ *
+ * The F1 screen's Call Vote page lists the host's multiplayer maps (custom_game_mp_maps: the CustomLevels
+ * maps with 2 or more player spawns, looked for on a thread), and a double click calls /callvote map for one.
+ * The host reads its own list. A joiner asks the host for it a page at a time (PKT_VMAPS_REQ: the first one
+ * it lacks, again every VMAPS_ASK_MS until it comes) and the host answers each with up to VMAPS_PAGE of them
+ * (PKT_VMAPS; total VMAPS_LOOKING while it's still looking). Every F1 screen asks for the first page again
+ * (net_vote_maps_refresh): a list whose serial changed is fetched again from the top, else it stays. */
+#define VMAPS_ASK_MS 250
+static NetMapEntry g_vm[NET_VOTE_MAPS_MAX];
+static u32 g_vm_total = VMAPS_LOOKING, g_vm_have, g_vm_serial, g_vm_asked;
+static int g_vm_check;                 /* the F1 screen opened: is the list still the host's? */
+/* joiner: the game's info for the F1 screen's Server Info page (see "Server info in a game") */
+static NetServerInfo g_ginfo;
+static u32 g_ginfo_at, g_ginfo_asked;
+
+static void vmaps_reset(void)
+{
+	g_vm_total = VMAPS_LOOKING;
+	g_vm_have = g_vm_serial = g_vm_asked = 0;
+	g_vm_check = 0;
+	g_ginfo_at = g_ginfo_asked = 0;
+}
+
+/* host: a joiner's question */
+static void vmaps_serve(int l, const PktVMapsReq *q)
+{
+	const NetMapEntry *maps;
+	PktVMaps p;
+	u32 serial;
+	int n = custom_game_mp_maps(&maps, &serial, q->first == 0);   /* (from the top: looked for again when it's old) */
+
+	memset(&p, 0, sizeof p);
+	head(&p.h, PKT_VMAPS);
+	p.serial = serial;
+	p.first = q->first;
+	p.total = n < 0 ? VMAPS_LOOKING : (u32)n;
+	for (u32 i = q->first; n >= 0 && i < (u32)n && p.count < VMAPS_PAGE; i++) p.e[p.count++] = maps[i];
+	send_link(l, &p, sizeof p);
+}
+
+/* joiner: the host's answer */
+static void vmaps_received(const PktVMaps *p)
+{
+	if (p->total == VMAPS_LOOKING) return;   /* (asked again) */
+	if (p->total > NET_VOTE_MAPS_MAX || p->count > VMAPS_PAGE || p->first > p->total || p->count > p->total - p->first) return;
+	if (g_vm_check && p->first == 0) {   /* a new F1 screen: the list again only if it changed */
+		g_vm_check = 0;
+		if (p->serial == g_vm_serial && p->total == g_vm_total && g_vm_have >= g_vm_total) return;
+		g_vm_serial = p->serial;
+		g_vm_total = p->total;
+		g_vm_have = 0;
+	} else if (p->serial != g_vm_serial || p->total != g_vm_total) {   /* another list: from the top */
+		g_vm_serial = p->serial;
+		g_vm_total = p->total;
+		g_vm_have = 0;
+		if (p->first) {
+			g_vm_asked = 0;
+			return;
+		}
+	}
+	if (p->first != g_vm_have) return;
+	for (u32 i = 0; i < p->count && g_vm_have < g_vm_total; i++) {
+		NetMapEntry *e = &g_vm[g_vm_have++];
+		*e = p->e[i];
+		e->folder[sizeof e->folder - 1] = e->name[sizeof e->name - 1] = 0;
+		for (char *c = e->folder; *c; c++)   /* (the folder goes back to the host as it is: /callvote map <folder>) */
+			if ((u8)*c < 0x20) *c = '?';
+		clean_text(e->name, sizeof e->name);
+	}
+	if (g_vm_have >= g_vm_total) log_msg("net: the host's map list for votes: %u maps", g_vm_total);
+	g_vm_asked = 0;   /* the next page at once */
+}
+
+int net_vote_maps(const NetMapEntry **maps)
+{
+	u32 now = GetTickCount(), want;
+	int complete;
+
+	if (g_mode == NET_HOST) {
+		u32 serial;
+		return custom_game_mp_maps(maps, &serial, 0);
+	}
+	*maps = g_vm;
+	if (g_mode != NET_JOIN) return 0;
+	complete = g_vm_total != VMAPS_LOOKING && g_vm_have >= g_vm_total;
+	want = !complete ? g_vm_have : g_vm_check ? 0 : 0xffffffffu;
+	if (want != 0xffffffffu && g_state != S_IDLE && (!g_vm_asked || now - g_vm_asked >= VMAPS_ASK_MS)) {
+		PktVMapsReq q;
+		memset(&q, 0, sizeof q);
+		head(&q.h, PKT_VMAPS_REQ);
+		q.first = want;
+		q.serial = g_vm_serial;
+		send_to_host(&q, sizeof q);
+		g_vm_asked = now | 1;
+	}
+	return complete ? (int)g_vm_total : -1;
+}
+
+void net_vote_maps_refresh(void)
+{
+	const NetMapEntry *maps;
+	u32 serial;
+	if (g_mode == NET_HOST) custom_game_mp_maps(&maps, &serial, 1);
+	else if (g_mode == NET_JOIN) g_vm_check = 1, g_vm_asked = 0;
+}
+
+/* ---- Server info in a game --------------------------------------------------------------------- *
+ * The F1 screen's Server Info page says of the game what the Join page's Status and Contents say of a
+ * server (mp_menu.c). The host makes the answer itself (info_fill). A joiner asks the host on the game's
+ * own socket, every GINFO_ASK_MS while the page is up: PKT_INFO_REQ, padded to the answer's size as the
+ * Join list's question is ("Strangers"), and takes the answer like any packet of the host's. */
+#define GINFO_ASK_MS 1000
+
+static void ginfo_received(const u8 *buf, u32 n)
+{
+	NetServerInfo s;
+	if (!info_parse(buf, n, &g_link[0].addr, &s) || !s.same_version) return;
+	g_ginfo = s;
+	g_ginfo_at = GetTickCount() | 1;
+}
+
+int net_game_info(NetServerInfo *out, u32 *since_ms)
+{
+	u32 now = GetTickCount();
+
+	*since_ms = 0;
+	if (g_mode == NET_HOST) {
+		static PktInfo p;
+		SOCKADDR_IN self;
+		info_fill(&p);
+		memset(&self, 0, sizeof self);
+		return info_parse((const u8 *)&p, sizeof p, &self, out) && out->same_version;
+	}
+	if (g_mode != NET_JOIN) return 0;
+	if (g_state != S_IDLE && (!g_ginfo_asked || now - g_ginfo_asked >= GINFO_ASK_MS)) {
+		union { PktInfoReq q; u8 pad[sizeof(PktInfo)]; } u;   /* as big as the answer (see "Strangers") */
+		memset(&u, 0, sizeof u);
+		head(&u.q.h, PKT_INFO_REQ);
+		u.q.token = 0x4631;   /* ("F1") */
+		u.q.sent = now;
+		send_to_host(&u, sizeof u);
+		g_ginfo_asked = now | 1;
+	}
+	if (!g_ginfo_at) return 0;
+	*out = g_ginfo;
+	*since_ms = now - g_ginfo_at;
+	return 1;
+}
+
+/* ---- The admin's settings ---------------------------------------------------------------------- *
+ * The F1 screen's Admin page (the hosting PC's player only) changes what the Host page set, with the game
+ * going on: the server's name and message of the day at once (the MOTD reaches the players who enter from
+ * then on), Max players at once (the players in stay), the limits from the next match as a vote's do
+ * ("Limits for the next match"), and the mutators. The mutators are game state on every PC (each LOBBY
+ * carries them, and a joiner takes them from every LOBBY it gets), so while a warm-up or a match is on, or
+ * loading, they wait in g_next_rules for the next start_match, whose "go" carries them to every PC: a
+ * restart (Restart, the Admin page's or a voted one) or the next match. In the lobby they take at once.
+ * Each is saved in Arklite.ini [host] as the Host page saves it; the changes to limits and mutators are said
+ * in the chat. */
+static void rules_take(void)
+{
+	if (!g_next_rules_on) return;
+	g_next_rules_on = 0;
+	set_char_rules(g_next_rules, "the admin's");
+}
+
+static int rules_wait(void) { return g_match_pending || !(g_state == S_IDLE || g_state == S_LOBBY); }
+
+static int same_text(const char *a, const char *b)
+{
+	while (*a && *a == *b) a++, b++;
+	return *a == *b;
+}
+
+int net_admin_get(NetAdmin *a)
+{
+	memset(a, 0, sizeof *a);
+	if (g_mode != NET_HOST || g_dedicated) return 0;
+	str_cpy(a->name, sizeof a->name, g_server_name);
+	str_cpy(a->motd, sizeof a->motd, g_motd);
+	a->max_players = g_max_players;
+	a->time_limit = (u32)next_time_limit();
+	a->score_limit = next_score_limit();
+	a->rules = g_next_rules_on ? g_next_rules : g_char_rules;
+	a->rules_now = g_char_rules;
+	return 1;
+}
+
+const char *net_admin_apply(const NetAdmin *a, int *restart_needed)
+{
+	NetAdmin was;
+	char what[CHAT_MAX];
+
+	*restart_needed = 0;
+	if (!net_admin_get(&was)) return "Only the hosting PC's player can change the server.";
+	if (a->max_players < 2 || a->max_players > NET_PLAYERS_MAX) return "Max players: 2 to 8.";
+	if (a->time_limit > NET_TIME_LIMIT_MAX) return "Time limit: 0 (none) to 999 minutes.";
+	if (a->score_limit < -NET_SCORE_LIMIT_MAX || a->score_limit > NET_SCORE_LIMIT_MAX) return "Score limit: -999 to 999 (0: none).";
+	{
+		char name[NET_SERVER_NAME_MAX];
+		str_cpy(name, sizeof name, skip_space(a->name)[0] ? a->name : "New Oni multiplayer game");   /* (the Host page's way) */
+		if (!same_text(name, g_server_name)) {
+			net_server_set_name(name);
+			log_msg("net: the admin named the server \"%s\"", g_server_name);
+		}
+	}
+	{
+		char motd[NET_MOTD_MAX];
+		str_cpy(motd, sizeof motd, skip_space(a->motd));
+		clean_text(motd, sizeof motd);
+		if (!same_text(motd, g_motd)) {
+			str_cpy(g_motd, sizeof g_motd, motd);
+			ini_text_write("host", "motd", g_motd);
+			log_msg("net: the admin set the message of the day: %s", g_motd[0] ? g_motd : "(none)");
+		}
+	}
+	if (a->max_players != g_max_players) {
+		net_server_set_max_players(a->max_players);
+		log_msg("net: the admin set Max players to %u", g_max_players);
+	}
+	if ((int)a->time_limit != next_time_limit() || a->score_limit != next_score_limit()) {
+		int t = (int)a->time_limit != next_time_limit(), sc = a->score_limit != next_score_limit(), later;
+		net_server_set_limits((int)a->time_limit, a->score_limit, t, sc);
+		later = g_next_time >= 0 || g_next_score_on;
+		if (t && sc) fmt(what, "set the time limit to %u min and the score limit to %d%s", a->time_limit, a->score_limit,
+		                 later ? " (from the next match)" : "");
+		else if (t) fmt(what, "set the time limit to %u min%s", a->time_limit, later ? " (from the next match)" : "");
+		else fmt(what, "set the score limit to %d%s", a->score_limit, later ? " (from the next match)" : "");
+		server_line(mp_name_local(), what);
+	}
+	if ((a->rules & NET_MUTATORS_ALL) != was.rules) {
+		u32 rules = a->rules & NET_MUTATORS_ALL;
+		net_host_char_rules_save(rules);
+		if (rules_wait()) {
+			g_next_rules = rules;
+			g_next_rules_on = rules != g_char_rules;
+			log_msg("net: the admin's mutators %04x wait for the next restart or match", rules);
+		} else {
+			g_next_rules_on = 0;
+			set_char_rules(rules, "the admin's");
+			if (g_state != S_IDLE) send_lobby_all(0);   /* the joiners' F2 menus follow */
+		}
+		server_line(mp_name_local(), g_next_rules_on ? "changed the mutators (from the next restart or match)" : "changed the mutators");
+	}
+	*restart_needed = g_next_rules_on && restart_possible();
+	return 0;
+}
+
+const char *net_admin_restart(void)
+{
+	if (g_mode != NET_HOST || g_dedicated) return "Only the hosting PC's player can restart.";
+	if (!restart_possible()) return "Not now: no match or warm-up is on.";
+	if (g_vote.state == NET_VOTE_OPEN || (g_vote.state == NET_VOTE_PASSED && !g_vote.acted)) {
+		g_vote.state = NET_VOTE_NONE;   /* (as the console's map change does) */
+		log_msg("net: the open vote is called off: the admin restarts");
+	}
+	log_msg("net: the admin restarts the %s: everyone reloads into a warm-up", g_warm ? "warm-up" : "match");
+	server_line(mp_name_local(), "restarted the game from a warm-up");
+	host_go(1);
 	return 0;
 }
 
@@ -11294,6 +11736,20 @@ u32 net_host_char_rules_saved(void)
 	       (GetPrivateProfileIntA("host", "one_character", 0, ini_path()) ? NET_MUT_ONE_CHARACTER : 0);
 }
 
+/* The mutators into Arklite.ini [host], as net_host_char_rules_saved reads them (the Host page, the F1 Admin page) */
+void net_host_char_rules_save(u32 rules)
+{
+	static const struct { const char *key; u32 bit; } keys[] = {
+		{ "mutant_muro", NET_CHARS_MUTANT_MURO }, { "shinatama_hasegawa", NET_CHARS_SHINATAMA },
+		{ "mini_striker", NET_CHARS_MINI_STRIKER }, { "daodan", NET_MUT_DAODAN }, { "no_weapons", NET_MUT_NO_WEAPONS },
+		{ "fast_screamer", NET_MUT_FAST_SCREAMER }, { "fast_plasma", NET_MUT_FAST_PLASMA }, { "bombs", NET_MUT_BOMBS },
+		{ "fast_ball", NET_MUT_FAST_BALL }, { "jamming_guns", NET_MUT_JAMMING }, { "one_moveset", NET_MUT_ONE_MOVESET },
+		{ "short_grabs", NET_MUT_SHORT_GRABS }, { "one_character", NET_MUT_ONE_CHARACTER },
+	};
+	for (u32 i = 0; i < sizeof keys / sizeof *keys; i++)
+		WritePrivateProfileStringA("host", keys[i].key, rules & keys[i].bit ? "1" : "0", ini_path());
+}
+
 void net_menu_host(u32 port, const char *name, u32 max_players, u32 time_limit, int score_limit, u32 char_rules)
 {
 	net_leave();
@@ -11306,6 +11762,7 @@ void net_menu_host(u32 port, const char *name, u32 max_players, u32 time_limit, 
 	g_time_limit = time_limit;
 	g_score_limit = score_limit;
 	set_char_rules(char_rules & NET_MUTATORS_ALL, "the Host dialog's");
+	g_next_rules_on = 0;   /* (an earlier hosting's Admin page) */
 	motd_load();
 	g_server_id = GetTickCount() * 2654435761u ^ (u32)GetCurrentProcessId();
 	g_host_since = GetTickCount();
@@ -11521,6 +11978,91 @@ void net_query_broadcast(u32 token)
 	}
 }
 
+/* A PKT_INFO answer of n bytes from `from` (the Join list's, or a joiner's game socket: "Server info in a game")
+ * read into *out; 0 if it can't be read */
+static int info_parse(const u8 *buf, u32 n, const SOCKADDR_IN *from, NetServerInfo *out)
+{
+	const PktInfo *p = (const PktInfo *)buf;
+	if (n < sizeof p->h || p->h.magic != MAGIC || p->h.type != PKT_INFO) return 0;
+	memset(out, 0, sizeof *out);
+	/* another protocol's reply may not be laid out like ours: only its token and time count
+	 * (before protocol 19 the head was 8 bytes, the token and time right after it) */
+	if (p->h.proto < 19) {
+		if ((u32)n < 16) return 0;
+		out->token = ((const u32 *)buf)[2];
+		out->ping_ms = GetTickCount() - ((const u32 *)buf)[3];
+	} else {
+		if ((u32)n < 2 * 4 + sizeof p->h) return 0;   /* (the head, token and time) */
+		out->token = p->token;
+		/* an Arklite of protocol 19 to 31 answers another protocol's question in 20 bytes, its
+		 * time not echoed (a 0.6.0 host: "your Arklite is newer"; the Join list times it from its question) */
+		out->ping_ms = (u32)n < 3 * 4 + sizeof p->h && p->h.proto < INFO_VERSION_PROTO ? NET_PING_UNKNOWN : GetTickCount() - p->sent;
+	}
+	out->from_addr = from->addr;
+	out->from_port = from->port;
+	out->same_version = p->h.proto == PROTO && (u32)n >= INFO_SHORT;
+	out->proto = p->h.proto;
+	if (p->h.proto >= INFO_VERSION_PROTO && (u32)n >= sizeof(PktInfoOther)) {   /* the host's own word, any protocol */
+		const PktInfoOther *o = (const PktInfoOther *)buf;
+		memcpy(out->version, o->version, sizeof out->version);
+		out->version[sizeof out->version - 1] = 0;
+		for (char *s = out->version; *s; s++)
+			if ((u8)*s < 0x20 || (u8)*s >= 0x7f) *s = '?';
+	}
+	if (out->same_version && !out->version[0]) helper_version(out->version, sizeof out->version);
+	if (out->same_version) {
+		out->level = p->level;
+		out->players = p->players;
+		out->max_players = p->max_players;
+		out->spectators = p->spectators;
+		out->max_spectators = p->max_spectators;
+		out->in_match = p->in_match;
+		out->server_id = p->server_id;
+		memcpy(out->name, p->name, sizeof out->name);
+		memcpy(out->folder, p->folder, sizeof out->folder);
+		memcpy(out->map, p->map, sizeof out->map);
+		out->name[sizeof out->name - 1] = out->folder[sizeof out->folder - 1] = out->map[sizeof out->map - 1] = 0;
+		clean_text(out->name, sizeof out->name);
+		out->has_download = 1;
+		out->l0[0] = p->l0[0];
+		out->l0[1] = p->l0[1];
+		out->l0_bytes = p->l0_bytes;
+		out->map_hash = p->map_hash;
+		out->map_bytes = p->map_bytes;
+		out->map_ok = p->map_ok;
+		out->nmods = p->nmods;
+		memcpy(out->mods, p->mods, sizeof out->mods);
+		if ((u32)n >= INFO_CONTENTS) {   /* (a build of 25 from before Contents: none) */
+			out->has_contents = 1;
+			out->rules = p->rules;
+			out->nnames = p->nnames < NPL ? p->nnames : NPL;
+			out->watching = p->watching;
+			for (u32 i = 0; i < out->nnames; i++) {
+				memcpy(out->names[i], p->names[i], sizeof out->names[i]);
+				out->names[i][sizeof out->names[i] - 1] = 0;
+				clean_text(out->names[i], sizeof out->names[i]);
+			}
+		}
+		if ((u32)n >= sizeof *p) {   /* (a build of 25 from before Status: none) */
+			out->has_status = 1;
+			memcpy(out->admin, p->admin, sizeof out->admin);
+			out->admin[sizeof out->admin - 1] = 0;
+			clean_text(out->admin, sizeof out->admin);
+			out->type = p->type;
+			out->uptime_s = p->uptime_s;
+			out->score_limit = p->score_limit;
+			out->time_limit = p->time_limit;
+			out->time_left_s = p->time_left_s;
+			out->dedicated = p->dedicated != 0;
+			for (u32 i = 0; i < out->nnames; i++) {
+				out->scores[i] = p->scores[i];
+				out->pings[i] = p->pings[i];
+			}
+		}
+	}
+	return 1;
+}
+
 int net_query_poll(NetServerInfo *out)
 {
 	static u8 buf[2048];
@@ -11541,82 +12083,7 @@ int net_query_poll(NetServerInfo *out)
 		const PktInfo *p = (const PktInfo *)buf;
 		helper_route_in(g_qsock, &from.addr, &from.port, (u32)n >= sizeof p->h && p->h.magic == MAGIC && p->h.type == PKT_COOKIE);
 		if ((u32)n < sizeof p->h || p->h.magic != MAGIC || p->h.type != PKT_INFO) continue;
-		memset(out, 0, sizeof *out);
-		/* another protocol's reply may not be laid out like ours: only its token and time count
-		 * (before protocol 19 the head was 8 bytes, the token and time right after it) */
-		if (p->h.proto < 19) {
-			if ((u32)n < 16) continue;
-			out->token = ((const u32 *)buf)[2];
-			out->ping_ms = GetTickCount() - ((const u32 *)buf)[3];
-		} else {
-			if ((u32)n < 2 * 4 + sizeof p->h) continue;   /* (the head, token and time) */
-			out->token = p->token;
-			/* an Arklite of protocol 19 to 31 answers another protocol's question in 20 bytes, its
-			 * time not echoed (a 0.6.0 host: "your Arklite is newer"; the Join list times it from its question) */
-			out->ping_ms = (u32)n < 3 * 4 + sizeof p->h && p->h.proto < INFO_VERSION_PROTO ? NET_PING_UNKNOWN : GetTickCount() - p->sent;
-		}
-		out->from_addr = from.addr;
-		out->from_port = from.port;
-		out->same_version = p->h.proto == PROTO && (u32)n >= INFO_SHORT;
-		out->proto = p->h.proto;
-		if (p->h.proto >= INFO_VERSION_PROTO && (u32)n >= sizeof(PktInfoOther)) {   /* the host's own word, any protocol */
-			const PktInfoOther *o = (const PktInfoOther *)buf;
-			memcpy(out->version, o->version, sizeof out->version);
-			out->version[sizeof out->version - 1] = 0;
-			for (char *s = out->version; *s; s++)
-				if ((u8)*s < 0x20 || (u8)*s >= 0x7f) *s = '?';
-		}
-		if (out->same_version && !out->version[0]) helper_version(out->version, sizeof out->version);
-		if (out->same_version) {
-			out->level = p->level;
-			out->players = p->players;
-			out->max_players = p->max_players;
-			out->spectators = p->spectators;
-			out->max_spectators = p->max_spectators;
-			out->in_match = p->in_match;
-			out->server_id = p->server_id;
-			memcpy(out->name, p->name, sizeof out->name);
-			memcpy(out->folder, p->folder, sizeof out->folder);
-			memcpy(out->map, p->map, sizeof out->map);
-			out->name[sizeof out->name - 1] = out->folder[sizeof out->folder - 1] = out->map[sizeof out->map - 1] = 0;
-			clean_text(out->name, sizeof out->name);
-			out->has_download = 1;
-			out->l0[0] = p->l0[0];
-			out->l0[1] = p->l0[1];
-			out->l0_bytes = p->l0_bytes;
-			out->map_hash = p->map_hash;
-			out->map_bytes = p->map_bytes;
-			out->map_ok = p->map_ok;
-			out->nmods = p->nmods;
-			memcpy(out->mods, p->mods, sizeof out->mods);
-			if ((u32)n >= INFO_CONTENTS) {   /* (a build of 25 from before Contents: none) */
-				out->has_contents = 1;
-				out->rules = p->rules;
-				out->nnames = p->nnames < NPL ? p->nnames : NPL;
-				out->watching = p->watching;
-				for (u32 i = 0; i < out->nnames; i++) {
-					memcpy(out->names[i], p->names[i], sizeof out->names[i]);
-					out->names[i][sizeof out->names[i] - 1] = 0;
-					clean_text(out->names[i], sizeof out->names[i]);
-				}
-			}
-			if ((u32)n >= sizeof *p) {   /* (a build of 25 from before Status: none) */
-				out->has_status = 1;
-				memcpy(out->admin, p->admin, sizeof out->admin);
-				out->admin[sizeof out->admin - 1] = 0;
-				clean_text(out->admin, sizeof out->admin);
-				out->type = p->type;
-				out->uptime_s = p->uptime_s;
-				out->score_limit = p->score_limit;
-				out->time_limit = p->time_limit;
-				out->time_left_s = p->time_left_s;
-				out->dedicated = p->dedicated != 0;
-				for (u32 i = 0; i < out->nnames; i++) {
-					out->scores[i] = p->scores[i];
-					out->pings[i] = p->pings[i];
-				}
-			}
-		}
+		if (!info_parse(buf, (u32)n, &from, out)) continue;
 		return 1;
 	}
 }

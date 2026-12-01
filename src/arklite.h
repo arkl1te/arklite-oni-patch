@@ -154,6 +154,12 @@ int  custom_game_folder_dir(const char *folder, char *out, u32 size);   /* its f
  * -1 more than one (name and name2: two of them) */
 int  custom_game_find_map(const char *what, char *folder, u32 fsize, char *name, u32 nsize, char *name2, u32 n2size,
                           int *spawns);
+/* A multiplayer map of the host's (the F1 screen's Call Vote page; net.c sends the list to the joiners) */
+#define NET_VOTE_MAPS_MAX 128
+typedef struct { char folder[64], name[48]; u32 spawns; } NetMapEntry;
+/* The CustomLevels maps with 2+ player spawns, by name, looked for on a thread: the count (-1: the first look
+ * isn't done), *maps the list, *serial new with every change; refresh: look again if the last look is 10 s old */
+int  custom_game_mp_maps(const NetMapEntry **maps, u32 *serial, int refresh);
 
 /* ---- volume.c ----------------------------------------------------------------------------- */
 
@@ -481,6 +487,11 @@ void net_server_set_limits(int minutes, int score, int have_minutes, int have_sc
 void net_server_set_name(const char *name);
 void net_server_set_max_players(u32 n);
 void net_server_quit(void);                             /* goodbye to everyone, then Oni closes */
+void net_host_char_rules_save(u32 rules);               /* the mutators into Arklite.ini [host] (net_host_char_rules_saved reads them) */
+/* The host's multiplayer maps for the Call Vote page (net.c "Map list for votes"): the count, -1 while they're
+ * coming; asked every frame the page shows. refresh: a new F1 screen (the list asked for again) */
+int  net_vote_maps(const NetMapEntry **maps);
+void net_vote_maps_refresh(void);
 /* server.c */
 void server_install(void);                 /* the main loop's draw block (skipped while a dedicated server runs) */
 void server_start(void);                   /* net.c: a dedicated server begins: console, no window, no sound */
@@ -537,6 +548,9 @@ int  net_resolve_poll(u32 *addr, u16 *port);
 void net_query_send(u32 token, u32 addr, u16 port);
 void net_query_broadcast(u32 token);   /* this PC and the local network */
 int  net_query_poll(NetServerInfo *out);   /* 1: a reply came, in *out */
+/* This game's info for the F1 screen's Server Info (net.c "Server info in a game"): 1 known, *since_ms how old
+ * (the host's: 0); a joiner asks the host every second while it's asked every frame */
+int  net_game_info(NetServerInfo *out, u32 *since_ms);
 #define NET_CHAR_IMAGE_SIZE (0x16a0 + 0x2838)   /* a character and its active data */
 int  net_char_image(u32 index, u8 *img);   /* the character's state without drawing's fields; 0 if not in use */
 u32  net_update(u32 count, void *actions, u32 *ticks_run);   /* the game update while it's on */
@@ -583,12 +597,13 @@ enum {
 };
 #define NETBAD_LAST NETBAD_SLOT
 const char *net_kick_note(void);   /* joiner: why the server removed this PC, and for how long ("" none) */
-/* Votes (net.c "Votes"): /callvote map <name>, /callvote kick <player> [reason], /callvote restart; the host runs them. A
+/* Votes (net.c "Votes"): /callvote map <name>, /callvote kick <player> [reason], /callvote restart, resync, scorelimit
+ * <points>, timelimit <minutes>; the host runs them. A
  * vote lasts NET_VOTE_SECONDS; it passes when more than half of the players answered Yes, and its
  * command follows 3 s later. Only players vote, never spectators. */
 #define NET_VOTE_SECONDS 30
 enum { NET_VOTE_NONE, NET_VOTE_OPEN, NET_VOTE_PASSED, NET_VOTE_FAILED };
-enum { NET_VOTE_MAP = 1, NET_VOTE_KICK, NET_VOTE_RESTART, NET_VOTE_RESYNC };
+enum { NET_VOTE_MAP = 1, NET_VOTE_KICK, NET_VOTE_RESTART, NET_VOTE_RESYNC, NET_VOTE_SCORE, NET_VOTE_TIME };
 typedef struct {
 	int state, kind;           /* NET_VOTE_* (NONE: nothing to show) */
 	int yes, no, voters;       /* voters: the players who may vote now */
@@ -596,11 +611,13 @@ typedef struct {
 	int mine;                  /* this PC's player's answer: 0 none, 1 yes, 2 no */
 	int may;                   /* this PC's player may vote */
 	char caller[24];           /* MP_NAME_MAX */
-	char subject[64];          /* the map's name, or the player's */
+	char subject[64];          /* the map's name, the player's, or the new limit (a number) */
 	char reason[64];           /* kick: why ("" none) */
 } NetVote;
-void net_vote_what(char *out, u32 size, int kind, const char *subject, const char *reason);   /* on screen: "Restart match", "Map: X", "Kick X" */
 int  net_vote(NetVote *v);                 /* 1: a vote to show (open, or its result for a moment) */
+/* its three rows (the F1 screen's and the HUD's): "Vote now:" / "Vote passed" / "Vote failed", what it's about, the count
+ * ("" once it ended); size >= 256 (row2 is written unbounded: a map's two names) */
+void net_vote_rows(const NetVote *v, char *row1, char *row2, char *row3, u32 size);
 const char *net_vote_call(const char *args);   /* "map <name>" / "kick <player> [reason]": 0 asked, else why not */
 const char *net_vote_cast(int yes);        /* 0: answered, else why not */
 u32  net_player_id(int slot);              /* the player's number (/players): by internet address, from 1; 0 none */
@@ -760,6 +777,26 @@ int  ui_parse_thousandths(const char *s, int *out);   /* "1.25" -> 1250; 0 if it
  * each key that changes it sends Command id | EFcNotify_Changed << 16, Enter puts it in range */
 WMtWindow *ui_field_integer(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *font, u32 id, int x, int y, int w,
                             u32 max, const char *text, int lo, int hi);
+/* A text field (at most max characters), and any field's text or whole number (0: not a number) */
+WMtWindow *ui_field_text(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *font, u32 id, int x, int y, int w, u32 max,
+                         const char *text);
+void ui_field_get_text(WMtWindow *e, char *buf, u32 size);
+int  ui_field_get_number(WMtWindow *e, int *out);
+/* A box of the small buttons' art, w x h (both 6 + 4n), its title in Tahoma plain (the Join page's Refresh); the
+ * dialog's small and box buttons forgotten when it closes */
+WMtWindow *ui_box_button(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *src, const char *text, u32 id, int x, int y, int w, int h);
+void ui_small_buttons_end(void);
+/* Over a live dialog in a game (the F1 screen), tracked by live_menu.c: the OK/Cancel question (1 OK, 0 Cancel,
+ * -1 not shown) and the Host page's Mutators popup over *rules (1: OK, *rules changed) */
+int  mp_menu_confirm_live(const char *title, const char *text, const char *ok, const char *cancel);
+int  mp_menu_mutators(u32 *rules);
+int  mp_menu_mutators_count(u32 rules);
+/* The F1 screen's Server Info: a list of the Join page's Status and Contents rows (one at a time), its rows
+ * (made every frame; fresh: back to the top), its owner-drawn row (msg 0x36), and its end when the dialog closes */
+WMtWindow *ui_info_list(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *font, u32 id, int x, int y, int w, int h);
+void ui_info_rows(const NetServerInfo *s, u32 since_ms, int fresh);
+int  ui_info_draw_row(u32 p2);
+void ui_info_list_end(void);
 
 /* ---- mp_board.c -------------------------------------------------------------------------- */
 
@@ -804,6 +841,7 @@ const char *mp_name(int who);  /* 0: Konoko (the host), 1..: the other players *
 const char *mp_name_local(void);          /* this PC's player's */
 u32  mp_name_serial(void);                /* changes with this PC's name */
 void mp_name_set(int who, const char *name);   /* net.c: another PC's player's ("" unknown) */
+int  mp_name_known(int who);                    /* another PC's player has a name (not "Player N") */
 int  mp_name_change(const char *name);    /* this PC's player's new name: saved and announced; 0 unchanged */
 void net_name_changed(const char *before, const char *after);   /* net.c: "Before is now known as After" */
 int  mp_name_editing(void);               /* typed in the F2 menu */
@@ -832,6 +870,16 @@ int  smooth_read_rgba(u8 *texture, u8 *rgba, int max_texels, int *w, int *h);   
 
 /* Chat in network games: Enter opens it, Enter sends, Esc closes (see chat.c) */
 #define CHAT_MAX 128                  /* characters + 1 */
+/* The F1 screen (mp_board.c), net.c "The admin's settings": the hosting PC's player changes the server */
+typedef struct {
+	char name[NET_SERVER_NAME_MAX], motd[NET_MOTD_MAX];
+	u32 max_players, time_limit;   /* the limits: the next match's */
+	int score_limit;
+	u32 rules, rules_now;          /* the mutators: the next session's, and the session's now */
+} NetAdmin;
+int  net_admin_get(NetAdmin *a);                        /* 0: this PC doesn't host (or it's a dedicated server) */
+const char *net_admin_apply(const NetAdmin *a, int *restart_needed);   /* 0 done (else why not); restart_needed: mutators wait for a restart */
+const char *net_admin_restart(void);                    /* everyone reloads into a warm-up; 0 done, else why not */
 void mp_sound(const char *impulse);   /* a level 0 impulse by name, no position; outside a tick */
 void chat_install(void);              /* Arklite.ini [chat] */
 void menu_wheel_install(void);        /* menu_wheel.c: the mouse wheel in Oni's menus */
@@ -866,6 +914,7 @@ typedef struct { char situation[64], keys[96], name[64], note[96]; } MoveListRow
 int  chat_move_rows(MoveListRow *out, int max, char *title, u32 tsize);   /* -1: no character, -2: no moves known */
 void chat_receive(int who, const char *text);   /* net.c: player who (another PC's) said it */
 void chat_server(const char *text);   /* net.c: a server line ("Name entered the game") */
+void chat_spectate(int on);           /* /spectate (1) or /join (0), as typed (the F1 screen's Spectate and Join) */
 int  chat_wrap(const char *s, int width, int *starts, int max);   /* line starts of s wrapped to width (HUD text); returns the count */
 int  net_chat_send(const char *text); /* net.c: to the other PCs; 0 if there's nobody */
 int  net_chat_whisper(int to, const char *text);   /* net.c: to player to only (through the host); 0 if it can't go */
@@ -948,9 +997,13 @@ enum { MAPPIC_LOOKING, MAPPIC_MISSING, MAPPIC_NONE, MAPPIC_READY };   /* MISSING
 #define MAPPIC_W      200     /* the picture fits in MAPPIC_W x MAPPIC_ROWS * MAPPIC_ROW_H, its shape kept */
 #define MAPPIC_ROWS   5       /* drawn a list row at a time */
 #define MAPPIC_ROW_H  15
+#define MAPPIC_SLICES 8       /* textures of MAPPIC_W x MAPPIC_ROW_H: a picture up to 120 px tall (map_preview_box) */
 int  map_preview(const char *folder, const char *name, int *w, int *h);   /* MAPPIC_*; asked every frame it's shown */
+/* the same fitted into bw x bh (bw <= MAPPIC_W, bh <= MAPPIC_SLICES * MAPPIC_ROW_H): the F1 screen's Call Vote page */
+int  map_preview_box(const char *folder, const char *name, int bw, int bh, int *w, int *h);
 void map_preview_draw(int slice, int x, int y);   /* that row of the ready picture, its top left at x, y (menu pixels) */
-void map_preview_forget(void);                    /* the Join page opened: maps may have come or gone */
+void map_preview_forget(void);                    /* the Join page (or F1) opened: maps may have come or gone */
+void map_preview_prepare(void);                   /* hud_textures_prepare: its textures, before rollback starts */
 void char_menu_frame(void);    /* every frame, after the update: keys and mouse */
 void char_menu_draw(int width, int height);   /* from the HUD */
 u32  char_menu_record_word(void);             /* this PC's choice, for word 11 of its records */

@@ -124,6 +124,9 @@ static void clean(char *d, const char *s, const char *fallback)
 const char *mp_name_local(void) { return g_name; }
 u32 mp_name_serial(void) { return g_serial; }
 
+/* Another PC's player has a name here (mp_name's "Player N" is only a fallback) */
+int mp_name_known(int who) { return who >= 0 && who < NET_SLOTS && *g_peer[who]; }
+
 void mp_name_set(int who, const char *name)
 {
 	char n[MP_NAME_MAX];
