@@ -3,69 +3,68 @@
 ![Screenshot](screenshots/15-more-options-ingame.png)
 (See screenshots folder for more...)
 
-Quality-of-life fixes and network multiplayer for [Oni](https://oni.bungie.org/)'s Anniversary
-Edition, in one DLL. It patches the game in memory when it starts, so no game file is changed.
+Quality-of-life fixes and network multiplayer for [Oni](https://oni.bungie.org/)'s Anniversary Edition, in one DLL. It patches the game in memory when it starts, so no original file is changed.
 
 Arklite's aim is to be the Oni update that never came.
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/X8X1ZD2AD)
 
 ## Features
 
 ### Multiplayer
 
-- **Online for 2 to 8 players**: host from the menu, or join from the server list, even behind a provider's shared address.
+- **Online for 2 to 4 players**: host from the menu, or join from the server list.
 - **Join any time**: a warm-up until everyone is ready (F3), and players can join a match in progress.
-- **Matches** with time and score limits, sudden death on a tie, a kill feed and a scoreboard (F1).
-- **F1 screen** with a scoreboard, votes from a map list with previews, the host's server settings and the server's info.
 - **Chat** (Enter) in any language, with commands: type / to list them, Tab completes.
 - **Votes** to change the map, kick a player, restart, resync or set the score or time limit (/callvote, then Y or N).
 - **Mutators**: Daodan for All, No Weapons, Jamming Guns, One Moveset and more.
-- **Spectate** any game, a full one too; /join queues you for the next free place.
-- **Music player** (P): pick your own music for the map, in a Winamp-style player only you hear.
+- **Spectate** any game and join any time.
+- **Music player**: (P) to pick your own music for the map in a Winamp-style player only *you* hear.
 - **Dedicated servers**, run from a console.
 - **Maps download by themselves**, and a modded level0 comes as a small patch.
 
 ### Characters
 
-- **Character selection (F2)**, your mods' characters too, and your name over your head.
-- **Move List** on the F1 screen.
-- **Barabas regenerates**: crouch, let go, then press Action.
+- **Character selection** (F2) with mod support.
+- **Move List** detects all possible moves per character chosen.
 
 ### Options (Options → More...)
 
-- **HUD scaling** (50–300%) and **HUD centering** for wide screens.
-- **Bigger menus and mouse arrow** that stay sharp.
-- **Rebind every key**.
+- **HUD scaling and centering** for big screens.
+- **Sharpened menus and mouse arrow** when scaling up.
+- **Rebind every key**. An option from manually editing `key_config.txt`
 - **Mouse sensitivity** with a slider or an exact value.
-- **Sound, Music and Voice volume**, and an **FPS counter**.
-- **Transparent pause menu**, with the music still playing if you like.
+- **Sound, Music and Voice volume** separation.
+- FPS counter
+- Transparent pause menu
+- Play the music from the level when pausing.
 
 ### Fixes
 
-- **255 characters at once**: big fights no longer crash.
+- **About 113 characters at once**: still slow, but no longer crash.
 - **No slowdown from glowing moves** on NVIDIA cards.
-- **The sky** seams hidden and no situational gaps at its edges.
-- **Tiny strikers** outside the dream lab fixed.
-- **Force fields** show one shell, not every layer.
-- **The game window stays where you drag it** while Oni loads, on any monitor.
+- The sky seams hidden and no situational gaps at its edges.
+- Tiny strikers outside the dream lab fixed.
+- Force fields show one shell, not every layer.
+- The game window stays where you drag it while Oni loads, on any monitor.
 
 ### Tools
 
 - **Photo mode** (F4) in single player, cutscenes included.
 - **Screenshots** (F12) anywhere, as PNG, JPEG or BMP; Alt+F12 leaves the HUD out.
-- **Crash logs** in `AE/logs/`, the last 50 games kept.
-- **Problem reports** sent when an online game breaks, addresses removed (`send=0` under `[reports]` turns them off).
+- Crash logs in `AE/logs/`, the last 50 games kept.
+- Problem reports sent when an online game breaks, addresses removed (`send=0` under `[reports]` turns them off).
 
 ## For modders
 
 - **A folder per custom level** in `GameDataFolder/CustomLevels/`, with its own scripts; the original levels stay untouched.
-- **Any level can be a multiplayer map**: IsPlayer characters are the spawn points.
-- **Lights that pulse, flicker or break**, with sounds (`vertexlight.bin`).
-- **Spinning particles** from Catwalk (`spinparticles.bin`).
-- **A floor for the sky**: a sixth sky texture.
-- **Kill cameras** in multiplayer (`cm_detach`).
-- **255 characters, 255 active, 255 shadows** (up from 128, 64 and 32).
+- Any level could be a multiplayer map if there's more than one `konoko_generic` as the spawn points.
 - **Quick testing**: `ARKLITE_AUTOSTART=<folder>` and `ARKLITE_SAVEPOINT=<n>`.
-- **Record and replay** a level's input, checked tick by tick.
+- **Make lights pulse, flicker or break**
+- **Spinning particles** from Catwalk
+- **A floor for the sky**: a sixth sky texture.
+- **Mods in BSL for every level** (`IGMD/global`): new pickups, kick and pickup events, speed boosts and mutators.
+- **255 characters, 255 active, 255 shadows** (up from 128, 64 and 32).
 - **Readable crash reports** and **a memory guard** against double frees.
 
 ## Install
@@ -98,5 +97,11 @@ More details in [TECHNICAL.md](TECHNICAL.md).
 
 ---
 
-<sub>Arklite is an unofficial fan project, not affiliated with or endorsed by Bungie, Take-Two
-Interactive or Rockstar. It contains no Oni code or data: you need your own copy of Oni.</sub>
+# Support
+
+This is done purely of my own volition. I saw a potential for a niche and decided to see if I could make it a thing. Support is appreciated, even in a form of a cup of ko-fi.
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/X8X1ZD2AD)
+
+
+<sub>Arklite is an unofficial fan project, not affiliated with or endorsed by Bungie, Take-Two Interactive or Rockstar. It contains no Oni code or data: you need your own copy of Oni.</sub>
