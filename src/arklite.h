@@ -432,7 +432,9 @@ void net_menu_host(u32 port, const char *name, u32 max_players, u32 time_limit, 
 #define NET_MUT_SHORT_GRABS   2048 /* throws grab from 25% less far (mutators.c) */
 #define NET_MUT_ONE_CHARACTER 4096 /* a match: everyone plays one character the match picks, any of its variations;
                                       it cancels One Moveset (net_mutators_cancelled; players.c, char_menu.c) */
-#define NET_MUTATORS_ALL      8191
+#define NET_MUT_MOD(i)        (0x10000u << (i))
+#define NET_MUT_MODS          0xffff0000u
+#define NET_MUTATORS_ALL      (8191 | NET_MUT_MODS)
 int  net_mutator(u32 bit);             /* the game has that mutator (never when not networked) */
 u32  net_mutators_cancelled(u32 rules); /* the mutators of rules that another one of them turns off (One Character: One Moveset) */
 u32  net_char_rules(void);             /* NET_CHARS_*: the game's (every one when not networked) */
@@ -594,8 +596,9 @@ enum {
 	NETBAD_PROTO = 1, NETBAD_DLL = 2, NETBAD_DAODAN = 4, NETBAD_DAODAN_INI = 8, NETBAD_LEVEL0 = 16,
 	NETBAD_MAP = 32, NETBAD_PLAYERS = 64, NETBAD_FULL = 128, NETBAD_KICKED = 256, NETBAD_SPECTATE = 512,
 	NETBAD_SLOT = 1024,   /* the host's level slot isn't this PC's: they agree on one (net.c "Level slots") */
+	NETBAD_MODS = 2048,
 };
-#define NETBAD_LAST NETBAD_SLOT
+#define NETBAD_LAST NETBAD_MODS
 const char *net_kick_note(void);   /* joiner: why the server removed this PC, and for how long ("" none) */
 /* Votes (net.c "Votes"): /callvote map <name>, /callvote kick <player> [reason], /callvote restart, resync, scorelimit
  * <points>, timelimit <minutes>; the host runs them. A
@@ -1013,10 +1016,23 @@ void char_menu_level_begin(void);    /* players.c: a level loads, before its spa
 void char_menu_level_spawns(void);   /* players.c: its spawns are counted (multiplayer_map() known) */
 int  char_menu_instant(void);        /* tick state: a choice changes a living player at once, even in a match */
 /* Arklite's BSL variables (char_menu.c "Map scripts"): registered when the game registers its own */
-#define BSL_INT  0
-#define BSL_BOOL 3
+#define BSL_INT    0
+#define BSL_STRING 1
+#define BSL_FLOAT  2
+#define BSL_BOOL   3
+#define BSL_VOID   4
 void bsl_var_register(const char *name, u32 type, void *address, void (*assigned)(void));   /* name: a static string */
 int  bsl_tick_change_ok(void);       /* a tick-state variable may change now (not the console in a network game) */
+
+/* ---- mods.c: global scripts' items, events, mutators and speed boosts -------------------- */
+void mods_install(void);
+void mods_bsl_register(void);
+void mods_level_begin(void);
+void mods_tick(void);
+int  mods_mutator_count(void);
+const char *mods_mutator_id(int i);
+const char *mods_mutator_name(int i);
+const char *mods_mutator_about(int i);
 
 /* ---- players.c --------------------------------------------------------------------------- */
 

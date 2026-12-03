@@ -2685,6 +2685,7 @@ static void tick_body(void *action)
 	ONrGameState_Tick(action);
 	mutators_tick();   /* bombs going off: the scorch, the body (mutators.c) */
 	corpses_tick();    /* ("Corpses in multiplayer games") */
+	mods_tick();
 	if (g_frame_particles) P3rUpdate(GS_TICK(ONgGameState) + 1, 0);   /* as the tick's own (0x4fa9bd) */
 	phys_check_end();
 }

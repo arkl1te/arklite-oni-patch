@@ -270,6 +270,7 @@ int WINAPI DllMain(void *instance, u32 reason, void *reserved)
 	char_limit_install();
 	players_install();
 	items_install();
+	mods_install();
 	mp_rules_install();
 	mutators_install();
 	obituary_install();

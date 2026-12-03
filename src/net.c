@@ -175,7 +175,7 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           36   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+#define PROTO           37   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
                                  28: and a sequence number with the receiver's counts ("Lost input packets");
                                  29: their inputs as changes ("Inputs as changes"); 30: packed ("Compact input packets");
                                  31: the Short Grabs mutator (NET_MUT_SHORT_GRABS); 32: One Moveset, the Female
@@ -319,6 +319,7 @@ typedef struct {
 	u32 dll;               /* Arklite's source (ARKLITE_SRC_HASH), not the DLL's bytes */
 	u32 map;               /* the level's files: the custom level's whole folder */
 	u32 players;           /* [players] p2 isn't 0 */
+	u32 mods;
 } Compat;
 typedef struct {
 	PktHead h;
@@ -1134,6 +1135,8 @@ static const char *const g_file_names[NFILES] = {
 	"GameDataFolder\\level0_Final.dat", "GameDataFolder\\level0_Final.raw",
 };
 static u32 g_files[NFILES];
+static u32 g_mods_hash;
+static u32 hash_tree(const char *dir, const char *rel, int depth);
 static u32 g_dll_hash, g_map_hash;
 
 static u32 hash_words(u32 h, const u8 *p, u32 n)
@@ -1173,9 +1176,10 @@ static void hash_files(void)
 	g_files[1] = hash_words(g_files[1] ^ 1, (const u8 *)section, n);
 	g_files[2] = hash_file("GameDataFolder\\level0_Final.dat");
 	g_files[3] = hash_file("GameDataFolder\\level0_Final.raw");
+	g_mods_hash = hash_tree("GameDataFolder\\IGMD\\global\\", "", 0);
 	g_dll_hash = ARKLITE_SRC_HASH;
-	log_msg("net: Arklite source %08x, Daodan %08x, its settings %08x, level0 %08x %08x", g_dll_hash, g_files[0], g_files[1],
-	        g_files[2], g_files[3]);
+	log_msg("net: Arklite source %08x, Daodan %08x, its settings %08x, level0 %08x %08x, mods' scripts %08x", g_dll_hash, g_files[0],
+	        g_files[1], g_files[2], g_files[3], g_mods_hash);
 }
 
 /* Every file below dir (which ends with '\\'), in whatever order the file system lists them
@@ -1235,6 +1239,7 @@ static void compat_mine(Compat *c)
 	c->dll = g_dll_hash;
 	c->map = g_map_hash;
 	c->players = players_enabled() != 0;
+	c->mods = g_mods_hash;
 }
 
 /* NETBAD_*: what differs between the peer's game and this PC's */
@@ -1247,6 +1252,7 @@ static u32 compat_problems(const Compat *c)
 	if (c->files[2] != g_files[2] || c->files[3] != g_files[3]) bad |= NETBAD_LEVEL0;
 	if (c->map != g_map_hash) bad |= NETBAD_MAP;
 	if (!c->players || !players_enabled()) bad |= NETBAD_PLAYERS;
+	if (c->mods != g_mods_hash) bad |= NETBAD_MODS;
 	return bad;
 }
 
@@ -1264,6 +1270,7 @@ const char *net_problem_text(u32 bit)
 	case NETBAD_KICKED:     return "the server removed this player";
 	case NETBAD_SPECTATE:   return "spectating needs rollback on the host ([net] delay=0)";
 	case NETBAD_SLOT:       return "the map's level slot (an AE level takes it)";
+	case NETBAD_MODS:       return "the mods' scripts (GameDataFolder\\IGMD\\global)";
 	}
 	return "?";
 }
@@ -1286,6 +1293,8 @@ static void set_char_rules(u32 rules, const char *whose)
 	        rules & NET_MUT_FAST_PLASMA ? "on" : "off", rules & NET_MUT_FAST_BALL ? "on" : "off",
 	        rules & NET_MUT_BOMBS ? "on" : "off", rules & NET_MUT_JAMMING ? "on" : "off", rules & NET_MUT_ONE_MOVESET ? net_mutators_cancelled(rules) & NET_MUT_ONE_MOVESET ? "cancelled" : "on" : "off",
 	        rules & NET_MUT_SHORT_GRABS ? "on" : "off", rules & NET_MUT_ONE_CHARACTER ? "on" : "off");
+	for (int i = 0; i < 16; i++)
+		if (rules & NET_MUT_MOD(i)) log_msg("net: %s mutators: %s on", whose, mods_mutator_name(i));
 	char_menu_rules_changed();
 }
 
@@ -3033,6 +3042,9 @@ static u32 check_files(const char *who, const Compat *c)
 		        who, c->map, g_map_hash);
 	if (bad & NETBAD_PLAYERS)
 		log_msg("net: player 2 is off on %s (Arklite.ini [players] p2=0)", players_enabled() ? who : "this PC");
+	if (bad & NETBAD_MODS)
+		log_msg("net: the mods' scripts (GameDataFolder\\IGMD\\global) differ on the %s (%08x there, %08x here): install the same mods on every PC",
+		        who, c->mods, g_mods_hash);
 	return bad;
 }
 
@@ -7763,8 +7775,8 @@ static void rec_write_to(const char *given, const char *why, int send)
 	fmt(line, "ended: %s", why); rec_line(text, sizeof text, line);
 	fmt(line, "level: %d, map %s (%s), files %08x", g_level, custom_game_level_name(g_level), custom_game_level_folder(g_level), g_map_hash);
 	rec_line(text, sizeof text, line);
-	fmt(line, "compat: version %s, files %08x %08x %08x %08x, source %08x, map %08x, players %u", c.version, c.files[0], c.files[1],
-	    c.files[2], c.files[3], c.dll, c.map, c.players);
+	fmt(line, "compat: version %s, files %08x %08x %08x %08x, source %08x, map %08x, players %u, mods %08x", c.version, c.files[0],
+	    c.files[1], c.files[2], c.files[3], c.dll, c.map, c.players, c.mods);
 	rec_line(text, sizeof text, line);
 	fmt(line, "seeds: %08x %08x", g_seed, g_local_seed); rec_line(text, sizeof text, line);
 	fmt(line, "mode: %s, slot %d, players %u, ticks %u, live from %u", g_mode == NET_HOST ? "host" : "join", g_slot, g_nplayers, ticks, g_live_from);
@@ -11719,6 +11731,26 @@ u32 net_mutators_cancelled(u32 rules)
 }
 int net_mutator_daodan(void) { return net_mutator(NET_MUT_DAODAN); }
 
+static u32 mod_mutators_saved(void)
+{
+	u32 rules = 0;
+	for (int i = 0; i < mods_mutator_count() && i < 16; i++) {
+		char key[48];
+		fmt(key, "mod_%s", mods_mutator_id(i));
+		if (GetPrivateProfileIntA("host", key, 0, ini_path())) rules |= NET_MUT_MOD(i);
+	}
+	return rules;
+}
+
+static void mod_mutators_save(u32 rules)
+{
+	for (int i = 0; i < mods_mutator_count() && i < 16; i++) {
+		char key[48];
+		fmt(key, "mod_%s", mods_mutator_id(i));
+		WritePrivateProfileStringA("host", key, rules & NET_MUT_MOD(i) ? "1" : "0", ini_path());
+	}
+}
+
 u32 net_host_char_rules_saved(void)
 {
 	return (GetPrivateProfileIntA("host", "mutant_muro", 0, ini_path()) ? NET_CHARS_MUTANT_MURO : 0) |
@@ -11733,7 +11765,8 @@ u32 net_host_char_rules_saved(void)
 	       (GetPrivateProfileIntA("host", "jamming_guns", 0, ini_path()) ? NET_MUT_JAMMING : 0) |
 	       (GetPrivateProfileIntA("host", "one_moveset", 0, ini_path()) ? NET_MUT_ONE_MOVESET : 0) |
 	       (GetPrivateProfileIntA("host", "short_grabs", 0, ini_path()) ? NET_MUT_SHORT_GRABS : 0) |
-	       (GetPrivateProfileIntA("host", "one_character", 0, ini_path()) ? NET_MUT_ONE_CHARACTER : 0);
+	       (GetPrivateProfileIntA("host", "one_character", 0, ini_path()) ? NET_MUT_ONE_CHARACTER : 0) |
+	       mod_mutators_saved();
 }
 
 /* The mutators into Arklite.ini [host], as net_host_char_rules_saved reads them (the Host page, the F1 Admin page) */
@@ -11748,6 +11781,7 @@ void net_host_char_rules_save(u32 rules)
 	};
 	for (u32 i = 0; i < sizeof keys / sizeof *keys; i++)
 		WritePrivateProfileStringA("host", keys[i].key, rules & keys[i].bit ? "1" : "0", ini_path());
+	mod_mutators_save(rules);
 }
 
 void net_menu_host(u32 port, const char *name, u32 max_players, u32 time_limit, int score_limit, u32 char_rules)

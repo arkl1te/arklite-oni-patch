@@ -651,6 +651,62 @@ and weapon come from the player's own placement, and every player starts with 12
 
 The `[players]` settings are in [Settings](#settings).
 
+## Mods: global scripts
+
+Oni loads every `.bsl` file in `GameDataFolder/IGMD/global/` before each level's own scripts, so a
+mod's script runs on every level, single player and network games alike. An AE package installs
+one there with `HasBsl -> Addon` in its `Mod_Info.cfg` and its file in `bsl/common/global/`
+(Addon only adds files, so several mods share the folder). Its models and textures go in level0 as
+usual (`oni/common/level0_Final/`).
+
+- **Start**: a global script must not have a `main` (the level has one). After the level's `main()`,
+  Arklite runs `<file name>_main` of each global script that has one, in file-name order:
+  `soda_cans.bsl` runs `soda_cans_main`.
+- **Characters** are passed as numbers (their place in the game's list), as `chr_location` and
+  `chr_health` take them; Arklite's `ark_chr_*` commands take the same numbers.
+
+| Command | What it does |
+|---|---|
+| `ark_item_add name model on_pickup` | Adds an item picked up like a power-up, drawn with `model` (an M3GM, without its prefix). Picking it up runs `on_pickup(character)` at once. Up to 16 a level; the same name again changes it |
+| `ark_item_added name` | `true` for an item `ark_item_add` added |
+| `ark_item_drop name x y z` | An item pops out at that point and falls to the floor: an added one, or `ammo`, `cell`, `hypo`, `shield`, `invis`, `lsi` |
+| `ark_on_pickup function` | After any character picks up any item, runs `function(character, item, x, y, z)`: the item's name (a weapon's class, such as `w1_tap`) and where it was |
+| `ark_on_kick furniture function` | When a forward kick (forward + kick, also its variants from a step or a crouch) lands on furniture of that class (its `Class` in Catwalk), runs `function(character, furniture, x, y, z)`: the furniture's number and a point just in front of it, at the height of the blow, toward the kicker |
+| `ark_on_hit furniture function` | The same for any punch or kick, in any direction, by any character. A blow lands when a striking fist or foot reaches the furniture during the attack's damage frames; each attack lands once |
+| `ark_furniture_shake furniture distance seconds` | Shakes furniture (a number an `ark_on_hit` or `ark_on_kick` function was given) back and forth along the last blow, `distance` units at first (up to 4), fading out over the seconds (up to 10). Only its drawing moves: collisions and every other PC's game stay the same, and the parts it shares with the level (where it touches the floor) stay put |
+| `ark_random range` | A number from 0 to range - 1, the same on every PC of a network game |
+| `ark_mutator_add id "Name" "About"` | Declares a mutator. Arklite reads these lines from the global scripts' text when Oni starts, for the Host page's Mutators list (write the three strings out in full); the command itself does nothing more |
+| `ark_mutator_on id` | `true` when the network game's host turned that mutator on (never in a game alone) |
+| `ark_chr_heal character amount` | Heals that many hit points, overhealing up to what a hypo allows |
+| `ark_chr_give character item amount` | Gives a power-up: `shield` in points (100 is a full force field), `invis` in ticks (60 a second), `ammo`, `cell`, `hypo`, `lsi` |
+| `ark_chr_speed character part percent seconds` | Makes a character's `move`, `attack`, `reload` or `holster` (holstering and drawing) faster by that percent (0-100) for that long. Firing isn't affected. A move or attack goes faster by running some of its frames twice in a tick, only on the ground, never a frame where a hit lands or the animation ends, and not during throws, jumps or blends between animations; the reload and draw animations stay on the body through those frames. `reload` also shortens the gun's wait after the reload before it fires again |
+
+In a network game every PC runs the same scripts at the same tick, so:
+
+- **Every PC must have the same global scripts.** Arklite compares them (`GameDataFolder\IGMD\global`)
+  as it compares level0, and a joiner whose differ is kept out and told why.
+- The functions Arklite calls run in the game's tick, after the characters move; `ark_random` gives
+  every PC the same numbers. Don't use anything that differs between PCs (the console, the time).
+- The host's mutators reach every PC with the lobby; a mod's mutator is saved in the host's
+  `Arklite.ini` `[host]` as `mod_<id>=1`. Up to 16 mods' mutators.
+
+Plain BSL has traps (see Catwalk's guide on `.bslx`): `return` inside an `if` ends the function
+even when the condition is false, and an expression with a command call and other operators can
+go wrong. Put one comparison into a bool variable, then call: `lucky = roll eq 0;` then
+`if (lucky) drop_soda_can(chr, 0, x, y, z);`.
+
+For example, a Soda Cans mod (an AE package of its own, not part of Arklite) uses every command
+above:
+
+- `ark_item_add` adds four cans; drinking one runs `ark_chr_heal` (orange, 15 health),
+  `ark_chr_give` (indigo, 8 force field points; white, 3 seconds of invisibility) or `ark_chr_speed`
+  (yellow, 6 seconds of +25% moves, attacks and reloads and +50% holstering).
+- `ark_on_kick vending_machine` drops a can with `ark_item_drop` in front of the machine, and
+  `ark_on_hit vending_machine` shakes it with `ark_furniture_shake`.
+- `ark_mutator_add` declares the Soda Surprise mutator; when `ark_mutator_on` says it's on,
+  `ark_on_pickup` and `ark_random` give each item picked up a 20% chance of leaving a random can
+  (`ark_item_added` skips the cans themselves).
+
 ## Record and replay
 
 Multiplayer sends only inputs between PCs, so the same inputs must give the same game on

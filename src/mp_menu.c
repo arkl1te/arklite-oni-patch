@@ -2082,7 +2082,27 @@ static const Mutator g_mutatorList[] = {
 	{ NET_MUT_ONE_CHARACTER, "One Character", "A match picks one random character for all: any of its variations." },
 	{ NET_MUT_SHORT_GRABS, "Short Grabs", "Throws grab from 25% less far: get closer to throw." },
 };
-#define MUTATORS ((int)(sizeof g_mutatorList / sizeof g_mutatorList[0]))
+#define STOCK_MUTATORS ((int)(sizeof g_mutatorList / sizeof g_mutatorList[0]))
+#define MOD_MUTATORS_MAX 16
+static Mutator g_modMutatorList[MOD_MUTATORS_MAX];
+
+static int mutators_total(void)
+{
+	int n = mods_mutator_count();
+	if (n > MOD_MUTATORS_MAX) n = MOD_MUTATORS_MAX;
+	for (int i = 0; i < n; i++) {
+		g_modMutatorList[i].bit = NET_MUT_MOD(i);
+		g_modMutatorList[i].name = mods_mutator_name(i);
+		g_modMutatorList[i].about = mods_mutator_about(i);
+	}
+	return STOCK_MUTATORS + n;
+}
+
+static const Mutator *mutator_at(int i)
+{
+	return i < STOCK_MUTATORS ? &g_mutatorList[i] : &g_modMutatorList[i - STOCK_MUTATORS];
+}
+#define MUTATORS mutators_total()
 enum { ID_MUT_OK = 1, ID_MUT_CANCEL = 2, ID_MUT_AVAILABLE = 100, ID_MUT_ENABLED = 101 };
 #define MUT_W 560
 #define MUT_H 350
@@ -2098,7 +2118,7 @@ static void *g_mutHookOld;
 static int mutators_count(u32 bits)
 {
 	int n = 0;
-	for (int i = 0; i < MUTATORS; i++) n += (bits & g_mutatorList[i].bit) != 0;
+	for (int i = 0; i < MUTATORS; i++) n += (bits & mutator_at(i)->bit) != 0;
 	return n;
 }
 
@@ -2121,12 +2141,12 @@ static void mutators_show(int i)
 	g_mutShownEdit = g_mutEdit;
 	why[0] = 0;
 	if (i < 0 || i >= MUTATORS) return;
-	ui_set_text_fit(g_mutAbout, g_mutatorList[i].about);
-	bit = g_mutatorList[i].bit;
+	ui_set_text_fit(g_mutAbout, mutator_at(i)->about);
+	bit = mutator_at(i)->bit;
 	if (net_mutators_cancelled(g_mutEdit) & bit)
 		for (int j = 0; j < MUTATORS && !why[0]; j++)   /* the one without which it would play */
-			if (j != i && (g_mutEdit & g_mutatorList[j].bit) && !(net_mutators_cancelled(g_mutEdit & ~g_mutatorList[j].bit) & bit))
-				fmt(why, "Incompatible with %s", g_mutatorList[j].name);
+			if (j != i && (g_mutEdit & mutator_at(j)->bit) && !(net_mutators_cancelled(g_mutEdit & ~mutator_at(j)->bit) & bit))
+				fmt(why, "Incompatible with %s", mutator_at(j)->name);
 	if (g_mutWhy) ui_set_text_fit(g_mutWhy, why);
 }
 
@@ -2137,8 +2157,8 @@ static void mutators_fill(int select)
 		if (!g_mutList[l]) continue;
 		WMrMessage_Send(g_mutList[l], LBcMessage_Reset, 0, 0);
 		for (int i = 0; i < MUTATORS; i++) {
-			if (((g_mutEdit & g_mutatorList[i].bit) != 0) != (l == 1)) continue;
-			u32 row = WMrMessage_Send(g_mutList[l], LBcMessage_AddString, (u32)g_mutatorList[i].name, 0);
+			if (((g_mutEdit & mutator_at(i)->bit) != 0) != (l == 1)) continue;
+			u32 row = WMrMessage_Send(g_mutList[l], LBcMessage_AddString, (u32)mutator_at(i)->name, 0);
 			WMrMessage_Send(g_mutList[l], LBcMessage_SetItemData, (u32)i, row);
 			if (i == select) WMrMessage_Send(g_mutList[l], LBcMessage_SetSelection, 0, row);
 		}
@@ -2223,9 +2243,9 @@ static u8 ONI_FC mutators_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	if (msg == LBcMessage_DrawRow && id == ID_MUT_ENABLED && p2) {   /* a cancelled one struck through, in gray */
 		u32 i = *(const u32 *)(p2 + 0x1c);   /* the item data: its g_mutatorList index */
 		WMtWindow *list = *(WMtWindow *const *)(p2 + 4);
-		if (i < (u32)MUTATORS && (net_mutators_cancelled(g_mutEdit) & g_mutatorList[i].bit)) {
+		if (i < (u32)MUTATORS && (net_mutators_cancelled(g_mutEdit) & mutator_at(i)->bit)) {
 			ui_list_draw_row(p2, UI_GRAY);
-			list_strike_text(p2, 0, g_mutatorList[i].name, UI_GRAY, 0, !list || WIN_BOLD(list));
+			list_strike_text(p2, 0, mutator_at(i)->name, UI_GRAY, 0, !list || WIN_BOLD(list));
 			return 1;
 		}
 	}
@@ -2234,10 +2254,10 @@ static u8 ONI_FC mutators_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	if ((id == ID_MUT_AVAILABLE || id == ID_MUT_ENABLED) && code == WMcNotify_DoubleClick) {
 		int i = mutators_selected(id == ID_MUT_ENABLED);
 		if (i >= 0) {
-			g_mutEdit ^= g_mutatorList[i].bit;   /* to the other list */
-			log_msg("mutators: %s %s", g_mutatorList[i].name, g_mutEdit & g_mutatorList[i].bit ? "enabled" : "disabled");
+			g_mutEdit ^= mutator_at(i)->bit;   /* to the other list */
+			log_msg("mutators: %s %s", mutator_at(i)->name, g_mutEdit & mutator_at(i)->bit ? "enabled" : "disabled");
 			mutators_fill(i);
-			WMrWindow_SetFocus(g_mutList[(g_mutEdit & g_mutatorList[i].bit) != 0]);
+			WMrWindow_SetFocus(g_mutList[(g_mutEdit & mutator_at(i)->bit) != 0]);
 		}
 		return 1;
 	}
@@ -3259,8 +3279,8 @@ static void contents_mutators_mods(const NetServerInfo *s)
 	else {
 		int any = 0;
 		for (int m = 0; m < MUTATORS; m++)
-			if (s->rules & g_mutatorList[m].bit)
-				mods_row_full(ROW_ITEM, g_mutatorList[m].name, "", "", net_mutators_cancelled(s->rules) & g_mutatorList[m].bit ? ROW_STRUCK : 0), any = 1;
+			if (s->rules & mutator_at(m)->bit)
+				mods_row_full(ROW_ITEM, mutator_at(m)->name, "", "", net_mutators_cancelled(s->rules) & mutator_at(m)->bit ? ROW_STRUCK : 0), any = 1;
 		if (!any) mods_row_kind(ROW_ITEM, "None", "");
 	}
 	mods_row_kind(ROW_HEAD, "Mods:", "");

@@ -2276,6 +2276,7 @@ static u16 ONI_FC command_table_hook(void *table)
 	log_msg("char menu: map script variables ark_characterscreen_enabled, _instant_swap, _flags registered");
 	mp_rules_bsl_register();
 	dialog_bsl_register();
+	mods_bsl_register();
 	return r;
 }
 

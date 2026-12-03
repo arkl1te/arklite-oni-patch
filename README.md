@@ -1,7 +1,7 @@
 # Arklite for Oni
 
-![Screenshot](screenshots/15-more-options-ingame.png)
-(See screenshots folder for more...)
+![Screenshot](screenshots/15-more-options-ingame.jpg)
+(See [screenshots](screenshots/) folder for more...)
 
 Quality-of-life fixes and network multiplayer for [Oni](https://oni.bungie.org/)'s Anniversary Edition, in one DLL. It patches the game in memory when it starts, so no original file is changed.
 
@@ -58,12 +58,12 @@ Arklite's aim is to be the Oni update that never came.
 ## For modders
 
 - **A folder per custom level** in `GameDataFolder/CustomLevels/`, with its own scripts; the original levels stay untouched.
-- Any level could be a multiplayer map if there's more than one `konoko_generic` as the spawn points.
+- Any level could be a multiplayer map if there's more than one character with `IsPlayer` set to `true` as spawn points (preferably `konoko_generic` ones).
 - **Quick testing**: `ARKLITE_AUTOSTART=<folder>` and `ARKLITE_SAVEPOINT=<n>`.
-- **Make lights pulse, flicker or break**
-- **Spinning particles** from Catwalk
+- **Make lights pulse, flicker or break**.
+- **Spinning particles** from Catwalk.
 - **A floor for the sky**: a sixth sky texture.
-- **Mods in BSL for every level** (`IGMD/global`): new pickups, kick and pickup events, speed boosts and mutators.
+- **Mods in BSL for every level** (`IGMD/global`): new pickups, kick and pickup events, speed boosts, furniture events and mutators. Compatible with multiplayer!
 - **255 characters, 255 active, 255 shadows** (up from 128, 64 and 32).
 - **Readable crash reports** and **a memory guard** against double frees.
 
