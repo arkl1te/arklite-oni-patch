@@ -1402,7 +1402,22 @@ static void decor_install(void)
  * particles only look (decor_looks_only: they draw from this PC's stream, so whether they exist
  * changes no number of the game): decor_create_particle refuses them as Oni did. A quality changed
  * in Options during the network game (0x50f115's jump to 0x508ef0, which runs P3rChangeDetail and
- * kills the particles of every class it turns off, on this PC alone) only changes that refusal. */
+ * kills the particles of every class it turns off, on this PC alone) only changes that refusal.
+ *
+ * The other classes this PC's quality turns off (14-17 in stock level0's multiplayer levels: weapon
+ * effects such as w1_tap_f02a, w6_vdg_p06, w3_phr_p02, w8_mbo_p11) run on every PC, and this PC
+ * doesn't draw them (user, 2026-12-03: "allow to play regardless of quality chosen"). Drawing
+ * changes nothing the game reads: P3rDisplay (0x460660) draws each active class through
+ * P3iDisplayParticleClass (0x460520, OniFoxed BFW_Particle3.c; called at 0x460769 and, for lens
+ * flares, 0x4606f1), whose sprite, geometry and vector paths only read the particles (the lens
+ * flares' frame counter they write is read by drawing alone; P3iCalculateValue writes its output
+ * and draws from the local RNG out of a tick, this PC's own), and a dedicated server never draws at
+ * all. Those classes are skipped there. Contrails are the exception: P3rDisplayClass_Contrail
+ * (0x461d20) breaks dead links (an emitter's last_particle, a particle's user_ref) and sends
+ * BrokenLink while it draws. A hidden contrail class still runs it, at 0x460641 and for contrail
+ * emitters at 0x4607d6, and only its draw call (0x46281a, M3rContrail_Draw 0x41a8e0) does
+ * nothing. Decal limits, whole in the game on every PC, are applied to drawing the same way ("Decals at this
+ * PC's quality" below). */
 #define P3gQuality            (*(u32 *)0x6a8704)
 #define P3gQualityCallback    (*(void **)0x6a85c4)
 #define P3rLevelBegin         ((u32 (*)(void))0x457e50)
@@ -1415,6 +1430,10 @@ static void decor_install(void)
 static void *g_quality_cb;       /* Oni's callback, while P3rLevelBegin runs */
 static u32 g_quality_pc;         /* this PC's quality (0 High, 1 Medium, 2 Low) */
 static int g_quality_same;       /* this level began with every PC's particles at High */
+static int g_undrawn_said;       /* this level logged the first class it left undrawn */
+static int g_decals_said;        /* this level logged its first decals left undrawn */
+static int draw_is_contrail(const u8 *d);
+static int draw_hits(const u8 *d);
 
 static u32 quality_mask(u32 q) { return q == 2 ? 0x60 : q == 1 ? 0x40 : 0; }
 
@@ -1442,6 +1461,8 @@ static u32 particle_level_begin(void)
 	r = P3rLevelBegin();
 	P3gQualityCallback = g_quality_cb;
 	g_quality_same = 1;
+	g_undrawn_said = 0;
+	g_decals_said = 0;
 	g_quality_mask = quality_mask(g_quality_pc);
 	{
 		char watched[256];
@@ -1449,25 +1470,33 @@ static u32 particle_level_begin(void)
 		if (w) log_msg("decorative particles: %u classes that only look are watched by a gameplay particle's emitter, so count as gameplay (%s%s)",
 		               w, watched, w > 3 ? ", ..." : "");
 	}
-	/* the classes this PC's quality used to turn off although they can matter to the game */
-	u32 n = 0, looks = 0;
-	char names[256];
-	int k = 0;
-	names[0] = 0;
+	/* the classes this PC's quality turns off although they can matter to the game: they run, undrawn, but those
+	 * that hit something themselves are drawn (draw_hits) */
+	u32 n = 0, looks = 0, hits = 0;
+	char names[1024], hit_names[256];
+	int k = 0, kh = 0;
+	names[0] = hit_names[0] = 0;
 	for (u32 i = 0; i < P3gClassCount && i < P3cMaxClasses; i++) {
 		u8 *cls = (u8 *)P3cClasses + i * P3cClassSize, *d = P3_DEF(cls);
 		if (!d || !(P3_DEF_FLAGS2(d) & g_quality_mask)) continue;
 		if (decor_looks_only(cls, 0)) { looks++; continue; }
-		if (n++ < 4) {
-			char w[80];
-			fmt(w, "%s%.60s", k ? ", " : "", (const char *)cls);
-			for (const char *c = w; *c && k < (int)sizeof names - 1; c++) names[k++] = *c;
-			names[k] = 0;
+		char w[96];
+		if (draw_hits(d)) {
+			hits++;
+			fmt(w, "%s%.60s", kh ? ", " : "", (const char *)cls);
+			for (const char *c = w; *c && kh < (int)sizeof hit_names - 1; c++) hit_names[kh++] = *c;
+			hit_names[kh] = 0;
+			continue;
 		}
+		n++;
+		fmt(w, "%s%.60s%s", k ? ", " : "", (const char *)cls, draw_is_contrail(d) ? " (contrail)" : "");
+		for (const char *c = w; *c && k < (int)sizeof names - 1; c++) names[k++] = *c;
+		names[k] = 0;
 	}
-	log_msg("particles: network game: every PC's particles run at High (this PC's quality %s leaves out %u classes that only look; "
-	        "it used to leave out %u that can matter%s%s%s)", g_quality_names[g_quality_pc > 2 ? 0 : g_quality_pc], looks, n,
-	        n ? ": " : "", names, n > 4 ? ", ..." : "");
+	log_msg("particles: network game, this PC's quality %s: %u classes that only look aren't made; %u that can matter run "
+	        "on every PC and aren't drawn here%s%s", g_quality_names[g_quality_pc > 2 ? 0 : g_quality_pc], looks, n,
+	        n ? ": " : "", names);
+	if (hits) log_msg("particles: %u more it turns off hit something, so this PC draws them: %s", hits, hit_names);
 	return r;
 }
 
@@ -1483,8 +1512,192 @@ static void particle_quality_changed(void)
 	((void (ONI_FC *)(u32 *))ONiParticleQuality)(&q);
 	g_quality_pc = q;
 	g_quality_mask = quality_mask(q);
-	log_msg("particles: quality %s in a network game: classes that only look follow it, the others stay at High",
-	        g_quality_names[q > 2 ? 0 : q]);
+	log_msg("particles: quality %s in a network game: classes that only look aren't made from now on, the others run "
+	        "on every PC and this PC draws them as the quality says", g_quality_names[q > 2 ? 0 : q]);
+}
+
+/* ---- Drawing at this PC's quality (see "Particle quality in network games") ---- */
+#define P3iDisplayParticleClass_ 0x460520
+#define P3rDisplayClass_Contrail_ 0x461d20
+#define M3rContrail_Draw_        0x41a8e0
+#define P3cDisplayCall           0x460769   /* P3rDisplay's first pass */
+#define P3cDisplayLensCall       0x4606f1   /* its lens flare pass */
+#define P3cContrailEmitterCall   0x4607d6   /* its contrail emitters, after the pass */
+#define P3cContrailClassCall     0x460641   /* P3iDisplayParticleClass's contrails */
+#define P3cContrailDrawCall      0x46281a   /* P3rDisplayClass_Contrail's one draw */
+static int g_contrail_undrawn;              /* a hidden contrail class runs: its draw call does nothing */
+
+/* P3iDisplayParticleClass's order: geometry (flags 0x100), vector (flags2 0x8000000), then the sprite
+ * mode (flags bits 5-7), 5 and 6 contrails */
+static int draw_is_contrail(const u8 *d)
+{
+	u32 f = *(const u32 *)(d + 4), mode = (f >> 5) & 7;
+	return !(f & 0x100) && !(P3_DEF_FLAGS2(d) & 0x8000000) && (mode == 5 || mode == 6);
+}
+
+/* A class whose own actions hit something (DamageChar 26, DamageBlast 27, Explode 28, DamageEnvironment 29,
+ * GlassCharge 30, SuperballTrigger 77; an action's type is its first word, 0x100 when it's turned off): this PC's
+ * quality would have kept it from existing at all, so it could never hit there; in a network game it exists and
+ * hits, so it is drawn, whatever the quality. Stock level0 has one: w5_sbg_f05, the Super Ball Gun's small balls
+ * (DamageChar, off at Medium and Low; checked 2026-12-03 with OniSplit's XML of all 1011 classes). */
+static int draw_hits(const u8 *d)
+{
+	for (u32 k = 0; P3_ACTIONS(d) && k < P3_NUM_ACTIONS(d); k++) {
+		u32 type = *(const u32 *)(P3_ACTIONS(d) + k * P3cActionSize);
+		if (type == 26 || type == 27 || type == 28 || type == 29 || type == 30 || type == 77) return 1;
+	}
+	return 0;
+}
+
+static int draw_hidden(const u8 *cls)
+{
+	const u8 *d = P3_DEF(cls);
+	return g_quality_same && g_quality_mask && d && (P3_DEF_FLAGS2(d) & g_quality_mask) && net_active() && !draw_hits(d);
+}
+
+static void ONI_FC display_class(u8 *cls, u32 tick, u32 draw_ticks, u32 lens, u32 *contrail_emitters)
+{
+	void (ONI_FC *display)(u8 *, u32, u32, u32, u32 *) = (void (ONI_FC *)(u8 *, u32, u32, u32, u32 *))P3iDisplayParticleClass_;
+	if (!draw_hidden(cls)) {
+		display(cls, tick, draw_ticks, lens, contrail_emitters);
+		return;
+	}
+	if (!g_undrawn_said) {
+		g_undrawn_said = 1;
+		log_msg("particles: %.60s has particles and isn't drawn here (this PC's quality %s)", (const char *)cls,
+		        g_quality_names[g_quality_pc > 2 ? 0 : g_quality_pc]);
+	}
+	if (!draw_is_contrail(P3_DEF(cls))) return;
+	g_contrail_undrawn++;
+	display(cls, tick, draw_ticks, lens, contrail_emitters);
+	g_contrail_undrawn--;
+}
+
+/* A contrail emitter (emitter 1) draws from each of its particles to the last one its emitter number n emitted,
+ * the emitter whose link type (+0x50) is LastEmission (2) + n; its class is that emitter's (+0x40). Where this PC's
+ * quality would have turned that class off, the emitter would have made none of them and drawn nothing: so when
+ * either class is hidden, its segments aren't drawn. */
+static int contrail_link_hidden(const u8 *cls)
+{
+	const u8 *d = P3_DEF(cls);
+	if (!d) return 0;
+	for (u32 n = 0; n < P3_NUM_EMITTERS(d); n++) {
+		const u8 *e = P3_EMITTERS(d) + n * P3cEmitterSize;
+		if (*(const u32 *)(e + 0x50) == 2 + n) {
+			const u8 *link = *(u8 *const *)(e + 0x40);
+			return link && draw_hidden(link);
+		}
+	}
+	return 0;
+}
+
+static void ONI_FC display_contrail(u8 *cls, u32 tick, u32 draw_ticks, u32 mode, u32 emitter)
+{
+	int hidden = draw_hidden(cls) || (emitter && contrail_link_hidden(cls));
+	g_contrail_undrawn += hidden;
+	((void (ONI_FC *)(u8 *, u32, u32, u32, u32))P3rDisplayClass_Contrail_)(cls, tick, draw_ticks, mode, emitter);
+	g_contrail_undrawn -= hidden;
+}
+
+/* In place of P3rDisplayClass_Contrail's call to M3rContrail_Draw (ECX, EDX and 3 arguments on the
+ * stack, its error in EAX): Oni's call, or nothing for a hidden class */
+__attribute__((naked)) static void contrail_draw_stub(void)
+{
+	__asm__ volatile(
+		"cmpl $0, %c0\n\t"
+		"jne 1f\n\t"
+		"movl $%c1, %%eax\n\t"
+		"jmp *%%eax\n"
+		"1:\n\t"
+		"xorl %%eax, %%eax\n\t"
+		"ret $12\n" :: "i"(&g_contrail_undrawn), "i"(M3rContrail_Draw_));
+}
+
+/* Decals at this PC's quality. Oni's update of a decorative decal class (P3rUpdate's decorative pass, 0x45cac8:
+ * flags2 0x800000, not DeferredRemoval, class +0x40 bit 0x2000) fades the oldest particles over its limit
+ * (definition +0x200, max_decals; P3gQuality halves it at Medium and quarters it at Low, and a limit that comes
+ * out 0 is no limit), counting from the class's head (+0x90, then each particle's +0x34). In a network game that
+ * limit is whole on every PC (Oni's quality is High), so here the decals those particles carry (decal data at
+ * particle +0x44 + the class's offset +0x66, when its definition flags have 0x20000; the decal header is its
+ * first word) are only left undrawn: P3iDisplayDecals (0x453760) draws each through M3rDecal_Draw (0x41a8d0,
+ * ECX the header, EDX the alpha) at 0x4537eb. The list is made as the frame's decals begin (0x4fb9fd, the
+ * static ones' P3rDisplayStaticDecals 0x453750; the dynamic ones follow at 0x4fba02). */
+#define P3rDisplayStaticDecals_  0x453750
+#define M3rDecal_Draw_           0x41a8d0
+#define P3cDecalsCall            0x4fb9fd
+#define P3cDecalDrawCall         0x4537eb
+#define DECALS_HIDDEN_MAX        4096
+static u32 g_decal_hidden[DECALS_HIDDEN_MAX], g_decal_hidden_n;
+
+static void decals_hidden_build(void)
+{
+	u32 shift = g_quality_pc == 2 ? 2 : g_quality_pc == 1 ? 1 : 0, total = 0;
+	g_decal_hidden_n = 0;
+	if (!shift || !g_quality_same || !net_active()) return;
+	for (u32 i = 0; i < P3gClassCount && i < P3cMaxClasses; i++) {
+		u8 *cls = (u8 *)P3cClasses + i * P3cClassSize, *d = P3_DEF(cls);
+		if (!d || !(*(u32 *)(d + 4) & 1) || !(P3_DEF_FLAGS2(d) & 0x800000) || (*(u32 *)(cls + 0x40) & 0x2000)) continue;
+		if (!(*(u32 *)(d + 4) & 0x20000)) continue;   /* no decal data */
+		u32 limit = (u32)(*(u16 *)(d + 0x200) >> shift), n = *(u32 *)(cls + 0x78);
+		if (!limit || n < limit) continue;
+		u32 over = (u16)(n - limit), off = *(u16 *)(cls + 0x66);
+		u8 *p = *(u8 **)(cls + 0x90);
+		for (u32 k = 0; p && k < over; k++, p = *(u8 **)(p + 0x34)) {
+			u32 header = *(u32 *)(p + 0x44 + off);
+			if (header && g_decal_hidden_n < DECALS_HIDDEN_MAX) g_decal_hidden[g_decal_hidden_n++] = header;
+			total++;
+		}
+	}
+	for (u32 i = 1; i < g_decal_hidden_n; i++) {   /* sorted, for the search in decal_draw */
+		u32 v = g_decal_hidden[i], j = i;
+		for (; j && g_decal_hidden[j - 1] > v; j--) g_decal_hidden[j] = g_decal_hidden[j - 1];
+		g_decal_hidden[j] = v;
+	}
+	if (g_decal_hidden_n && !g_decals_said) {
+		g_decals_said = 1;
+		log_msg("particles: %u decals over this PC's limits (quality %s) aren't drawn here", total,
+		        g_quality_names[g_quality_pc > 2 ? 0 : g_quality_pc]);
+	}
+}
+
+static void decals_frame(void)
+{
+	decals_hidden_build();
+	((void (*)(void))P3rDisplayStaticDecals_)();
+}
+
+static u32 ONI_FC decal_draw(u32 header, u32 alpha)
+{
+	u32 lo = 0, hi = g_decal_hidden_n;
+	while (lo < hi) {
+		u32 mid = (lo + hi) / 2;
+		if (g_decal_hidden[mid] == header) return 0;
+		if (g_decal_hidden[mid] < header) lo = mid + 1; else hi = mid;
+	}
+	return ((u32 (ONI_FC *)(u32, u32))M3rDecal_Draw_)(header, alpha);
+}
+
+static int draw_install(void)
+{
+	const u32 sites[] = { P3cDisplayCall, P3cDisplayLensCall, P3cContrailEmitterCall, P3cContrailClassCall, P3cContrailDrawCall,
+	                      P3cDecalsCall, P3cDecalDrawCall };
+	const u32 targets[] = { P3iDisplayParticleClass_, P3iDisplayParticleClass_, P3rDisplayClass_Contrail_,
+	                        P3rDisplayClass_Contrail_, M3rContrail_Draw_, P3rDisplayStaticDecals_, M3rDecal_Draw_ };
+	for (u32 i = 0; i < 7; i++) {
+		const u8 *p = (const u8 *)sites[i];
+		if (p[0] != 0xe8 || sites[i] + 5 + *(const u32 *)(p + 1) != targets[i]) {
+			log_msg("particles: 0x%x changed, every PC draws the classes that can matter at High", sites[i]);
+			return 0;
+		}
+	}
+	/* P3cContrailClassCall stays Oni's: it runs inside display_class, which decided already */
+	patch_call(P3cDisplayCall, P3iDisplayParticleClass_, (u32)display_class);
+	patch_call(P3cDisplayLensCall, P3iDisplayParticleClass_, (u32)display_class);
+	patch_call(P3cContrailEmitterCall, P3rDisplayClass_Contrail_, (u32)display_contrail);
+	patch_call(P3cContrailDrawCall, M3rContrail_Draw_, (u32)contrail_draw_stub);
+	patch_call(P3cDecalsCall, P3rDisplayStaticDecals_, (u32)decals_frame);
+	patch_call(P3cDecalDrawCall, M3rDecal_Draw_, (u32)decal_draw);
+	return 1;
 }
 
 static void quality_install(void)
@@ -1501,7 +1714,9 @@ static void quality_install(void)
 	*(u32 *)(jmp + 1) = (u32)particle_quality_changed - (ONcParticleQuality_ChangedJmp + 5);
 	patch_call(P3cLevelBeginCall, (u32)P3rLevelBegin, (u32)particle_level_begin);
 	patch_write(ONcParticleQuality_ChangedJmp, jmp, sizeof jmp);
-	log_msg("particles: network games run every class at High quality on every PC; this PC's quality leaves out only classes that look");
+	int drawn = draw_install();
+	log_msg("particles: network games: every PC runs the classes that can matter; this PC's quality leaves out the classes "
+	        "that only look%s", drawn ? " and doesn't draw the others it turns off" : "");
 }
 
 /* ---- Broken glass in network games ------------------------------------------------------ *
