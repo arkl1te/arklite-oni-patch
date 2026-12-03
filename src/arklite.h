@@ -318,6 +318,7 @@ int  menu_text_draw(MenuPrimFn sprite, const float *points, const float *uvs, fl
 /* ---- random_class.c----------------------------------------------------------------------- */
 
 void random_class_install(void);
+void geom_lists_install(void);         /* geom_lists.c: room for every see-through and transparent quad in view */
 
 /* ---- particle_table.c --------------------------------------------------------------------- */
 
@@ -384,6 +385,7 @@ int  l0p_check(const char *patch, u32 base_size, u32 base_hash, u32 size, u32 ha
 int  l0p_apply(const char *patch, const char *base, u32 base_hash, const char *out, int (*progress)(u32, u32), const char **why);
 void lockstep_get_seeds(u32 *game, u32 *tick_local);   /* the game RNG and the tick-local stream */
 void lockstep_set_seeds(u32 game, u32 tick_local);
+void lockstep_level_begin(void);   /* players.c, as every level begins: the path search's neighbour order to 0 */
 int  lockstep_replay_spawn_seed(u32 *seed);   /* replaying: the recording's spawn seed (1), else 0 */
 void lockstep_fpu_watch(u32 cw);        /* net.c: the session's x87 control word, logged if a tick starts with another (0: off); MXCSR too */
 u32  lockstep_fpu_fingerprint(void);    /* this PC's x87 results under the control word now, hashed (equal on every PC of a session) */
@@ -1047,6 +1049,7 @@ u32  players_count(void);
 int  players_spawn_points(void);              /* the level's Player-flagged placements */
 void players_set_spawn_seed(u32 seed);        /* the next level load's spawn picks (net.c: the host's, on every PC) */
 u32  players_spawn_seed(void);                /* this level's (lockstep.c keeps it in a recording) */
+u32  players_load_seed(void);                 /* the loading level's, picked now if not yet (random_class.c) */
 void players_level_begin(void);               /* particle_table.c: a level loads, its spawns get a new seed */
 u8  *players_char(int who);                   /* slot who's character, or 0 */
 void players_note_hit(u8 *victim, u8 *attacker, u32 owner);   /* from TakeDamage, in a tick */

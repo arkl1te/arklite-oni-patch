@@ -40,6 +40,14 @@
  *     also moves the 3D sound) or failed to start for want of a channel (0x516b5a), both up to
  *     the sound card. Now it ends at its end tick: start tick + the sound's length in ticks
  *     (0x5125c0, from the sound data). The sound handle isn't compared.
+ *   - The AI's path search (ASrPath_Generate 0x4bd8c0, OniFoxed Oni_AStar.c) adds a grid square's
+ *     neighbours in one of four orders, the next one at every square it expands (dir_index, the
+ *     shared search's +0x60, the search at *0x637108), and among squares of equal cost the open heap
+ *     keeps that order: it picks between paths of equal length. dir_index was 0 only when Oni started
+ *     and counted every square searched since, on every level, so each PC began a session from its
+ *     own: an AI with two equally short ways took the other one on the other PC (Dragons' Arena,
+ *     2026-12-02: a stand AI's path point 4 and 8 units off, host and joiner at 0 and 2 from the
+ *     match's first tick). It goes back to 0 as every level begins (lockstep_level_begin).
  *   - Collision queries mark what they visited in a bit vector with an undo list (0x437d60:
  *     test-and-set, recording the index; 0x437d20 clears only the recorded bits; two of them,
  *     *0x5ccebc for the level octree with room for 4096 and *0x5ccec4 for quads with room for
@@ -1884,6 +1892,30 @@ static void corpses_tick(void)
 	}
 }
 
+/* ---- The path search's neighbour order (see the fixes above) ------------------------------- */
+
+#define ASgAstar_Path         (*(u8 **)0x637108)
+#define ASc_DirIndex          0x60
+static int g_astar_ok;
+
+static void astar_install(void)
+{
+	/* mov ax,[esi+0x60]; inc eax; and eax,0x80000003 (dir_index = (dir_index + 1) % 4) */
+	static const u8 next[] = { 0x66, 0x8b, 0x46, 0x60, 0x40, 0x25, 0x03, 0x00, 0x00, 0x80 };
+	static const u8 load[] = { 0x8b, 0x0d, 0x08, 0x71, 0x63, 0x00 };   /* mov ecx,[0x637108] before the search */
+	g_astar_ok = code_matches(0x4bdeaf, next, sizeof next) && code_matches(0x4a9e65, load, sizeof load);
+	if (!g_astar_ok)
+		log_msg("path search: 0x4bdeaf changed, its neighbour order left alone (AIs with two equally short ways may go apart)");
+}
+
+/* players.c, as every level begins: the search's neighbour order starts over, the same on every PC */
+void lockstep_level_begin(void)
+{
+	u8 *a;
+	if (!g_astar_ok || !(a = ASgAstar_Path)) return;
+	*(u16 *)(a + ASc_DirIndex) = 0;
+}
+
 /* ---- A staggered character's stun outside a stagger animation ---------------------------- *
  * Oni's stun handling (Oni.exe 0x4f727d-0x4f73b5, in the action update 0x4f6ad0; OniFoxed
  * Oni_GameState.c HandleStun) asks, for a character with staggerStun (active +0x1c9a), for the
@@ -2857,6 +2889,7 @@ void lockstep_install(void)
 	corpse_install();
 	corpses_install();
 	stun_animation_install();
+	astar_install();
 	/* the tick hook tells the local RNG when a tick is running, so it's always in */
 	if (tick_ok) {
 		patch_call(ONcGameState_TickCall, (u32)ONrGameState_Tick, (u32)tick_hook);

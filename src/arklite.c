@@ -31,7 +31,11 @@
  *     corners to side by side in the middle, the multiplayer corner text with them.
  *   - Sound, Music and Voice volume (volume.c): Options > Overall Volume becomes three sliders.
  *   - No dream-lab classes in random costumes (random_class.c): AE's shared level0 put the
- *     half-size striker_dream_lab in every level's striker_easy random pool.
+ *     half-size striker_dream_lab in every level's striker_easy random pool. A level's placed
+ *     characters pick their random costume from the level load's spawn seed, the same on every PC
+ *     of a network game (it was the effects RNG, which each PC advances on its own).
+ *   - No crash with many see-through or transparent quads in view (geom_lists.c): their draw lists
+ *     had 2048 unchecked places, and the 2049th transparent quad overwrote a pointer.
  *   - No skybox seams (texture_clamp.c): clamped textures use GL_CLAMP_TO_EDGE, not GL_CLAMP,
  *     whose black border lined every edge of the skybox cube. Textures can be 1024x1024: the
  *     upload's conversion buffer stopped at 256x256. On wide screens the sky box grows enough
@@ -263,6 +267,7 @@ int WINAPI DllMain(void *instance, u32 reason, void *reserved)
 	music_install();
 	hud_scale_install();
 	random_class_install();
+	geom_lists_install();
 	texture_clamp_install();
 	particle_table_install();
 	vertex_light_install();

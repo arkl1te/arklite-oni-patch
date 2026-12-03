@@ -950,11 +950,20 @@ void players_set_spawn_seed(u32 seed)
 
 u32 players_spawn_seed(void) { return g_spawn_seed; }
 
+/* The seed of the level loading now, picked here if the players' walk hasn't yet: a placed character
+ * the level makes before it takes its random costume from this seed (random_class.c) */
+u32 players_load_seed(void)
+{
+	if (g_spawn_seed_due || g_next_spawn_seed_set) g_spawn_seed = choose_spawn_seed();
+	return g_spawn_seed;
+}
+
 /* Only a level load picks a new seed: the game's walk at 0x4f6200 spawns a player in a tick
  * when there's none, and a seed from the clock there would differ on every PC */
 void players_level_begin(void)
 {
 	g_spawn_seed_due = 1;
+	lockstep_level_begin();   /* the path search's neighbour order starts over */
 	char_menu_level_begin();   /* the map scripts' F2 settings start over, before main() */
 	mp_rules_level_begin();    /* and ark_characters_alwaystaunt */
 	dialog_level_begin();
