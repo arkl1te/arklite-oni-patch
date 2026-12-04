@@ -465,8 +465,10 @@ in developer mode, and your character stands still while the player is open, as 
 
 - **Playlist**: "Level music" (whatever the map plays, as without the player) and every music
   track loaded: Oni's soundtrack and atmospheres (`mus_` and `atm_` names), the main theme
-  (`main_menu_win`), and any other track a map played this session. Tracks whose sound isn't in
-  your level0 (cut content) aren't listed. Each shows its length: its intro and every part of its
+  (`main_menu_win`), any other track a map played this session, and every track the scripts on
+  your PC play as music (`sound_music_start`, read at startup from `IGMD` and `CustomLevels`, and
+  from a map's folder when it's downloaded), so mods' music in level0 is listed on every map.
+  Tracks whose sound isn't in your level0 (cut content) aren't listed. Each shows its length: its intro and every part of its
   loop once.
 - **Playing a track** silences the map's own music, which goes on unheard, so the map's scripts
   run as on every other PC. **Eject** (or "Level music") gives you the map's music back.
