@@ -31,10 +31,11 @@
  *
  * Lobby: "Press F3 to be ready" in red, or "Press F3 to be unready" in green, and under it who
  * is ready or the countdown, until the match starts ("Name is ready" in big green letters for a
- * moment when someone readies, draw_ready_said); in red under that, what keeps a joiner out
- * (the two PCs' files differ, net.c). Match (or a two-player game on one PC): the score in the
- * top right corner with the players' names (mp_names.c), best score first, this PC's player in yellow, the match's
- * time left under it when it has a time limit (red in the last 30 s; from 15 s left it grows to the middle of the screen, draw_final_seconds), the result once a limit
+ * moment when someone readies, draw_ready_said); with fewer players than a match needs, "The match will
+ * begin when more players join." in their place (draw_few_players); in red under that, what keeps a joiner out
+ * (the two PCs' files differ, net.c). Match (or a two-player game on one PC): the top left corner
+ * (draw_corner: the score limit, first place and this PC's player's place, the match's
+ * clock under it; from 15 s left the clock grows to the middle of the screen, draw_final_seconds), the result once a limit
  * was reached ("Press fire to go back to the lobby", after net.c's END_GUARD_MS: until then the fire
  * button does nothing and the line counts down in gray), "FIGHT!" for 2 s as a match begins and
  * "SUDDEN DEATH!" (as big, as long) when its time runs out with the lead tied, "1 minute remain..." in
@@ -47,12 +48,12 @@
  *
  * The FPS counter (Options > More... > Display) is here for the same text, but not in the HUD, which is
  * skipped in cutscenes and with the UI hidden: it goes after the console display (0x430430,
- * called at 0x4fbe7c by every frame of the game display 0x4fb480), in the score's corner.
+ * called at 0x4fbe7c by every frame of the game display 0x4fb480), in the top right corner.
  *
- * HUD Centering (Options > More... > Display, hud_scale.c) moves the corners in too: the top right block
- * (FPS, score, time left) and the kill feed (top left) as far as their widest line lets them, so
- * at 100% each ends MARGIN / 2 short of the middle. A block's width only grows while it shows, so
- * it doesn't twitch as lines come and go. */
+ * HUD Centering (Options > More... > Display, hud_scale.c) moves the corners in too: the FPS line (top
+ * right), the top left corner and the kill feed under it as far as their widest line lets them, so
+ * at 100% each ends MARGIN / 2 short of the middle. The FPS line's width only grows while it shows, so
+ * it doesn't twitch. */
 #include "arklite.h"
 
 #define ONgTextContext      (*(void **)0x5ece70)
@@ -90,6 +91,7 @@ __declspec(dllimport) int WINAPI QueryPerformanceFrequency(unsigned long long *)
 #define WHITE   0xffffffffu
 #define YELLOW  0xffffe040u
 #define BLUE    0xff4080ffu
+#define ORANGE  0xfff08000u   /* the HUD's orange (its weapon ring's, TXMPrightRing) */
 #define SHADOW  0xff000000u
 #define HINT_GRAY 0xffa0a0a0u   /* chat.c's "Press ENTER to chat" */
 #define WARMUP_HINT_Y mp_hud_px(4)   /* the F2 hint's top: above the score and "Out of sync" (24) */
@@ -107,12 +109,12 @@ static float g_screen = 1.0f;     /* the screen's height / REFERENCE_HEIGHT, set
 static int g_points, g_fight_points, g_vote_points, g_ready_points;   /* the text's size, "FIGHT!"'s, a vote's first line's, "Name is ready"'s */
 static int g_minute_points;       /* "1 minute remain..."'s */
 static int g_jam_points;          /* Jamming Guns' "Gun jammed!" and its line's */
+static int g_corner_points;       /* the top left corner's names and scores */
 static u8 *g_shade;               /* a vote's panel: black, drawn see-through (hud_solid) */
 static void *g_family_was;        /* the context's family, put back by corner_end */
 
-/* HUD Centering: the top right block's widest line while it shows, the FPS line's, and whether
- * the score was drawn this frame (the FPS line, drawn after the HUD, then goes with it) */
-static int g_right_width, g_fps_width, g_score_drawn, g_right_shift;
+/* HUD Centering: the FPS line's widest while it shows (it alone is in the top right corner) */
+static int g_fps_width;
 
 /* Every glyph: Oni's own text goes to HUD scale (hud_scale.c), which leaves ours as it is */
 static u32 ONI_FC text_sprite(const float *pts, const void *uv)
@@ -136,8 +138,8 @@ static int font_height(void *ctx)
 }
 
 /* One line of text in the context's font, at its own size; x is its left, center or right edge,
- * y the top of the line */
-static void text(const char *s, int x, int y, int align, u32 color)
+ * y the top of the line; with a black shadow down and right unless shadowless (dark text) */
+static void text_as(const char *s, int x, int y, int align, u32 color, int shadowless)
 {
 	void *ctx = ONgTextContext;
 	short rect[4] = { 0 }, at[2];
@@ -149,7 +151,7 @@ static void text(const char *s, int x, int y, int align, u32 color)
 	w = rect[2] - rect[0];
 	if (align == CENTER) x -= w / 2;
 	else if (align == RIGHT) x -= w;
-	for (int pass = 0; pass < 2; pass++) {   /* shadow first */
+	for (int pass = shadowless; pass < 2; pass++) {   /* shadow first */
 		int off = pass ? 0 : mp_hud_px(2);
 		at[0] = (short)(x + off);
 		at[1] = (short)(y + off + height);   /* the point is the line's bottom */
@@ -158,6 +160,8 @@ static void text(const char *s, int x, int y, int align, u32 color)
 	}
 }
 
+static void text(const char *s, int x, int y, int align, u32 color) { text_as(s, x, y, align, color, 0); }
+
 /* "FIGHT!" as a match begins (net.c fight_ms): the HUD's bold font at FIGHT_SCALE times the
  * text's size (a size of its own, big_font.c), centered; it fades out over its last
  * FIGHT_FADE_MS. Returns the y under it. */
@@ -165,6 +169,8 @@ static void text(const char *s, int x, int y, int align, u32 color)
 #define FIGHT_MAX_POINTS 96     /* (a glyph's cell must fit big_font.c's 1024 x 1024 texture) */
 #define FIGHT_FADE_MS    500
 #define VOTE_SCALE       1.35f
+#define CORNER_SCALE     1.20f  /* the top left corner's names and scores (size 7): 2 px under a vote's first line at
+                                 * 1080 px (17 points to 19), in the same rows (user, 2026-12-04) */
 #define READY_SCALE      2.0f   /* "Name is ready": between the text and "FIGHT!" (user, 2026-11-26) */
 #define MINUTE_SCALE     4.0f   /* "1 minute remain..." (user, 2026-11-27: size 4) */
 #define JAM_SCALE        1.30f  /* "Gun jammed!" (user, 2026-11-29: size 7 of docs/arklite-font-sizes.md, the music player's
@@ -295,6 +301,7 @@ static void sizes(void)
 	g_ready_points = (int)(g_points * READY_SCALE + 0.5f);
 	if (g_ready_points > FIGHT_MAX_POINTS) g_ready_points = FIGHT_MAX_POINTS;
 	g_jam_points = (int)(g_points * JAM_SCALE + 0.5f);
+	g_corner_points = (int)(g_points * CORNER_SCALE + 0.5f);
 	g_minute_points = (int)(g_points * MINUTE_SCALE + 0.5f);
 	if (g_minute_points > FIGHT_MAX_POINTS) g_minute_points = FIGHT_MAX_POINTS;
 }
@@ -308,7 +315,7 @@ static u32 corner_begin(void *ctx)
 	sizes();
 	text_multibyte_begin();   /* names and chat beyond ASCII (text.c) */
 	g_family_was = CONTEXT_FAMILY(ctx);
-	CONTEXT_FAMILY(ctx) = big_font_family(g_family_was, g_points, g_fight_points, g_vote_points, g_ready_points, g_minute_points, g_jam_points);
+	CONTEXT_FAMILY(ctx) = big_font_family(g_family_was, g_points, g_fight_points, g_vote_points, g_ready_points, g_minute_points, g_jam_points, g_corner_points);
 	TSrContext_SetSize(ctx, (u32)g_points);   /* that size, else Oni's nearest smaller one */
 	g_line_height = font_height(ctx);
 	return size;
@@ -331,7 +338,7 @@ void mp_hud_prepare(void)
 	if (!g_shade) g_shade = hud_solid(0x8000, "arklite_vote_shade");   /* (made now: none while rollback may rewind) */
 	if (!ctx) return;
 	sizes();
-	big_font_family(CONTEXT_FAMILY(ctx), g_points, g_fight_points, g_vote_points, g_ready_points, g_minute_points, g_jam_points);
+	big_font_family(CONTEXT_FAMILY(ctx), g_points, g_fight_points, g_vote_points, g_ready_points, g_minute_points, g_jam_points, g_corner_points);
 	big_clock_prepare(M3rScreen_Height());   /* (the finale's digits: made now, not as it starts) */
 }
 
@@ -420,20 +427,46 @@ int mp_hud_text_width_plain(const char *s, int n)
 /* The lines in the middle of the screen go one under another from height / 5: each of these
  * draws at y and returns the y under it */
 
+/* Fewer players than a match needs (NET_READY_MIN_PLAYERS; user, 2026-12-04): in their place of the F3
+ * line and the count, "The match will begin" / "when more players join." on two lines, centered, in a
+ * vote's first line's size (size 10 of docs/arklite-font-sizes.md); nobody can ready up (net.c ready_frame) */
+static int draw_few_players(int width, int y)
+{
+	void *ctx = ONgTextContext;
+	int h;
+
+	TSrContext_SetSize(ctx, (u32)g_vote_points);
+	h = font_height(ctx);
+	text("The match will begin", width / 2, y, CENTER, WHITE);
+	text("when more players join.", width / 2, y + h + GAP2, CENTER, WHITE);
+	TSrContext_SetSize(ctx, (u32)g_points);
+	return y + 2 * h + GAP2 + LINE_GAP;
+}
+
 static int draw_lobby(const NetHud *h, int width, int y)
 {
 	char line[128];
-	int x = width / 2;
+	int x = width / 2, watching = players_spectate_wanted() && h->state != NETHUD_LOBBY;
+	int few = h->connected && h->players_known && h->players < NET_READY_MIN_PLAYERS && !h->match_on;
 
-	if (players_spectate_wanted() && h->state != NETHUD_LOBBY)   /* spectators don't ready up (net.c ready_frame) */
+	/* a joiner's warm-up before the host's count came (net.c players_known, a moment as it starts),
+	 * or while its player comes in ("Joining the game...": the host's count leaves it out until then):
+	 * nothing, rather than a count without it or an F3 line that may go at once */
+	if (h->connected && (!h->players_known || h->joining) && h->state != NETHUD_LOBBY) return y;
+	if (watching)   /* spectators don't ready up (net.c ready_frame) */
 		text("Watching: /join to play", x, y, CENTER, WHITE);
-	else if (dev_mode())   /* F3 is a developer key there (common.c dev_mode) */
-		text("Developer mode: F3 is off", x, y, CENTER, RED);
-	else {
-		fmt(line, h->ready ? "Press %s to be unready" : "Press %s to be ready", ak_text(AK_READY));
-		text(line, x, y, CENTER, h->ready ? GREEN : RED);
+	if (few) return draw_few_players(width, watching ? y + g_line_height + GAP4 : y);
+	if (watching) {
+		y += g_line_height + GAP4;
+	} else if (h->connected) {   /* (connecting: the count isn't known, F3 does nothing yet) */
+		if (dev_mode())   /* F3 is a developer key there (common.c dev_mode) */
+			text("Developer mode: F3 is off", x, y, CENTER, RED);
+		else {
+			fmt(line, h->ready ? "Press %s to be unready" : "Press %s to be ready", ak_text(AK_READY));
+			text(line, x, y, CENTER, h->ready ? GREEN : RED);
+		}
+		y += g_line_height + GAP4;
 	}
-	y += g_line_height + GAP4;
 	if (h->match_on)
 		fmt(line, "A match is on: you play when it ends");
 	else if (h->countdown_ms >= 0)
@@ -509,7 +542,7 @@ static int draw_problem(const NetHud *h, int width, int y)
 #define FINAL_GROW_TO   10.0f
 #define FINAL_FADE      3.0f
 #define FINAL_OPACITY   0.35f   /* grown: an LCD mostly see-through (user, 2026-11-26: 20%, 40%, then 35%) */
-static int g_fin_right, g_fin_top, g_fin_frame, g_frame_no;   /* where draw_score's time line would be */
+static int g_fin_left, g_fin_top, g_fin_height, g_fin_frame, g_frame_no;   /* where the corner's clock would be, its line's height */
 
 static int final_on(const NetHud *h, int left)
 {
@@ -524,15 +557,15 @@ static void draw_final_seconds(const NetHud *h, int width, int height)
 	int left = players_time_left(), t;
 	char line[16];
 
-	if (g_fin_frame != g_frame_no || !final_on(h, left)) return;   /* (no corner this frame: the O menu) */
+	if (g_fin_frame != g_frame_no || !final_on(h, left)) return;   /* (no corner this frame) */
 	t = (left + 59) / 60;
 	fmt(line, "%d:%02d", t / 60, t % 60);
 	float secs = (float)left / 60.0f, a = clamp01((FINAL_GROW_FROM - secs) / (FINAL_GROW_FROM - FINAL_GROW_TO));
 	float bright = clamp01(secs / FINAL_FADE);
-	float ink0 = (float)g_line_height * big_clock_ink_per_em(), ink1 = (float)height * 0.5f;
+	float ink0 = (float)g_fin_height * big_clock_ink_per_em(), ink1 = (float)height * 0.5f;
 	float w1 = big_clock_width(line, ink1);
 	if (w1 > width * 0.9f) ink1 *= width * 0.9f / w1;
-	float cx0 = (float)g_fin_right - big_clock_width(line, ink0) * 0.5f, cy0 = (float)(g_fin_top + g_line_height) - ink0 * 0.5f;
+	float cx0 = (float)g_fin_left + big_clock_width(line, ink0) * 0.5f, cy0 = (float)(g_fin_top + g_fin_height) - ink0 * 0.5f;
 	float ink = ink0 + (ink1 - ink0) * a, cx = cx0 + (width * 0.5f - cx0) * a, cy = cy0 + (height * 0.5f - cy0) * a;
 	/* opaque in the corner, FINAL_OPACITY once grown (the shadow gone with the growing), then the fade */
 	float opacity = (1.0f - (1.0f - FINAL_OPACITY) * a) * bright;
@@ -552,51 +585,136 @@ static u32 players_shown(const NetHud *h)
 	return mask;
 }
 
-/* The score's lines in the top right, best score first (ties in slot order; 2026-11-26, a player:
- * "shouldn't the player list sort itself by score?"), anyone watching (/spectate) after them; the
- * kill feed (obituary.c) in the top left */
-static void draw_score(const NetHud *h, int local, int width)
-{
-	char line[64];
-	int x = width - MARGIN, y = MARGIN, left = players_time_left(), order[PLAYERS_MAX], n;
-	u32 shown = players_shown(h);
+/* The top left corner (where the user's mock-up of 2026-12-04 puts things; mp_corner.c draws its pictures, all
+ * Oni's menu art), laid out in px at the mock-up's height, 1080 (corner_px), from MARGIN in and down, the FPS
+ * counter's margins in the top right (user, 2026-12-04):
+ *   - the score limit in a box of the panel's art, as tall as the panel, left of it, the number alone in it
+ *     (a negative limit too: it is reached by suicides); none with no limit (0; user: the panel then starts
+ *     where the box would);
+ *   - the mini-scoreboard on a panel, two rows: "#. Name" and the score at the row's right, a little smaller
+ *     than a vote's first line (CORNER_SCALE; the limit and the clock are in its size, size 10 of
+ *     docs/arklite-font-sizes.md): first place, and under it this PC's
+ *     player's place; this PC's player first: the runner-up under it (user). This PC's player's row is
+ *     highlighted (black to green when first, else black to red; user), wherever it is, its text white and
+ *     the others' orange (none highlighted and all white
+ *     while watching or two players share this PC). Places as the
+ *     ranking has them (best score first, ties in slot order), as the end of a match lists them;
+ *   - under them the match clock, in the same size, from the corner's left: the time left (red in the last 30 s;
+ *     from 15 s left draw_final_seconds grows it to the middle), "Sudden death", in a match without a time
+ *     limit the time played (user), and "0:00" in the warm-up (user).
+ * The kill feed (obituary.c) goes under it. HUD Centering moves the corner in as far as its widest part
+ * lets it, the panel's width growing to its longest line. */
+#define BOX_W       60        /* at least */
+#define BOX_IN      12        /* its number from its sides, at least */
+#define BOX_GAP     6         /* from the box to the panel */
+#define PANEL_W     344       /* at least */
+#define PANEL_H     82
+#define ROW_IN_X    6         /* the rows from the panel's left and right */
+#define ROW_IN_R    7
+#define ROW_Y1      4         /* from the panel's top */
+#define ROW_Y2      43
+#define ROW_H       34
+#define ROW_TEXT_L  16        /* the text in a row, from its left and right */
+#define ROW_TEXT_R  13
+#define CLOCK_MID   108       /* the clock's middle, from the panel's top */
+#define FEED_GAP    24        /* the kill feed under the clock */
 
-	n = players_ranking(shown, order);
-	for (int who = 0; who < PLAYERS_MAX; who++)
-		if ((shown >> who & 1) && players_spectating(who)) order[n++] = who;
-	for (int pass = 0; pass < 2 && !fx_menu_open(); pass++) {   /* measured, then drawn (the O menu has the corner: none) */
-		if (pass) {
-			g_right_shift = hud_center_shift(width, 0, MARGIN + g_right_width, MARGIN / 2);
-			x = width - MARGIN + g_right_shift;
-		}
-		if (show_fps()) y += g_line_height + GAP2;
-		for (int i = 0; i < n; i++) {
-			int who = order[i];
-			if (players_spectating(who)) fmt(line, local == who ? "%s (you, watching)" : "%s (watching)", mp_name(who));
-			else fmt(line, local == who ? "%s (you)   %d" : "%s   %d", mp_name(who), players_score(who));
-			if (pass) text(line, x, y, RIGHT, local == who ? YELLOW : WHITE);
-			else { int w = mp_hud_text_width(line, -1); if (w > g_right_width) g_right_width = w; }
-			y += g_line_height + GAP2;
-		}
-		if (left >= 0) {   /* the match's time limit (sudden death once it ran out with the lead tied) */
-			int t = (left + 59) / 60;
-			if (players_sudden_tick() && !h->over) str_cpy(line, sizeof line, "Sudden death");
-			else fmt(line, "%d:%02d", t / 60, t % 60);
-			if (pass && final_on(h, left)) {   /* the finale draws it (draw_final_seconds) */
-				g_fin_right = x;
-				g_fin_top = y;
-				g_fin_frame = g_frame_no;
-			} else if (pass) text(line, x, y, RIGHT, t <= 30 ? RED : WHITE);
-			else { int w = mp_hud_text_width(line, -1); if (w > g_right_width) g_right_width = w; }
-			y += g_line_height + GAP2;
-		}
-		if (!pass) {
-			if (show_fps() && g_fps_width > g_right_width) g_right_width = g_fps_width;
-			y = MARGIN;
-		}
+static int corner_px(int v)
+{
+	int r = (int)(v * g_screen * (REFERENCE_HEIGHT / 1080.0f) + 0.5f);
+	return r || !v ? r : 1;
+}
+
+/* The top of a line of the context's font whose capitals are centered on mid (Tahoma's capitals are
+ * 0.727 of its ascender, font_height) */
+static int line_top(int mid, int h) { return mid - (int)(h * (1.0f - 0.727f * 0.5f) + 0.5f); }
+
+static void draw_corner(const NetHud *h, int local, int width)
+{
+	void *ctx = ONgTextContext;
+	char line[2][MP_NAME_MAX + 16], score[2][16], clock[24], limit[16];
+	int order[PLAYERS_MAX], n, rows[2] = { -1, -1 }, place[2] = { 0, 0 }, mine = -1, left = players_time_left(), fh;
+	int box = h->score_limit != 0, k = corner_px(2) > 0 ? corner_px(2) : 1, box_w = 0;
+	int panel_x, panel_y = MARGIN, panel_w = corner_px(PANEL_W), panel_h = corner_px(PANEL_H);
+	int row_x, row_h = corner_px(ROW_H), need, shift;
+	u32 clock_color = WHITE;
+
+	n = players_ranking(players_shown(h), order);
+	if (n > 0) rows[0] = order[0], place[0] = 1;
+	for (int i = 0; i < n; i++)
+		if (order[i] == local) mine = i;
+	if (mine > 0) rows[1] = local, place[1] = mine + 1;   /* this PC's player under first place */
+	else if (n > 1) rows[1] = order[1], place[1] = 2;     /* this PC's player first (or none): the runner-up */
+
+	TSrContext_SetSize(ctx, (u32)g_vote_points);   /* (size 10) */
+	fh = font_height(ctx);
+	if (box) {
+		fmt(limit, "%d", h->score_limit);
+		box_w = mp_hud_text_width(limit, -1) + 2 * corner_px(BOX_IN);
+		if (box_w < corner_px(BOX_W)) box_w = corner_px(BOX_W);
+		if (box_w > corner_box_widest()) box_w = corner_box_widest();
 	}
-	g_score_drawn = 1;
-	obit_draw(MARGIN + hud_center_shift(width, 1, MARGIN + obit_width(), MARGIN / 2), MARGIN, local);
+	panel_x = box ? MARGIN + box_w + corner_px(BOX_GAP) : MARGIN;
+	row_x = panel_x + corner_px(ROW_IN_X);
+	TSrContext_SetSize(ctx, (u32)g_corner_points);   /* the names and scores: smaller, in the same rows (user) */
+	int rh = font_height(ctx);
+	need = 0;
+	for (int r = 0; r < 2; r++) {
+		if (rows[r] < 0) continue;
+		fmt(line[r], "%d. %s", place[r], mp_name(rows[r]));
+		fmt(score[r], "%d", players_score(rows[r]));
+		int w = corner_px(ROW_IN_X + ROW_TEXT_L) + mp_hud_text_width(line[r], -1) + corner_px(ROW_TEXT_L) +
+		        mp_hud_text_width(score[r], -1) + corner_px(ROW_TEXT_R + ROW_IN_R);
+		if (w > need) need = w;
+	}
+	if (need > panel_w) panel_w = need;
+	if (panel_w > corner_widest()) panel_w = corner_widest();
+	shift = hud_center_shift(width, 1, panel_x + panel_w, MARGIN / 2);
+	panel_x += shift;
+	row_x += shift;
+
+	corner_panel(panel_x, panel_y, panel_w, panel_h, k);
+	for (int r = 0; r < 2; r++) {
+		int ry = panel_y + corner_px(r ? ROW_Y2 : ROW_Y1), rw = panel_w - corner_px(ROW_IN_X + ROW_IN_R);
+		if (rows[r] < 0) continue;
+		u32 color = mine < 0 || rows[r] == local ? WHITE : ORANGE;   /* (user: this PC's player white, the others orange) */
+		if (rows[r] == local) corner_hilite(row_x, ry, rw, row_h, k, place[r] == 1);
+		text(line[r], row_x + corner_px(ROW_TEXT_L), line_top(ry + row_h / 2, rh), LEFT, color);
+		text(score[r], row_x + rw - corner_px(ROW_TEXT_R), line_top(ry + row_h / 2, rh), RIGHT, color);
+	}
+	TSrContext_SetSize(ctx, (u32)g_vote_points);   /* (the limit and the clock: size 10) */
+	if (box) {   /* left of the panel */
+		int bx = MARGIN + shift;
+		corner_box(bx, panel_y, box_w, panel_h, k);
+		text(limit, bx + box_w / 2, line_top(panel_y + panel_h / 2, fh), CENTER, WHITE);
+	}
+
+	/* the match clock */
+	if (left >= 0) {
+		int t = (left + 59) / 60;
+		if (players_sudden_tick() && !h->over) str_cpy(clock, sizeof clock, "Sudden death");
+		else fmt(clock, "%d:%02d", t / 60, t % 60);
+		if (t <= 30) clock_color = RED;
+	} else if (players_time_played() >= 0) {   /* a match without a time limit: the time played (user) */
+		int t = players_time_played() / 60;
+		fmt(clock, "%d:%02d", t / 60, t % 60);
+	} else {
+		str_cpy(clock, sizeof clock, "0:00");
+	}
+	int clock_x = MARGIN + shift, clock_y = line_top(panel_y + corner_px(CLOCK_MID), fh);   /* (under the box's left edge) */
+	if (final_on(h, left)) {   /* the finale draws it (draw_final_seconds), from here */
+		g_fin_left = clock_x;
+		g_fin_top = clock_y;
+		g_fin_height = fh;
+		g_fin_frame = g_frame_no;
+	} else {
+		text(clock, clock_x, clock_y, LEFT, clock_color);
+	}
+	TSrContext_SetSize(ctx, (u32)g_points);
+
+	/* the kill feed under it */
+	int feed_y = clock_y + fh + corner_px(FEED_GAP);
+	obit_draw(MARGIN + hud_center_shift(width, 1, MARGIN + obit_width(), MARGIN / 2), feed_y, local);
 }
 
 /* The match is over: the result until everyone pressed fire (net.c) */
@@ -734,7 +852,7 @@ static void draw_jam(int width, int height)
 
 	if (!mutators_jammed(net_view_character(), &drops, &reloads)) return;
 	int y = height * 3 / 5;
-	TSrContext_SetSize(ctx, (u32)g_jam_points);   /* (size 7, JAM_SCALE) */
+	TSrContext_SetSize(ctx, (u32)g_jam_points);   /* (size 8, JAM_SCALE) */
 	big_h = font_height(ctx);
 	text("Gun jammed!", width / 2, y, CENTER, RED);
 	if (drops < 3) str_cpy(d, sizeof d, times[drops]);
@@ -869,7 +987,7 @@ static void ONI_FC timer_display(void *timer)
 		text(h.warmup ? "Starting the warm-up..." : "Starting the match...", width / 2, y, CENTER, WHITE);
 		y += g_line_height + LINE_GAP;
 	} else {
-		draw_score(&h, h.state == NETHUD_MATCH ? h.local_player : -1, width);
+		draw_corner(&h, h.state == NETHUD_MATCH ? h.local_player : -1, width);
 		draw_final_seconds(&h, width, height);
 	}
 	if (h.state == NETHUD_MATCH && !h.over && sudden_ms() > 0) y = draw_fight("SUDDEN DEATH!", sudden_ms(), width, y);
@@ -988,16 +1106,13 @@ static void ONI_FC console_display(void)
 		fmt(line, "%d FPS", fps);
 		w = mp_hud_text_width(line, -1);
 		if (w > g_fps_width) g_fps_width = w;
-		if (g_score_drawn) shift = g_right_shift;   /* in line with the score under it */
-		else shift = hud_center_shift(width, 0, MARGIN + g_fps_width, MARGIN / 2);
+		shift = hud_center_shift(width, 0, MARGIN + g_fps_width, MARGIN / 2);
 		text(line, width - MARGIN + shift, MARGIN, RIGHT, WHITE);
 		corner_end(ctx, size);
 		TSrContext_SetColor(ctx, color);
 	} else {
 		g_fps_width = 0;
 	}
-	if (!g_score_drawn) g_right_width = 0;   /* the block is gone: measured anew when it comes back */
-	g_score_drawn = 0;
 }
 
 void mp_hud_install(void)

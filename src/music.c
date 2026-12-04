@@ -6,7 +6,9 @@
  * What plays. The playlist is "Level music" (whatever the map's scripts play, as without the
  * player) and every music ambient loaded: names starting mus_ or atm_ (Oni's soundtrack and
  * atmospheres, sorted as SS2 keeps them), main_menu_win (the main theme) and any other ambient a
- * level started with sound_music_start in this session (a mod map's own track; volume.c tells us).
+ * level started with sound_music_start in this session (a mod map's own track; volume.c tells us),
+ * and every one the scripts on disk play as music, read once at startup (mods' music in level0:
+ * see "The scripts' music").
  * A track is an ambient, as the scripts play music: SS2 plays its in sound, then its loop's parts
  * (permutations) in a random order for as long as it plays. One whose loop has no sound in this
  * level0 (atm_cl08, atm_cl14, atm_ft61 in AE's: cut content) isn't listed.
@@ -76,6 +78,15 @@ __declspec(dllimport) int  WINAPI GetCursorPos(POINT *);
 __declspec(dllimport) int  WINAPI ScreenToClient(void *, POINT *);
 __declspec(dllimport) int  WINAPI GetClientRect(void *, RECT *);
 __declspec(dllimport) u32  WINAPI GetTickCount(void);
+__declspec(dllimport) int  WINAPI CloseHandle(HANDLE);
+__declspec(dllimport) int  WINAPI ReadFile(HANDLE, void *, u32, u32 *, void *);
+__declspec(dllimport) u32  WINAPI GetFileSize(HANDLE, u32 *);
+__declspec(dllimport) void * WINAPI VirtualAlloc(void *, u32, u32, u32);
+__declspec(dllimport) int  WINAPI VirtualFree(void *, u32, u32);
+#define MEM_COMMIT     0x1000
+#define MEM_RESERVE    0x2000
+#define MEM_RELEASE    0x8000
+#define PAGE_READWRITE 0x04
 
 /* ---- Engine -------------------------------------------------------------------------------- */
 
@@ -219,6 +230,11 @@ __declspec(dllimport) u32  WINAPI GetTickCount(void);
 
 #define MAX_TRACKS  320
 #define MAX_LEVEL_TRACKS 32
+#define MAX_SCRIPT_TRACKS 256     /* names the scripts on disk play as music */
+#define MAX_MUSIC_VARS 128        /* ...the words they hand sound_music_start (variables or names) */
+#define MAX_SCANNED 256           /* CustomLevels folders whose scripts were read */
+#define SCAN_DEPTH  6             /* subfolders read this deep */
+#define SCAN_FILE_MAX (4u << 20)  /* a .bsl bigger than this is skipped */
 #define MAX_UNCHECKED 512         /* names unchecked, any level0's */
 #define OWN_MAX     4
 #define HISTORY     32
@@ -241,6 +257,12 @@ static int g_nunchecked;
 static int g_n = 1, g_dirty = 1;
 static char g_levelTracks[MAX_LEVEL_TRACKS][32];   /* sound_music_start's names this session */
 static int g_nlevelTracks;
+static char g_scriptTracks[MAX_SCRIPT_TRACKS][32];   /* the scripts' music names (read once, at startup) */
+static int g_nscriptTracks;
+static char g_musicVars[MAX_MUSIC_VARS][32];
+static int g_nmusicVars;
+static char g_scanned[MAX_SCANNED][64];   /* CustomLevels folders read */
+static int g_nscanned;
 
 static int g_cur;                    /* the entry heard: 0 the level's music */
 static char g_curName[32];           /* ...its name, found again when the list is made again */
@@ -439,7 +461,198 @@ static int listed(const char *name)
 	if (starts_i(name, "mus_") || starts_i(name, "atm_") || str_ieq_n(name, "main_menu_win", 32)) return 1;
 	for (int i = 0; i < g_nlevelTracks; i++)
 		if (str_ieq_n(name, g_levelTracks[i], 32)) return 1;
+	for (int i = 0; i < g_nscriptTracks; i++)
+		if (str_ieq_n(name, g_scriptTracks[i], 32)) return 1;
 	return 0;
+}
+
+/* ---- The scripts' music (user request 2026-12-04) -------------------------------------------- *
+ * Mods' music is mostly in level0 (AE packages put it there: Omega Tournament's ~20 tracks), so
+ * it's loaded on every map, but its names aren't mus_ or atm_. The scripts on disk say which
+ * ambients are music: read once at startup (GameDataFolder\IGMD and CustomLevels, every .bsl),
+ * and a CustomLevels folder not read yet when it's mounted (a map downloaded from a host).
+ *   1. what sound_music_start is given: a "name", or a word (a bare name, or a variable: kept
+ *      as both);
+ *   2. every "name" one of those variables is set to (current_music = "CyberedAcidBox").
+ * Only the names of ambients loaded are listed (playlist_build walks SSgAmbientSounds), so a name
+ * that isn't one (a variable, a typo, a mod not installed) costs nothing. Missed: a name handed
+ * through a function's parameter or put together from pieces; one the level plays is still listed
+ * from then on (music_level_track). */
+
+static int ident_start(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+static int ident_char(char c) { return ident_start(c) || (c >= '0' && c <= '9'); }
+static const char *bsl_space(const char *p) { while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++; return p; }
+
+/* the word at p into out[32] (empty when longer): its length */
+static u32 word_at(const char *p, char *out)
+{
+	u32 n = 0;
+	while (ident_char(p[n])) n++;
+	if (n && n < 32) { for (u32 i = 0; i < n; i++) out[i] = p[i]; out[n] = 0; }
+	else out[0] = 0;
+	return n;
+}
+
+/* the "name" at p (p at its quote) into out[32] (empty when it isn't a name): past its end */
+static const char *string_at(const char *p, char *out)
+{
+	u32 n = 0;
+	int ok = 1;
+	for (p++; *p && *p != '"' && *p != '\n'; p++, n++) {
+		if (!ident_char(*p) || n >= 31) ok = 0;
+		else out[n] = *p;
+	}
+	out[ok && n ? n : 0] = 0;
+	return *p == '"' ? p + 1 : p;
+}
+
+static int name_in(char (*names)[32], int n, const char *name)
+{
+	for (int i = 0; i < n; i++)
+		if (str_ieq_n(names[i], name, 32)) return 1;
+	return 0;
+}
+
+/* Oni's own music, listed anyway (never a variable) */
+static int listed_name(const char *name)
+{
+	return starts_i(name, "mus_") || starts_i(name, "atm_") || str_ieq_n(name, "main_menu_win", 32);
+}
+
+static void script_track(const char *name)
+{
+	if (!name[0] || listed_name(name) || name_in(g_scriptTracks, g_nscriptTracks, name) || g_nscriptTracks == MAX_SCRIPT_TRACKS) return;
+	str_cpy(g_scriptTracks[g_nscriptTracks++], 32, name);
+	g_dirty = 1;
+}
+
+/* pass 1: sound_music_start's names and variables; pass 2: the names those variables are set to */
+static void scan_text(const char *p, int pass)
+{
+	char w[32], s[32];
+	while (*p) {
+		if (*p == '#') { while (*p && *p != '\n') p++; continue; }
+		if (*p == '"') { p = string_at(p, s); continue; }
+		if (!ident_start(*p)) { p++; continue; }
+		p += word_at(p, w);
+		if (pass == 1 && str_ieq_n(w, "sound_music_start", 32)) {
+			const char *q = bsl_space(p);
+			if (*q == '(') q = bsl_space(q + 1);
+			if (*q == '"') string_at(q, s), script_track(s);
+			else if (ident_start(*q)) {
+				word_at(q, s);
+				script_track(s);
+				if (s[0] && !listed_name(s) && !name_in(g_musicVars, g_nmusicVars, s) && g_nmusicVars < MAX_MUSIC_VARS)
+					str_cpy(g_musicVars[g_nmusicVars++], 32, s);
+			}
+		} else if (pass == 2 && w[0] && name_in(g_musicVars, g_nmusicVars, w)) {
+			const char *q = p;
+			while (*q == ' ' || *q == '\t') q++;
+			if (*q == '=' && q[1] != '=') {
+				q = bsl_space(q + 1);
+				if (*q == '"') p = string_at(q, s), script_track(s);
+			}
+		}
+	}
+}
+
+static int scan_file(const char *path, int pass)
+{
+	HANDLE f = CreateFileA(path, 0x80000000 /* GENERIC_READ */, 1 | 2, 0, 3 /* OPEN_EXISTING */, 0x80, 0);
+	u32 size, got = 0;
+	char *buf;
+	if (f == INVALID_HANDLE_VALUE) return 0;
+	size = GetFileSize(f, 0);
+	if (size == 0xffffffffu || !size || size > SCAN_FILE_MAX
+	    || !(buf = VirtualAlloc(0, size + 1, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) {
+		CloseHandle(f);
+		return 0;
+	}
+	ReadFile(f, buf, size, &got, 0);
+	CloseHandle(f);
+	buf[got] = 0;
+	scan_text(buf, pass);
+	VirtualFree(buf, 0, MEM_RELEASE);
+	return 1;
+}
+
+/* every .bsl under dir (ends with '\'): the files read */
+static int scan_dir(const char *dir, int depth, int pass)
+{
+	WIN32_FIND_DATAA fd;
+	char path[MAX_PATH + 4];
+	HANDLE h;
+	int files = 0;
+	if (str_len(dir) + 2 > MAX_PATH) return 0;
+	fmt(path, "%s*", dir);
+	if ((h = FindFirstFileA(path, &fd)) == INVALID_HANDLE_VALUE) return 0;
+	do {
+		u32 n = str_len(fd.cFileName);
+		if (fd.cFileName[0] == '.' || str_len(dir) + n + 2 > MAX_PATH) continue;
+		if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+			if (depth < SCAN_DEPTH) {
+				fmt(path, "%s%s\\", dir, fd.cFileName);
+				files += scan_dir(path, depth + 1, pass);
+			}
+		} else if (n > 4 && str_ieq_n(fd.cFileName + n - 4, ".bsl", 5)) {
+			fmt(path, "%s%s", dir, fd.cFileName);
+			files += scan_file(path, pass);
+		}
+	} while (FindNextFileA(h, &fd));
+	FindClose(h);
+	return files;
+}
+
+static int scanned(const char *folder)
+{
+	u32 n = str_len(folder);
+	for (int i = 0; i < g_nscanned; i++)
+		if (str_len(g_scanned[i]) == n && str_ieq_n(g_scanned[i], folder, n)) return 1;
+	return 0;
+}
+
+static void scanned_add(const char *folder)
+{
+	if (g_nscanned < MAX_SCANNED && !scanned(folder)) str_cpy(g_scanned[g_nscanned++], 64, folder);
+}
+
+/* startup: GameDataFolder\IGMD and every CustomLevels folder */
+static void scripts_scan(void)
+{
+	char data[MAX_PATH], dir[MAX_PATH + 16];
+	WIN32_FIND_DATAA fd;
+	HANDLE h;
+	u32 t0 = GetTickCount();
+	int files = 0;
+
+	if (!GetFullPathNameA("GameDataFolder\\", sizeof data, data, 0) || str_len(data) + 16 > MAX_PATH) return;
+	for (int pass = 1; pass <= 2; pass++) {
+		fmt(dir, "%sIGMD\\", data);
+		files = scan_dir(dir, 0, pass);
+		fmt(dir, "%sCustomLevels\\", data);
+		files += scan_dir(dir, 0, pass);
+	}
+	fmt(dir, "%sCustomLevels\\*", data);
+	if ((h = FindFirstFileA(dir, &fd)) != INVALID_HANDLE_VALUE) {
+		do {
+			if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.') scanned_add(fd.cFileName);
+		} while (FindNextFileA(h, &fd));
+		FindClose(h);
+	}
+	log_msg("music: %d names the scripts play as music (%d .bsl files, %d variables, %u ms)",
+	        g_nscriptTracks, files, g_nmusicVars, GetTickCount() - t0);
+}
+
+/* custom_game.c: CustomLevels\<folder> mounted; read when new, or again when its files changed */
+void music_scripts_folder(const char *folder, int changed)
+{
+	char dir[MAX_PATH];
+	int before = g_nscriptTracks, files = 0;
+	if (!folder[0] || (scanned(folder) && !changed) || !custom_game_folder_path(folder, dir, sizeof dir)) return;
+	scanned_add(folder);
+	for (int pass = 1; pass <= 2; pass++) files = scan_dir(dir, 0, pass);
+	log_msg("music: CustomLevels\\%s's scripts: %d more music names (%d .bsl files)", folder,
+	        g_nscriptTracks - before, files);
 }
 
 /* volume.c: a level's sound_music_start (in a tick: only noted here) */
@@ -1741,6 +1954,7 @@ void music_draw(void)
 void music_install(void)
 {
 	settings_load();
+	scripts_scan();
 	if (!patch_call(ONcPauseMenu_ResumeCall, (u32)SSrChannels_Resume, (u32)channels_resume))
 		log_msg("music: the pause menu's resume call changed, closing it plays paused music again");
 	log_msg("music: player on %s (shuffle %d, repeat %d, playlist %d)", ak_text(AK_MUSIC), g_shuffle, g_repeat, g_showList);

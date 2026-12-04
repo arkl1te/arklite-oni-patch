@@ -205,6 +205,25 @@ static int texel_rgba(u8 *t, int x, int y, u8 *o)
 	return 0;
 }
 
+/* mp_corner.c: texture t's texels as RGBA, row by row (from its pixels in memory, else back from GL);
+ * 0 if it can't be read or has more than max_texels */
+int status_art_rgba(u8 *t, u8 *rgba, int max_texels, int *w, int *h)
+{
+	int tw = TXMP_W(t), th = TXMP_H(t), gw = 0, gh = 0;
+	u32 type = TXMP_TYPE(t);
+
+	if (tw <= 0 || th <= 0 || tw * th > max_texels) return 0;
+	if ((TXMP_FLAGS(t) & TXMP_TEXELS_LOADED) && TXMP_TEXELS(t) && (type <= 2 || type == 7 || type == 8)) {
+		for (int y = 0; y < th; y++)
+			for (int x = 0; x < tw; x++) texel_rgba(t, x, y, rgba + (y * tw + x) * 4);
+	} else if (!smooth_read_rgba(t, rgba, max_texels, &gw, &gh) || gw != tw || gh != th) {
+		return 0;
+	}
+	*w = tw;
+	*h = th;
+	return 1;
+}
+
 /* The four corner parts of ps_oniUI_outline put together into g_art (g_aw x g_ah) */
 static int art_load(void)
 {

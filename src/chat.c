@@ -432,34 +432,11 @@ static const char *class_name(u8 *c)
  * (an AE package's set, a new character) are there too. Each row of moves_table.h (moves.md's
  * inputs) is one of the game's lookups: the move type from the situation, in its collection and
  * the ones it inherits, like Oni.exe's 0x427fd0 (TRrCollection_Lookup) without its random pick
- * among equals (it would draw the game's random numbers). A combo shows only when the move it
+ * among equals (it would draw the game's random numbers): players_anim_lookup. A combo shows only when the move it
  * follows is there (Oni_Combos.c). Names are by animation, so a mod's new animation has none. */
 
-/* The animation col (and the ones after it) plays for type from state with the variant bits var,
- * as 0x427fd0 picks it: the highest variant that fits, the next collection's when it fits better */
-static u8 *col_lookup(u8 *col, u32 type, u32 state, u32 var, int depth)
-{
-	u8 *res = 0, *r;
-	if (!col || depth > 32) return 0;
-	for (u32 i = 0; i < TRAC_COUNT(col); i++) {
-		u8 *a = TRAC_ANIMATION(col, i);
-		if (!a || TRAC_STATE(col, i) != state || TRAM_TYPE(a) != type) continue;
-		if ((TRAM_VARIENT(a) & ~var) || TRAM_FIRST_LEVEL(a) > TRgLevelNumber) continue;
-		if (!res || TRAM_VARIENT(a) > TRAM_VARIENT(res)) res = a;
-	}
-	if ((!res || TRAM_VARIENT(res) != var) && TRAC_PARENT(col)) {
-		r = col_lookup(TRAC_PARENT(col), type, state, var, depth + 1);
-		if (!r) r = col_lookup(TRAC_PARENT(col), type, STATE_ANYTHING, var, depth + 1);
-		if (r && (!res || TRAM_VARIENT(r) > TRAM_VARIENT(res))) res = r;
-	}
-	return res;
-}
-
-static u8 *anim_lookup(u8 *trac, u32 type, u32 state, u32 var)
-{
-	u8 *a = col_lookup(trac, type, state, var, 0);
-	return a ? a : col_lookup(trac, type, STATE_ANYTHING, var, 0);
-}
+/* (players_anim_lookup, players.c: Oni.exe's lookup without its random pick) */
+#define anim_lookup players_anim_lookup
 
 #define MOVE_ROWS (int)(sizeof g_move_rows / sizeof g_move_rows[0])
 

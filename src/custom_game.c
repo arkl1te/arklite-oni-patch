@@ -609,7 +609,13 @@ int custom_game_mount_folder(u32 level, const char *folder)
 	if (!custom_game_level_ini(level)) return 0;
 	str_cpy(want, sizeof want, folder);   /* (folder may be g_mountedFolder, which the mount writes) */
 	scan_custom_levels();
-	if ((i = find_folder(want)) >= 0) return mount_custom_level(&g_custom[i]);
+	if ((i = find_folder(want)) >= 0) {
+		u32 n = str_len(want);
+		int changed = str_len(g_mountedFolder) == n && str_ieq_n(g_mountedFolder, want, n);   /* (a remount: new files) */
+		if (!mount_custom_level(&g_custom[i])) return 0;
+		music_scripts_folder(want, changed);
+		return 1;
+	}
 	log_msg("remount: CustomLevels\\%s has no level files", want);
 	return 0;
 }

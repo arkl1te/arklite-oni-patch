@@ -633,6 +633,66 @@ static void emote_tick(int who, u32 word)
 
 static struct { u8 *anim; } g_busy[PL] TICK_STATE;   /* the busy animation each player's character plays (0: none) */
 
+#define TRAC_STATE(t, i)        (*(u16 *)((t) + 0x1a + 12 * (i)))   /* the situation it's looked up from */
+#define TRAM_FIRST_LEVEL(a)     (*(u16 *)((a) + 0x176))
+#define TRgLevelNumber          (*(u16 *)0x6b8744)
+#define STATE_ANYTHING          1
+#define ACT_VARIENT(a)          (*(u16 *)((a) + 0x1ca0))   /* the character's variant bits now (weapon, combat...) */
+
+/* The animation col (and the ones after it) plays for type from state with the variant bits var,
+ * as 0x427fd0 picks it: the highest variant that fits, the next collection's when it fits better */
+static u8 *col_lookup(u8 *col, u32 type, u32 state, u32 var, int depth)
+{
+	u8 *res = 0, *r;
+	if (!col || depth > 32) return 0;
+	for (u32 i = 0; i < TRAC_COUNT(col); i++) {
+		u8 *a = TRAC_ANIMATION(col, i);
+		if (!a || TRAC_STATE(col, i) != state || TRAM_TYPE(a) != type) continue;
+		if ((TRAM_VARIENT(a) & ~var) || TRAM_FIRST_LEVEL(a) > TRgLevelNumber) continue;
+		if (!res || TRAM_VARIENT(a) > TRAM_VARIENT(res)) res = a;
+	}
+	if ((!res || TRAM_VARIENT(res) != var) && TRAC_PARENT(col)) {
+		r = col_lookup(TRAC_PARENT(col), type, state, var, depth + 1);
+		if (!r) r = col_lookup(TRAC_PARENT(col), type, STATE_ANYTHING, var, depth + 1);
+		if (r && (!res || TRAM_VARIENT(r) > TRAM_VARIENT(res))) res = r;
+	}
+	return res;
+}
+
+/* Oni.exe's 0x427f00 (TRrCollection_Lookup: from state, else from any state) without 0x427fd0's
+ * random pick among equals, which would draw the game's random numbers; the variant it gives is the
+ * same. Also chat.c's move list. */
+u8 *players_anim_lookup(u8 *trac, u32 type, u32 state, u32 var)
+{
+	u8 *a = col_lookup(trac, type, state, var, 0);
+	return a ? a : col_lookup(trac, type, STATE_ANYTHING, var, 0);
+}
+
+/* Busy animation a as the character plays it now, with its weapon: every tick Oni (0x4eb1a0,
+ * ONrCharacter_UpdateAnimationForVarient) looks the playing animation's type up from its state with the
+ * character's variant bits (+0x1ca0) and stitches to what it finds when that has a higher variant. With
+ * a pistol in hand KONOKOwatch_idle became KONPISwatch_start at once, which busy_tick took for something
+ * else taking over: it started the watch again, and again (user, 2026-12-04: "it seems to reset
+ * constantly"). So: a's own with the variant that lookup gives (same type, same states; KONPISwatch_idle,
+ * KONRIFwatch_idle), a itself when it has it already, 0 when the class has none (then it isn't played). */
+static u8 *busy_varient(u8 *c, u8 *act, u8 *a)
+{
+	u8 *trac = ONCC_ANIMATIONS(CHR_CLASS(c)), *want;
+	u32 var = ACT_VARIENT(act), wv;
+
+	want = players_anim_lookup(trac, TRAM_TYPE(a), ACT_FROM_STATE(act), var);
+	wv = want ? TRAM_VARIENT(want) : 0;
+	if (TRAM_VARIENT(a) >= wv) return a;
+	for (u8 *t = trac; t; t = TRAC_PARENT(t))
+		for (u32 i = 0; i < TRAC_COUNT(t); i++) {
+			u8 *b = TRAC_ANIMATION(t, i);
+			if (b && TRAM_TYPE(b) == TRAM_TYPE(a) && TRAM_FROM(b) == TRAM_FROM(a) && TRAM_TO(b) == TRAM_TO(a) &&
+			    TRAM_VARIENT(b) == wv && !(TRAM_VARIENT(b) & ~var) && TRAM_FIRST_LEVEL(b) <= TRgLevelNumber)
+				return b;
+		}
+	return 0;
+}
+
 static int name_is(u8 *a, const char *want)
 {
 	const char *n = TMrInstance_GetInstanceName(a);
@@ -647,8 +707,9 @@ static int has_act(const char *n)
 	return 0;
 }
 
-/* The busy animations character c can play (see above), its chain child first; returns how many */
-static int busy_anims(u8 *c, u8 **out)
+/* The busy animations character c can play (see above), its chain child first, each with the
+ * character's variant (busy_varient: the weapon in hand); returns how many */
+static int busy_anims(u8 *c, u8 *act, u8 **out)
 {
 	static const char *const named[] = { "KONOKOwatch_idle", "COMGUYtalk_radio" };
 	int n = 0;
@@ -657,20 +718,23 @@ static int busy_anims(u8 *c, u8 **out)
 		for (u8 *trac = ONCC_ANIMATIONS(CHR_CLASS(c)); trac; trac = TRAC_PARENT(trac))
 			for (u32 i = 0; i < TRAC_COUNT(trac); i++) {
 				u8 *a = TRAC_ANIMATION(trac, i);
-				if (a && name_is(a, named[k])) { out[0] = a; return 1; }
+				if (a && name_is(a, named[k])) {
+					if (!(out[0] = busy_varient(c, act, a))) return 0;
+					return 1;
+				}
 			}
 	for (u8 *trac = ONCC_ANIMATIONS(CHR_CLASS(c)); trac; trac = TRAC_PARENT(trac))
 		for (u32 i = 0; i < TRAC_COUNT(trac) && n < BUSY_ACTS_MAX; i++) {
 			u8 *a = TRAC_ANIMATION(trac, i);
 			int dup = 0;
 			if (!a || TRAM_FROM(a) != STATE_STANDING || TRAM_TO(a) != STATE_STANDING || TRAM_VARIENT(a) ||
-			    !has_act(TMrInstance_GetInstanceName(a)) || !idle_fits(c, a)) continue;
+			    !has_act(TMrInstance_GetInstanceName(a)) || !idle_fits(c, a) || !(a = busy_varient(c, act, a))) continue;
 			for (int j = 0; j < n; j++) dup |= out[j] == a;
 			if (!dup) out[n++] = a;
 		}
 	if (!n) {   /* none of its own (the Ninjas: strikercore's acts are a taller body's): Comguy's radio */
 		u8 *a = 0;
-		if (!TMrInstance_GetDataPtr(TAG_TRAM, named[1], (void **)&a) && a) out[n++] = a;
+		if (!TMrInstance_GetDataPtr(TAG_TRAM, named[1], (void **)&a) && a && (a = busy_varient(c, act, a))) out[n++] = a;
 	}
 	return n;
 }
@@ -723,7 +787,7 @@ static void busy_tick(int who, const u32 *rec)
 	if (again ? ACT_ANIM_FRAME(act) + 2 < TRAM_FRAMES(cur)   /* playing: until just before its end */
 	          : ACT_FROM_STATE(act) != STATE_STANDING || (ACT_ANIM_TYPE(act) != ANIM_STAND && ACT_ANIM_TYPE(act) != ANIM_IDLE))
 		return;
-	if (!(n = busy_anims(c, list))) return;
+	if (!(n = busy_anims(c, act, list))) return;
 	a = list[0];
 	if (n > 1) {   /* a random act, never the one that just played */
 		u32 k = busy_hash(GS_TICK(gs) * 8 + (u32)who) % (u32)n;
@@ -1675,6 +1739,12 @@ int players_time_left(void)
 	if (!g_limits_on || !g_limit_ticks || !ONgGameState) return -1;
 	played = GS_TICK(ONgGameState) - g_limit_start;
 	return played >= g_limit_ticks ? 0 : (int)(g_limit_ticks - played);
+}
+
+int players_time_played(void)
+{
+	if (!g_limits_on || !ONgGameState) return -1;
+	return (int)((g_over_tick ? g_over_tick : GS_TICK(ONgGameState)) - g_limit_start);
 }
 
 /* Better placed: nearer the score limit (the lower score with a negative one) */

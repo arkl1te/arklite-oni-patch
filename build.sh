@@ -36,9 +36,9 @@ SRC_HASH="$(hash_of "$SRC_FILES")"
 # here (a new one too) is game code; the headers are, since game code includes them.
 CLIENT_FILES="src/bench.c src/big_font.c src/bug.c src/chat.c src/crash_log.c src/flare_depth.c src/fx_menu.c
 src/geom_lists.c src/helper.c src/hud_scale.c src/hud_smooth.c src/keys.c src/lagometer.c src/loader.c src/map_preview.c
-src/menu_scale.c src/menu_text.c src/menu_wheel.c src/more_options.c src/motion_blur.c src/mp_board.c src/mp_hud.c
+src/menu_scale.c src/menu_text.c src/menu_wheel.c src/more_options.c src/motion_blur.c src/mp_board.c src/mp_corner.c src/mp_hud.c
 src/mp_menu.c src/mp_names.c src/music.c src/oni_4gb.c src/options.c src/realbink.def src/report.c src/screenshot.c
-src/sprite_aspect.c src/status_icon.c src/stun.c src/sysinfo.c src/test_build.c src/text.c src/texture_clamp.c src/upnp.c
+src/sprite_aspect.c src/status_icon.c src/stun.c src/sysinfo.c src/test_build.c src/text.c src/texture_clamp.c src/texture_filter.c src/upnp.c
 src/version_label.c src/vertex_light.c src/volume.c src/weapon_check.c src/window_pos.c console.sh"
 for f in $CLIENT_FILES; do
 	printf '%s\n' "$SRC_FILES" | grep -qxF "$f" || { echo "error: build.sh CLIENT_FILES names $f, which isn't a source file" >&2; exit 1; }
@@ -66,7 +66,7 @@ CC=(clang --target=i686-pc-windows-msvc -O2 -Wall -Wno-unused-parameter
 	-nostdlib -fuse-ld=lld -shared -Ibuild "-DARKLITE_VERSION=\"$BUILD\"" "-DARKLITE_SRC_HASH=0x$SRC_HASH"
 	"-DARKLITE_GAME_HASH=0x$GAME_HASH" "-DARKLITE_CLIENT_HASH=0x$CLIENT_HASH")
 "${CC[@]}" "${TEST[@]}" -Wl,/entry:DllMain,/out:$OUT/Arklite.dll \
-	src/arklite.c src/common.c src/custom_game.c src/level0_swap.c src/mp_menu.c src/volume.c src/more_options.c src/hud_scale.c src/hud_smooth.c src/random_class.c src/geom_lists.c src/texture_clamp.c src/particle_table.c src/char_limit.c src/lockstep.c src/live_menu.c src/players.c src/items.c src/respawn_fx.c src/mp_rules.c src/obituary.c src/regen.c src/net.c src/mp_hud.c src/char_menu.c src/mp_names.c src/chat.c src/menu_wheel.c src/mp_board.c src/vertex_light.c src/spin_particle.c src/bench.c src/crash_log.c src/heap_check.c src/rollback.c src/upnp.c src/stun.c src/helper.c src/screenshot.c src/keys.c src/options.c src/menu_scale.c src/menu_text.c src/photo.c src/server.c src/report.c src/sysinfo.c src/lagometer.c src/bug.c src/flare_depth.c src/invis.c src/fx_menu.c src/motion_blur.c src/sprite_aspect.c src/mutators.c src/big_font.c src/text.c src/window_pos.c src/test_build.c src/version_label.c src/level0_patch.c src/dialog.c src/mods.c src/weapon_check.c src/map_preview.c src/status_icon.c src/music.c src/oni_4gb.c build/zstd_ark.o build/kernel32.lib build/user32.lib build/ws2_32.lib build/gdi32.lib
+	src/arklite.c src/common.c src/custom_game.c src/level0_swap.c src/mp_menu.c src/volume.c src/more_options.c src/hud_scale.c src/hud_smooth.c src/random_class.c src/geom_lists.c src/texture_clamp.c src/particle_table.c src/char_limit.c src/lockstep.c src/live_menu.c src/players.c src/items.c src/respawn_fx.c src/mp_rules.c src/obituary.c src/regen.c src/net.c src/mp_hud.c src/mp_corner.c src/char_menu.c src/mp_names.c src/chat.c src/menu_wheel.c src/mp_board.c src/vertex_light.c src/texture_filter.c src/spin_particle.c src/bench.c src/crash_log.c src/heap_check.c src/rollback.c src/upnp.c src/stun.c src/helper.c src/screenshot.c src/keys.c src/options.c src/menu_scale.c src/menu_text.c src/photo.c src/server.c src/report.c src/sysinfo.c src/lagometer.c src/bug.c src/flare_depth.c src/invis.c src/fx_menu.c src/motion_blur.c src/sprite_aspect.c src/mutators.c src/big_font.c src/text.c src/window_pos.c src/test_build.c src/version_label.c src/level0_patch.c src/dialog.c src/mods.c src/weapon_check.c src/map_preview.c src/status_icon.c src/music.c src/oni_4gb.c build/zstd_ark.o build/kernel32.lib build/user32.lib build/ws2_32.lib build/gdi32.lib
 "${CC[@]}" -Wl,/entry:DllMain,/def:src/realbink.def,/out:$OUT/realbink.dll \
 	src/loader.c build/kernel32.lib
 rm -f "$OUT"/Arklite.lib "$OUT"/Arklite.exp "$OUT"/realbink.lib "$OUT"/realbink.exp a.lib

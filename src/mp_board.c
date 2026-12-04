@@ -44,7 +44,8 @@
  * 19, was 22); players who left in blue with "(left)" after the name, no ping and no Mute box (their
  * score stays on the board; not a place its PC moved from with /spectate: it's listed where it is now);
  * then the result once the match is over (no warm-up line, user 2026-12-01). When anyone watches (/spectate), "Spectators" and their names in one row at the area's bottom
- * (user, 2026-12-01): no commas, this PC's own in white, the row moving slowly left to right
+ * (user, 2026-12-01): no commas, this PC's own in white, a queued spectator's place to play after its name ("(1)",
+ * the number green), the row moving slowly left to right
  * (TICKER_PX_S) and coming round again; a row wider than the area gets a large space after its last
  * name (TICKER_END_W), so the list's end shows. Characters are drawn only whole inside the area.
  * This PC's player in white, the others orange.
@@ -409,15 +410,23 @@ static void text_clipped(const char *s, int x, int y, u32 color)
 	DCrDrawText(g_dc, part, 0, point);
 }
 
-/* The spectators' names in one row at y, moving slowly left to right (see the top) */
+/* The spectators' names in one row at y, moving slowly left to right (see the top). A spectator in the
+ * queue to play (net.c "The queue to play") has its place after its name, "(1)" the next to play: the
+ * number green, the parentheses gray (user, 2026-12-04). */
 static void draw_spectators(const NetHud *h, int y)
 {
-	int who[NET_SLOTS], w[NET_SLOTS], n = 0, total = 0, period, off;
+	int who[NET_SLOTS], w[NET_SLOTS], nw[NET_SLOTS], place[NET_SLOTS], n = 0, total = 0, period, off;
+	char num[NET_SLOTS][8];
 
 	for (int k = 0; k < NET_SLOTS; k++) {
 		if (!listed(h, k) || !spectator(h, k)) continue;
 		who[n] = k;
-		w[n] = ui_text_width(mp_name(k)[0] ? mp_name(k) : "?");
+		nw[n] = w[n] = ui_text_width(mp_name(k)[0] ? mp_name(k) : "?");
+		place[n] = h->state != NETHUD_OFF ? net_queue_place(k) : 0;
+		if (place[n] > 0) {
+			fmt(num[n], "%d", place[n]);
+			w[n] += ui_text_width(" (") + ui_text_width(num[n]) + ui_text_width(")");
+		}
 		total += w[n] + (n ? TICKER_GAP_W : 0);
 		n++;
 	}
@@ -427,9 +436,18 @@ static void draw_spectators(const NetHud *h, int y)
 	for (int x0 = off - period; x0 < AREA_W; x0 += period) {
 		int x = x0;
 		for (int i = 0; i < n && x < AREA_W; i++) {
-			if (x + w[i] > 0)
+			if (x + w[i] > 0) {
 				text_clipped(mp_name(who[i])[0] ? mp_name(who[i]) : "?", x, y,
 				             h->state != NETHUD_OFF && who[i] == h->local_player ? WHITE : UI_ORANGE);
+				if (place[i] > 0) {
+					int px = x + nw[i];
+					text_clipped(" (", px, y, UI_GRAY);
+					px += ui_text_width(" (");
+					text_clipped(num[i], px, y, GREEN);
+					px += ui_text_width(num[i]);
+					text_clipped(")", px, y, UI_GRAY);
+				}
+			}
 			x += w[i] + TICKER_GAP_W;
 		}
 	}

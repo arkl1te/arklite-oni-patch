@@ -802,6 +802,7 @@ static u32 g_move_seq;                 /* joiner: its moves so far (HELLO.move),
 static u32 g_spect_names;              /* joiner: the spectators' places the host's PKT_NAMES names (bits PLS..) */
 static int g_queue_want;               /* joiner: its spectator is in the queue to play (/join on a full roster) */
 static int g_queue_pos, g_queue_len;   /* joiner: its place in the queue (0: not known yet), and the queue's length */
+static u8 g_queue_all[NPL];            /* joiner: every spectator's place in the queue, as the host last sent it (0: not in it) */
 static int g_queue_open;               /* joiner: the host says a player's place can be taken now */
 static u32 g_queue_tried;              /* joiner: when the queue's first last asked for a player's place */
 static u32 g_queue_ticket;             /* host: the queue's tickets so far */
@@ -2995,6 +2996,15 @@ static int place_open(void)
 	return 0;
 }
 
+/* Place who's place in the queue to play, from 1 (the next to play), 0 if it isn't in it: the F1
+ * screen's Spectators row (mp_board.c), on every PC (a joiner has the host's word of it, PKT_STATUS) */
+int net_queue_place(int who)
+{
+	if (who < 0 || who >= NPL || g_mode == NET_OFF) return 0;
+	if (g_mode == NET_HOST) return queue_pos(who);
+	return g_queue_all[who];
+}
+
 /* host: what link l's PKT_STATUS says: its spectator wants a player's place, or no longer */
 static void queue_set(int l, int want)
 {
@@ -3011,6 +3021,7 @@ static void queue_set(int l, int want)
 /* joiner: the host's PKT_STATUS: the queue as it stands */
 static void queue_heard(const u8 *queue, int open)
 {
+	memcpy(g_queue_all, queue, NPL);
 	g_queue_open = open;
 	int pos = g_slot >= 0 && g_slot < NPL ? queue[g_slot] : 0, len = 0;
 	for (int q = 0; q < NPL; q++) len = queue[q] > len ? queue[q] : len;
@@ -8800,6 +8811,17 @@ static int newcomers(void)
 static int g_ready_ask;   /* chat.c's /ready (1) or /unready (2), for the next ready_frame */
 static int g_ded_played;  /* host, dedicated: someone played in (or came to) this warm-up since it last started empty */
 
+/* Enough players to ready up (NET_READY_MIN_PLAYERS; user, 2026-12-04): with fewer, F3 and /ready do
+ * nothing, the HUD says "The match will begin when more players join." instead of the F3 line, and a
+ * player who was ready is unready again. 1 enough, 0 not, -1 not known: a joiner that hasn't heard the
+ * host's count since this level began (it starts at 1: g_lobby_players) neither readies nor unreadies. */
+static int ready_allowed(void)
+{
+	if (g_mode == NET_HOST) return ready_players() >= NET_READY_MIN_PLAYERS;
+	if (!g_host_heard) return -1;
+	return g_lobby_players >= NET_READY_MIN_PLAYERS;
+}
+
 /* /ready, /unready: what F3 does, typed (F3 is a developer key in Oni's developer mode, which only a
  * test build allows in network games; user, 2026-11-16). 0: asked, else why not. */
 const char *net_ready_command(int on)
@@ -8808,6 +8830,7 @@ const char *net_ready_command(int on)
 	if (g_state == S_RUN && !g_warm) return "The match is on: readying is for the lobby and the warm-up.";
 	if (g_state != S_LOBBY && g_state != S_RUN) return "Not now: the game is starting.";
 	if (players_spectate_wanted() && g_state != S_LOBBY) return "Spectators don't ready up (/join plays).";
+	if (on && ready_allowed() != 1) return "The match will begin when more players join.";
 	if ((on != 0) == (g_ready != 0)) return on ? "You're ready already." : "You're not ready.";
 	g_ready_ask = on ? 1 : 2;
 	return 0;
@@ -8829,6 +8852,17 @@ static int ready_frame(u32 now)
 		if (g_ready) {
 			g_ready = 0;
 			log_msg("net: not ready (spectating)");
+			if (g_mode == NET_JOIN) send_hello();
+			else send_lobby_all(0);
+		}
+	}
+	/* too few players: no F3, and a "ready" taken back (ready_allowed) */
+	{
+		int allowed = ready_allowed();
+		if (allowed != 1) f3 = 0;
+		if (!allowed && g_ready) {
+			g_ready = 0;
+			log_msg("net: not ready (fewer than %d players)", NET_READY_MIN_PLAYERS);
 			if (g_mode == NET_JOIN) send_hello();
 			else send_lobby_all(0);
 		}
@@ -8884,7 +8918,7 @@ static int ready_frame(u32 now)
 		}
 	}
 	u32 players = ready_players(), ready = lobby_ready();
-	int enough = g_state != S_LOBBY && players >= 2 && ready * 100 >= players * 51;
+	int enough = g_state != S_LOBBY && players >= NET_READY_MIN_PLAYERS && ready * 100 >= players * 51;
 	if (enough && !g_countdown_end) {
 		g_countdown_end = now + COUNTDOWN_MS;
 		if (!g_countdown_end) g_countdown_end = 1;
@@ -8999,6 +9033,7 @@ void net_hud(NetHud *h)
 		stun_text(g_sock, h->punch_me);
 	if (g_mode == NET_HOST) {
 		h->connected = 1;
+		h->players_known = 1;
 		h->players = ready_players();
 		h->ready_count = lobby_ready();
 		if (g_countdown_end) h->countdown_ms = (int)(g_countdown_end - now) > 0 ? (int)(g_countdown_end - now) : 0;
@@ -9006,6 +9041,7 @@ void net_hud(NetHud *h)
 			if (g_link[l].used) h->ping_ms[l] = g_link[l].ping;
 	} else {
 		h->connected = g_host_heard || g_state != S_LOBBY;
+		h->players_known = g_host_heard;
 		h->players = g_lobby_players;
 		h->ready_count = g_lobby_ready;
 		if (g_lobby_countdown != 0xffffffffu) {
@@ -12375,6 +12411,7 @@ void net_menu_join_as(const char *address, int watch)
 	g_watch_want = watch != 0;
 	g_move_asked = 0;
 	g_queue_want = g_queue_pos = g_queue_len = g_queue_open = 0;
+	memset(g_queue_all, 0, sizeof g_queue_all);
 	players_spectate_want(g_watch_want);
 	set_char_rules(NET_CHARS_ALL, "joining: until the host's come,");
 	if (g_qsock != INVALID_SOCKET) {   /* the game goes on with it (see "Hole punching") */

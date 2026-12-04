@@ -47,6 +47,9 @@ __declspec(dllimport) u32    WINAPI GetFileSize(HANDLE, u32 *);
 __declspec(dllimport) void * WINAPI VirtualAlloc(void *, u32, u32, u32);
 __declspec(dllimport) int    WINAPI VirtualFree(void *, u32, u32);
 void *memcpy(void *, const void *, unsigned);
+/* texture_filter.c, run from here: both are drawing only (client files, see build.sh) */
+void texture_filter_frame(void);
+void texture_filter_level_end(void);
 
 #define ONrLevel_GetCurrent ((u16 (ONI_FC *)(void))0x5054c0)
 #define ONgGameState        (*(u8 **)0x5ece7c)
@@ -482,6 +485,7 @@ void vertex_light_install(void)
  * group copied by sound_ready would keep the freed list of its permutations. */
 void vertex_light_level_end(void)
 {
+	texture_filter_level_end();
 	drop();
 	g_level = 0;
 	g_agqg = 0;
@@ -506,9 +510,11 @@ static u8 *current_level(void)
 
 void vertex_light_frame(void)
 {
-	u8 *agqg = current_level();
+	u8 *agqg;
 	float seconds;
 
+	texture_filter_frame();
+	agqg = current_level();
 	if (!agqg || (!g_count && !g_sound_count)) return;
 	seconds = (float)*(u32 *)(ONgGameState + GS_TICK) * (1.0f / 60.0f);
 	sounds_frame(*(u32 *)(ONgGameState + GS_TICK), seconds);

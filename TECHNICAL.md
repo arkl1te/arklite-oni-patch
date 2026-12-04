@@ -305,6 +305,11 @@ Catwalk writes these next to the level, and Arklite reads them:
   that lights with the same timing flicker differently. Every PC plays the sound on the same tick.
 - `spinparticles.bin`: particles in a spinning group turn with it, in step with the group's
   geometry. Decals stay where they are.
+- `texfilters.bin`: textures with moving scan lines or a sweep line over them (texture_filter.c).
+  Every frame a GLSL pass draws the texture's own pixels (read back once) with the lines into the
+  texture Oni draws with, so walls, decals, furniture and animation frames all show them, lit and
+  blended as before. The lines stop while the game is paused. Textures of level 0 get their own
+  pixels back when the level ends. Without GLSL or framebuffer objects the textures stay plain.
 
 A sky (ONSK) with a sixth texture draws it as a floor under the box. The game's own skies have
 five, so they look as before.
@@ -839,11 +844,14 @@ Use the host's IP. On one PC, join `127.0.0.1`; `-noswitch` keeps both in window
 Until a second player comes, you play the map alone (a joiner's first moments too, as player 2).
 Then the level reloads on every PC into the **warm-up**: everyone sees each other and fights, in
 step, with no limits. Kills are counted, but the match starts from 0. Press **F3** to be ready ("Press F3 to be ready"
-turns from red to green; F3 again to be unready). Everyone sees "*Name* is ready", in the chat and for
+turns from red to green; F3 again to be unready). With fewer than 2 players, "The match will begin when more players
+join." shows instead: F3 and `/ready` do nothing, and a player who was ready is unready again when the others leave. Everyone sees "*Name* is ready", in the chat and for
 a moment in big green letters under the ready line. When more than half of the players are ready, a
 7-second countdown starts (it stops if someone unreadies). At 0 the level reloads on every PC and
-the match begins. The score (kills; dying on your own costs a point) is in the top right corner,
-best first, with the time left under it during the match. With one minute left (in a match longer than
+the match begins. The score (kills; dying on your own costs a point) is in the top left corner: the score limit
+on the left (none without one), then first place and, under it, your place ("2. Name" and the score; the runner-up when
+you're first), your row highlighted (black to green when you're first, black to red when not) with its text white, the others' orange. Under it the time left (in a
+match without a time limit the time played; 0:00 in the warm-up), and under that the kill feed. With one minute left (in a match longer than
 that), **"1 minute remain..."** shows in big blue letters for 3 seconds, with Oni's unused low health beep. From 15 seconds left the time left turns into
 Forsaken's countdown digits (red bevelled bars) and moves to the middle of the screen, growing until it's half the screen tall at 10
 seconds and see-through (35%) as it grows, and fades out over the last 3 (as UT's SuperDomination moves it).
@@ -898,10 +906,11 @@ use now is gray).
 
 - **Scoreboard**: the time left (before the match, the time limit) and the score limit on top, then every
   player's name, score and ping to the host (yellow past 150 ms), best score first. The host is marked. A player who left keeps their
-  score there, in blue and marked "(left)", with no ping or Mute box; the score in the top right corner lists only
+  score there, in blue and marked "(left)", with no ping or Mute box; the score in the top left corner ranks only
   the players still in the game. Tick **Mute** next to a player to hide their chat messages (until you untick it or
   close Oni). Under **Spectators** at the bottom, the spectators' names move slowly along one row; a row too long
-  for the box has a wide gap after its last name.
+  for the box has a wide gap after its last name. A spectator in the queue to play has its place after its name:
+  "(1)" is the next to play.
 - **Call Vote**: the host's multiplayer maps (its `CustomLevels` maps with two or more player spawn points) beside
   the selected map's preview (its folder's `preview.png`, `.jpg`, `.jpeg` or `.bmp`, or the picture its `level.ini`
   names under `[level] preview`, looked for on your PC: "?" when you don't have the map). Double-click a map to

@@ -466,6 +466,7 @@ u32  net_host_char_rules_saved(void);
 void net_menu_join(const char *address);   /* host[:port] */
 void net_menu_join_as(const char *address, int watch);   /* watch: the Join page's Spectate */
 const char *net_spectate_move(int on);   /* a joiner's /spectate (1), /join (0): the line to show; 0 on the host */
+int  net_queue_place(int who);            /* place who's place in the queue to play, from 1; 0: not in it */
 /* A dedicated server (server.c): hosting, with this PC's own player always watching and never
  * counted as one of the players; no drawing, no sound, a console for the admin */
 void net_menu_dedicated(u32 port, const char *name, u32 max_players, u32 time_limit, int score_limit, u32 char_rules);
@@ -564,6 +565,7 @@ int  net_game_info(NetServerInfo *out, u32 *since_ms);
 int  net_char_image(u32 index, u8 *img);   /* the character's state without drawing's fields; 0 if not in use */
 u32  net_update(u32 count, void *actions, u32 *ticks_run);   /* the game update while it's on */
 void net_tick_done(void);      /* after every tick */
+#define NET_READY_MIN_PLAYERS 2   /* fewer players: no F3, "The match will begin when more players join." (net.c ready_frame) */
 enum { NETHUD_OFF, NETHUD_LOBBY, NETHUD_STARTING, NETHUD_MATCH };
 typedef struct {
 	int state;                 /* NETHUD_* */
@@ -574,6 +576,7 @@ typedef struct {
 	int warmup;                /* the synced session is the warm-up, not the match */
 	int match_on;              /* lobby: a match is on without this PC, it plays from the next one */
 	u32 players, ready_count, needed;
+	int players_known;         /* players is the host's count (a joiner: heard since this level began) */
 	int countdown_ms;          /* -1: none */
 	u32 problem;               /* NETBAD_*: what keeps the joiner out (joiner: of the host's game; host: a joiner) */
 	int desynced;              /* a state hash differed in this match */
@@ -837,7 +840,7 @@ void  big_clock_draw(const char *s, float cx, float cy, float ink, u32 rgb, u32 
 /* The family to draw with: family itself, or a copy with Tahoma points (plain and bold),
  * big_points, vote_points, ready_points and minute_points (bold) appended where family lacks them, made from the system's Tahoma */
 void *big_font_family(void *family, int points, int big_points, int vote_points, int ready_points, int minute_points,
-                      int jam_points);
+                      int jam_points, int corner_points);
 void *big_font_private(void *font);   /* a font's private data: big_font.c's own, or Oni's */
 u16   big_font_unicode(int code);      /* a byte of Oni's text (its font's code page) as Unicode, 0: none */
 int  mp_hud_text_width(const char *s, int n);   /* the first n characters (n < 0: all), trailing spaces included */
@@ -872,6 +875,15 @@ void status_icons_prepare(void);          /* hud_textures_prepare: before rollba
 void status_icons_frame(void);            /* mp_names.c, each frame: icons come and go */
 int  status_icon_shown(int who);
 int  status_icon_draw(int who, int x, int bottom);   /* centred on x over bottom; returns its top */
+int  status_art_rgba(u8 *t, u8 *rgba, int max_texels, int *w, int *h);   /* a TXMP's texels as RGBA (memory or GL) */
+
+/* ---- mp_corner.c: the pictures of the HUD's top left corner (mp_hud.c draws its text) ---------- */
+void corner_prepare(void);                                   /* hud_textures_prepare: before rollback starts */
+int  corner_widest(void);                                    /* the panel's widest picture */
+void corner_panel(int x, int y, int w, int h, int k);        /* the mini-scoreboard's panel, k px a texel at its edges */
+void corner_hilite(int x, int y, int w, int h, int k, int first);   /* this PC's player's row (first place: green, else red) */
+void corner_box(int x, int y, int w, int h, int k);          /* the score limit's box (the panel's art) */
+int  corner_box_widest(void);                                /* the box's widest picture */
 int  chat_typing_command(void);           /* chat.c: the chat is open on a line that starts with / */
 int  live_menu_screen(void);              /* live_menu.c: the pause menu or the F1 screen is up (not a console page) */
 int  smooth_read_rgba(u8 *texture, u8 *rgba, int max_texels, int *w, int *h);   /* hud_smooth.c: a texture back from GL */
@@ -1073,8 +1085,10 @@ void players_set_limits(int on, u32 ticks, int score);
 u32  players_over_tick(void);                 /* tick + 1 in which a limit was reached, 0: not over */
 u32  players_sudden_tick(void);               /* tick + 1 in which the time ran out with the lead tied (sudden death), 0: not */
 int  players_time_left(void);                 /* ticks, -1: no time limit */
+int  players_time_played(void);               /* a match's ticks so far (stopped as it ends), -1: no match */
 int  players_winner(u32 mask);                /* the best of mask's players (a bit per slot), -1 for a draw */
 int  players_ranking(u32 mask, int *out);     /* mask's players, best first; returns how many */
+u8  *players_anim_lookup(u8 *trac, u32 type, u32 state, u32 var);   /* Oni's 0x427f00 without its random pick */
 int  players_killcam(u8 *c);                  /* c fell to the level's kill camera: this PC's camera stays */
 int  multiplayer_active(void);                /* a player 2 is in the game: no pausing, no auto-aim */
 int  multiplayer_map(void);                   /* two or more Player-flagged characters (spawn points) */
@@ -1268,6 +1282,7 @@ void hud_menu_events_drop(void);        /* a menu over the game closes: the inpu
 void music_prepare(void);               /* hud_textures_prepare: its texture, before a match */
 void music_level_spawns(void);          /* players.c: a level's characters spawn, before its main() */
 void music_level_track(const char *name);   /* volume.c: a level started that music (listed from now on) */
+void music_scripts_folder(const char *folder, int changed);   /* custom_game.c: CustomLevels\<folder> mounted (its scripts' music listed) */
 int  music_play_owned(u32 id);          /* an SS2 play the player started (rollback never takes it) */
 /* volume.c: the player's plays and the level's music */
 u32  volume_music_start(void *ambient); /* our play of that ambient (Music): its id, 0xffffffff if none */

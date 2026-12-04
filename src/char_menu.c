@@ -1850,6 +1850,7 @@ void hud_textures_prepare(void)
 	done = 1;
 	obit_textures_prepare();   /* the kill feed's icons */
 	status_icons_prepare();    /* the players' status icons */
+	corner_prepare();          /* the top left corner's pictures (mp_corner.c) */
 	music_prepare();           /* the music player's symbols */
 	map_preview_prepare();     /* the F1 screen's map pictures (Call Vote) */
 	mp_hud_prepare();          /* the text's fonts (big_font.c) */
