@@ -142,6 +142,7 @@ enum { PAGE_BOARD, PAGE_VOTES, PAGE_ADMIN, PAGE_INFO, PAGES };
 #define WHITE           0xffffffffu
 #define RED             0xffff4040u
 #define GREEN           0xff40ff40u
+#define YELLOW          0xffffe040u   /* a slow ping (NET_PING_PASS_MS): the HUD's warnings' yellow */
 #define RULE_COLOR      0xff3a5a8c /* the frames' blue, darker (the Join page's picture box) */
 #define NOTE_MS         5000       /* a refused vote's reason in the sub area */
 /* Join and Spectate (user, 2026-12-01): the right column, Spectate's art ending where the main frame's outline does
@@ -348,7 +349,7 @@ static void draw_row(const NetHud *h, int who, int y)
 	if (h->state == NETHUD_OFF) return;
 	if (who != h->local_player && !gone && h->ping_ms[who] >= 0) fmt(line, "%d", h->ping_ms[who]);
 	else str_cpy(line, sizeof line, "-");
-	text_at(line, COL_PING, y, UI_RIGHT, color, 45);
+	text_at(line, COL_PING, y, UI_RIGHT, line[0] != '-' && h->ping_ms[who] > NET_PING_PASS_MS ? YELLOW : color, 45);
 	if (box && who != h->local_player && !gone) {
 		ui_set_frame(box, AREA_X + COL_MUTE, AREA_Y + y, MUTE_W, BOARD_ROW_H);
 		WMrCheckBox_SetCheck(box, chat_muted(who));

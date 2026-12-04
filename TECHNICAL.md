@@ -103,6 +103,7 @@ Display tab; **Reset All** puts every default back. The rest is only in the file
 | | `upnp` | 1 | 1: while this PC hosts, ask the router (UPnP) to forward the UDP port to it, and take the forwarding back when hosting stops. 0: don't; forward the port by hand if players on the internet should join |
 | | `record` | 1 | 0: don't record network games to `Arklite-net-host.akr` / `-join.akr`. Only matches of two players with input delay are recorded |
 | `[host]` | `listed` | 1 | 0: your game stays off the server list (players who know your address still get introduced) |
+| | `max_latency` | 0 | Max latency allowed, in ms (50 at least); 0: off. A player whose round trip to this host stays over it for 10 s is kicked for a minute. Spectators don't count. Slow players already pay for their own ping (see "A slow player pays"), so it's only for a host that wants none at all |
 | | `delay` | 0 | 0: no input delay; the other players' input is predicted and the game corrects itself when the real one arrives (rollback). 1 or more: the input delay in ticks (1/60 s each), and the game waits for the other players' input instead. The host's value is used on every PC |
 | `[host]` | `name` | New Oni multiplayer game | The server's name in other players' Join list (the Host dialog saves it) |
 | | `max_players` | 8 | The Host dialog's last value: players 2 to 8 (3 spectators can join on top, a full server too) |
@@ -769,6 +770,17 @@ Inputs travel as changes: each tick's input record carries only the words that d
 before it in the same packet, each PC sends one input packet a frame with its own input made before any
 rollback, and a packet's header carries only what its receiver reads. A 4-player host uploads about 43 KB/s
 and each joiner about 7 KB/s (it was 333 and 29 KB/s).
+**A slow player pays for their own ping.** The game runs up to 10 ticks past the inputs it has; an input later than
+that used to make every PC wait. Now nobody waits for a late input: when one is so late that the other players would
+have to wait for it, the host decides it ("same as last tick": buttons held, no aiming; after half a second, nothing
+pressed) and sends that to everyone, the late player included, whose own game puts itself right (a jump on their
+screen, never on the others'). To make that rare, a player whose round trip to the host (with the other players') is
+too long for the 10 ticks has their own controls delayed, just enough for their inputs to reach the host in time.
+Alone with the host, a player up to about 230 ms has none and one at 500 ms about 270 ms; with another player near
+150 ms, 500 ms gets about 430 ms, and two players at 150 ms about 80 ms each. A slow player (past 150 ms) is told in
+yellow in their chat ("Your ping (500 ms) is high: your controls lag 433 ms so others don't wait"), and again when it's
+over. A player whose game stopped for a moment runs a little faster until it's back in step (the stop doesn't count as
+ping); one more than about 8 seconds behind is out of the game.
 Every PC needs the same Arklite, the same AE and the same map, and must start it the same way.
 The host checks this when someone joins: if a joiner's Arklite, Daodan, `daodan.ini`
 gameplay settings, `level0_Final` files or map folder (`GameDataFolder/CustomLevels/<map>`) aren't
@@ -882,7 +894,7 @@ use now is gray).
 **Multiplayer** has four pages:
 
 - **Scoreboard**: the time left (before the match, the time limit) and the score limit on top, then every
-  player's name, score and ping to the host, best score first. The host is marked. A player who left keeps their
+  player's name, score and ping to the host (yellow past 150 ms), best score first. The host is marked. A player who left keeps their
   score there, in blue and marked "(left)", with no ping or Mute box; the score in the top right corner lists only
   the players still in the game. Tick **Mute** next to a player to hide their chat messages (until you untick it or
   close Oni). Under **Spectators** at the bottom, the spectators' names move slowly along one row; a row too long

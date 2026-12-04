@@ -175,7 +175,7 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           37   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+#define PROTO           38   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
                                  28: and a sequence number with the receiver's counts ("Lost input packets");
                                  29: their inputs as changes ("Inputs as changes"); 30: packed ("Compact input packets");
                                  31: the Short Grabs mutator (NET_MUT_SHORT_GRABS); 32: One Moveset, the Female
@@ -184,7 +184,8 @@ typedef unsigned long long u64;
                                  mutator again, beside One Moveset (NET_MUT_ONE_CHARACTER); 35: places for 8 players
                                  (NET_PLAYER_SLOTS 9: two bytes of players a tick in PKT_HIST) and word 11's new layout
                                  (arklite.h), roadmap step 1 B; 36: the host's map list for the F1 screen's Call Vote
-                                 page (PKT_VMAPS, "Map list for votes") */
+                                 page (PKT_VMAPS, "Map list for votes"); 38: the host's deadline for late inputs
+                                 (WIRE_OWN, "A slow player pays") */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -400,6 +401,8 @@ typedef struct {
 	u32 rs_floor;          /* host: checkpoints before this tick are kept for the next resync (0: none) */
 	u32 seq;               /* the sender's PKT_INPUTs to this receiver, counted from 1 ("Lost input packets", protocol 28) */
 	u32 rx_got, rx_lost;   /* the sender's count of the receiver's PKT_INPUTs this level: came, lost on the way */
+	u32 own_conf;          /* joiner: the host's decisions of its own player's inputs ("A slow player pays") it has below this:
+	                          the host sends it the rest (protocol 38) */
 	u32 sum;               /* input_wire_sum: the packet's bytes after the header, this field left out ("Damaged input packets"; on
 	                          the wire in WireIn: "Compact input packets") */
 } PktInput;
@@ -573,6 +576,11 @@ typedef struct {
 	u32 free_slots;        /* host: its HELLO's (protocol 25, "Level slots") */
 	u32 sent_hi[NPL];      /* send_inputs: player p's inputs it sent up to here (each new one goes once at once) */
 	u32 ack[NPL];          /* it has player p's inputs for ticks < ack[p] */
+	u32 own_ack;           /* host: it has the host's decisions of its own player's inputs below this (PktInput.own_conf) */
+	u32 own_sent;          /* host: its own player's decided ticks sent it at least once below this */
+	u32 own_lost;          /* host: times its decisions fell out of the ring before it had them (logged once) */
+	u32 real_hi;           /* host: its own player's inputs came up to here, the host's decisions not counted (its time sync) */
+	u32 over_at;           /* host: since when its round trip is over the max latency (0: it isn't) */
 	int adv, adv_known;    /* time sync: its ticks past its inputs of our player, as it sent */
 	u32 stamp, stamp_at;   /* its newest PktInput stamp, and when it came */
 	u32 out_seq;           /* the PKT_INPUTs sent it (PktInput.seq; never reset: its PC follows any jump) */
@@ -627,6 +635,14 @@ static char g_session[40];             /* the session's ID on every PC (level, s
 static char g_dump_img[MAX_PATH], g_dump_ticks[MAX_PATH];   /* the desync dumps written, for report.c */
 static u32 g_ticks;                    /* ticks run this session */
 static u32 g_gen;                      /* our inputs are made for ticks < g_gen */
+static u32 g_own_delay;                /* joiner: ticks its inputs are made ahead of the ticks it runs ("A slow player pays") */
+static u32 g_own_delay_low_at;         /* ...since when less is wanted (0: it isn't) */
+static u32 g_own_delay_said, g_own_delay_said_at, g_own_delay_logged, g_own_delay_log_at;
+static u16 g_ping_hi[4];               /* joiner: its longest round trip to the host in each of the last 4 seconds */
+static u32 g_ping_hi_sec;              /* ...the newest one's second (GetTickCount / 1000) */
+static u32 g_stall_at;                 /* GetTickCount when this PC last came back from a stall (STALL_MS), 0 none */
+#define STALL_MS        250          /* this long without receiving: this PC's game stopped (a hitch, a load) */
+static int g_ping_hi_last = -1;        /* ...the last longest one known (kept while no packets come: a level load) */
 static u32 g_stall_frames, g_stall_ticks, g_last_stall_log;   /* frames held back by others' inputs */
 /* Time sync (rollback): each PC sends how far its ticks are past the inputs it has of the
  * receiver's player (adv). With the same latency both ways, (ours - theirs) / 2 is how many
@@ -637,10 +653,65 @@ static u32 g_stall_frames, g_stall_ticks, g_last_stall_log;   /* frames held bac
  * fast. */
 #define SYNC_EVERY      8
 static u32 g_sync_skip_at, g_sync_skipped;
+static u32 g_sync_extra_at, g_sync_extra;   /* joiner: a tick more a frame while behind the host ("A slow player pays") */
 /* Rollback (delay 0, the default): this PC's input runs at once, the others' are predicted, and
  * a wrong guess puts the game back (rollback.c) and runs the ticks again */
 #define ROLLING         (g_delay == 0)
 #define RB_AHEAD        (ROLLBACK_KEPT_TICKS - 2)   /* ticks run past the last real input of any player, at most */
+/* A slow player pays (2026-12-04, roadmap step 1 H; a player's note: "if someone has a really bad pc or internet he
+ * should be the one suffering the majority of the consequences"). An input reaches the other players a joiner's one
+ * way to the host plus the other's one way later (every input goes through the host), and a PC runs at most RB_AHEAD
+ * ticks past the inputs it has: past that it waits. Every PC used to wait for the slowest one's inputs, the host
+ * included. Now:
+ *   - The host's deadline (protocol 38). A joiner's input of tick t not on the host by the time it runs tick t +
+ *     late_deadline is decided there (late_decide): the guess every PC runs for a missing input (rb_fill_frames: the
+ *     last tick's buttons held, no aim, no emote), nothing pressed once LATE_RELEASE ticks in a row were decided. It
+ *     goes to every PC as the player's input, and the one that comes late is dropped. The deadline is as late as lets
+ *     every other joiner have it in time: RB_AHEAD less a frame less the longest one way of the others (counted at
+ *     most at the pass mark, NET_PING_PASS_MS: a slower one waits for its own part). So the host and the others never
+ *     wait for a late input; the slow PC's own game is put right instead.
+ *   - The slow PC gets the host's decisions of its own player's ticks (own_decided; the host's ack of its player
+ *     says up to where the decisions it sent are all of them). One that differs from what it ran sends its game back
+ *     (a rollback from the ring, or beyond the ring from a checkpoint: own_deep), and until the host's word comes its
+ *     own inputs aren't final: its state hashes, its history and the match's end wait for it (own_final).
+ *   - Its own delay. A joiner whose round trip is too long makes its own inputs delay_wanted ticks ahead of the ticks
+ *     it runs (g_own_delay): its controls lag, and its inputs reach the host before the deadline, so the host seldom
+ *     decides them. The time sync (ahead) sees a PC whose inputs come early as ahead and leaves out its ticks until it
+ *     runs half the delay behind the host. With its one way L ticks and the deadline D, an input made d ticks ahead
+ *     reaches the host at t - d/2 + L + a frame: d = 2 (L + LATE_SLOP - D). Alone with the host (D 9), a joiner needs
+ *     none up to a 233 ms round trip; with others near the pass mark, less. A spectator never makes anyone wait, and the
+ *     host never delays (its own players' round trip is 0). */
+#define LATE_SLOP       2            /* ticks: a frame an input waits on the host, and a tick of jitter */
+#define LATE_RELEASE    30           /* a joiner's inputs decided this many ticks in a row (0.5 s): nothing pressed after */
+#define LATE_RUNS_MAX   8            /* send_inputs: streams of a joiner's decided ticks sent it in one packet, at most (with
+                                        8 others' 2 each: input_unpack's 2 * NPL) */
+#define OWN_DEEP_MS     200          /* a slow PC put right from a checkpoint at most this often (the decisions of a few
+                                        frames go back together) */
+#define LAG_DELAY_MAX   30           /* ticks (500 ms): past it the others wait again */
+#define LAG_DOWN_MS     3000         /* the delay shrinks once it's wanted lower this long, */
+#define LAG_STEP_MS     250          /* ...a tick at a time */
+#define LAG_SAY_MS      20000        /* the player told at most this often, */
+#define LAG_SAY_MIN     3            /* ...of a delay this long (50 ms) or this much longer than the last one said */
+#define NO_TICK         0xffffffffu
+/* The host's "Max latency allowed" (Arklite.ini [host] max_latency, ms; 0, the default: off). A player whose round trip
+ * to the host stays over it MAX_LATENCY_MS is kicked for a minute: a host that wants no slow players at all. Everyone
+ * can play otherwise; a slow player pays for its own ping anyway (above). Spectators never count. */
+#define MAX_LATENCY_MS  10000
+#define MAX_LATENCY_MIN 50
+static u32 g_max_latency;              /* host: ms, 0 off (read at each level's start) */
+static u32 g_dec_at[NPL][RING];        /* host: t + 1 where player p's tick t was decided ("A slow player pays") */
+static u8  g_dec_cmp[NPL][RING];       /* host: ...and its own input of that tick came later and was compared */
+static u32 g_dec_streak[NPL];          /* host: p's ticks decided in a row */
+static u32 g_dec_n[NPL], g_dec_diff[NPL];   /* host: p's ticks decided in the last 30 s, and of them, its own came and differed */
+static u32 g_dec_level, g_dec_level_diff;   /* host: this level's */
+static u32 g_own_conf;                 /* joiner: its own inputs of ticks < this are final (the host's word, its corrections run) */
+static u32 g_own_conf_in;              /* joiner: the host's latest word (taken in the frame after its decisions are run) */
+static u32 g_own_bad = NO_TICK;        /* joiner: the first tick of its own the host decided otherwise, not run again yet */
+static u32 g_own_dec[RING];            /* joiner: t + 1 where the host decided its tick t (make_input keeps it) */
+static u32 g_own_fixed, g_own_rb, g_own_deep, g_own_deep_ticks, g_own_deep_us, g_own_lost;   /* joiner: the last 30 s's */
+static u32 g_own_level_fixed, g_own_level_deep;   /* joiner: this level's */
+static u32 g_own_deep_at;              /* joiner: when it was last put right from a checkpoint */
+static int g_ck_rerun;                 /* own_deep's re-run: checkpoints taken as it passes them (ck_frame) */
 #define ONgSoundOn      (*(u8 *)0x5eb757)           /* SS2 "a sound driver is there": every sound call checks it */
 static u32 g_verified;                 /* ticks < this ran with every player's real inputs */
 static int g_rb_started;               /* the engine is on for this match */
@@ -771,6 +842,7 @@ static u32 g_oos_heard;
 static u32 g_rs_gen;                   /* resyncs this session (every PC; the host's decides): hashes compare within one */
 static u32 g_oos_now;                  /* a state hash differed since the last resync (this PC's own comparisons) */
 static u32 g_ck_last;                  /* the last checkpoint tick taken or passed */
+static u32 g_ck_zero;                  /* joiner: tick 0's checkpoint tried this level ("A slow player pays") */
 static struct { u32 tick, ok, bad; } g_ckh[CKH_N];   /* host: links whose hash at a checkpoint tick matched / differed */
 static u32 g_rs_tick, g_rs_secs;       /* host: the last resync's checkpoint tick and seconds back (PktInput) */
 static u32 g_rs_floor;                 /* the next resync goes back before this tick (0: any checkpoint); the host's, sent */
@@ -965,6 +1037,10 @@ static int remote(int p) { return p >= 0 && p < (int)g_nplayers && p != g_slot; 
 
 /* What this PC has of player p's inputs: ticks < have_of(p) */
 static u32 have_of(int p) { return p == g_slot ? g_gen : g_have[p]; }
+/* how far player p's own inputs came (the time sync): on the host a joiner's real ones, not the host's decisions of them
+ * ("A slow player pays"), or a PC that fell behind would look in step and never catch up */
+static int late_player(int p);
+static u32 sync_have(int p) { return g_mode == NET_HOST && late_player(p) && g_link[p].real_hi ? g_link[p].real_hi : g_have[p]; }
 
 /* The other players' inputs are all here for ticks < remote_min() */
 static u32 remote_min(void)
@@ -1001,6 +1077,113 @@ static int link_of(const SOCKADDR_IN *a)
 /* A spectator's place (the Join page's Spectate, or a joiner's /spectate): never one of the
  * session's players (see "Spectators") */
 static int spect_place(int l) { return l >= PLS && l < NPL; }
+
+/* ---- A slow player pays (see LATE_SLOP) ---- */
+
+/* A round trip's one way in ticks, rounded up, counted at most at the pass mark (not known: at the pass mark) */
+static u32 late_lag(int ms)
+{
+	if (ms < 0 || ms > NET_PING_PASS_MS) ms = NET_PING_PASS_MS;
+	return ((u32)ms * 60 + 1999) / 2000;
+}
+
+/* The host's deadline for a joiner's input, in ticks past its tick, with the others' longest one way lag ticks */
+static u32 late_deadline(u32 lag)
+{
+	return RB_AHEAD - 1 > lag + 2 ? RB_AHEAD - 1 - lag : 2;
+}
+
+/* joiner: a new host: nothing known of the way there yet */
+static void own_delay_reset(void)
+{
+	memset(g_ping_hi, 0, sizeof g_ping_hi);
+	g_ping_hi_sec = 0;
+	g_ping_hi_last = -1;
+	g_own_delay = g_own_delay_low_at = g_own_delay_said = g_own_delay_said_at = g_own_delay_logged = g_own_delay_log_at = 0;
+}
+
+/* joiner: a round trip to the host, measured */
+static void ping_hi_note(u32 rtt, u32 now)
+{
+	u32 sec = now / 1000;
+	if (sec != g_ping_hi_sec) {
+		for (u32 s = 1; s <= 4 && s <= sec - g_ping_hi_sec; s++) g_ping_hi[(g_ping_hi_sec + s) % 4] = 0;
+		g_ping_hi_sec = sec;
+	}
+	if (rtt > 0xffff) rtt = 0xffff;
+	if (rtt > g_ping_hi[sec % 4]) g_ping_hi[sec % 4] = (u16)rtt;
+}
+
+/* joiner: its longest round trip to the host over the last 4 seconds (jitter counts: a late input makes the others
+ * wait as a slow one does); with no packet in that time, the last one known; -1 none */
+static int ping_hi(u32 now)
+{
+	u32 age = now / 1000 - g_ping_hi_sec;
+	if (!g_ping_hi_sec || age >= 4) return g_ping_hi_last;
+	g_ping_hi_last = 0;
+	for (u32 s = 0; s < 4 - age; s++)
+		if (g_ping_hi[(g_ping_hi_sec - s) % 4] > g_ping_hi_last) g_ping_hi_last = g_ping_hi[(g_ping_hi_sec - s) % 4];
+	return g_ping_hi_last;
+}
+
+/* joiner: the ticks its inputs should be made ahead, for them to reach the host before its deadline (LATE_SLOP) */
+static u32 delay_wanted(u32 now, int *own_ms, int *other_ms)
+{
+	int own = *own_ms = ping_hi(now), other = -1, ticks;
+	u32 lag = 0;
+	*other_ms = -1;
+	if (g_mode != NET_JOIN || !ROLLING || spect_place(g_slot) || own < 0) return 0;
+	for (int q = 1; q < (int)g_nplayers; q++)   /* (the host's own players: no round trip; as late_decide counts them) */
+		if (q != g_slot && !gone(q) && !absent(q)) {
+			if (g_peer_ping[q] > other) other = g_peer_ping[q];
+			if (late_lag(g_peer_ping[q]) > lag) lag = late_lag(g_peer_ping[q]);
+		}
+	*other_ms = other;
+	ticks = ((own * 60 + 999) / 1000) + 2 * LATE_SLOP - 2 * (int)late_deadline(lag);
+	return ticks <= 0 ? 0 : ticks > LAG_DELAY_MAX ? LAG_DELAY_MAX : (u32)ticks;
+}
+
+/* joiner, each frame of a game: the delay follows what's wanted, at once when more, slowly when less (a tick less
+ * leaves a frame without an input: its keys go in the next); the player is told when it starts, grows or ends */
+static void own_delay_frame(u32 now)
+{
+	int own, other;
+	u32 want = delay_wanted(now, &own, &other);
+	char t[CHAT_MAX];
+	if (spect_place(g_slot)) g_own_delay = 0;   /* (at once: a spectator's inputs tell the host how far it runs) */
+	if (want > g_own_delay) {
+		g_own_delay = want;
+		g_own_delay_low_at = 0;
+	} else if ((want ? want + 1 : 0) < g_own_delay) {   /* (a tick to spare: a ping on a tick's edge didn't flip it) */
+		if (!g_own_delay_low_at) {
+			g_own_delay_low_at = now;
+		} else if (now - g_own_delay_low_at >= LAG_DOWN_MS) {
+			g_own_delay--;
+			g_own_delay_low_at = now - (LAG_DOWN_MS - LAG_STEP_MS);
+		}
+	} else {
+		g_own_delay_low_at = 0;
+	}
+	if (g_own_delay != g_own_delay_logged && (now - g_own_delay_log_at >= 2000 || !g_own_delay || !g_own_delay_logged)) {
+		log_msg("net: this PC's inputs are made %d ticks ahead (%d ms): its round trip to the host is up to %d ms, the "
+		        "other joiners' up to %d ms (tick %d)", g_own_delay, g_own_delay * 1000 / 60, own, other, g_ticks);
+		g_own_delay_logged = g_own_delay;
+		g_own_delay_log_at = now;
+	}
+	/* (said only past the pass mark, as F1's yellow: under it the delay is the others' part, as at a match's start, the
+	 * other joiners' pings not known yet and counted at the pass mark: "Your ping (104 ms) is high"; 2026-12-04 lab) */
+	if (own > NET_PING_PASS_MS && g_own_delay >= LAG_SAY_MIN && g_own_delay >= g_own_delay_said + LAG_SAY_MIN &&
+	    (!g_own_delay_said_at || now - g_own_delay_said_at >= LAG_SAY_MS)) {
+		fmt(t, "Your ping (%d ms) is high: your controls lag %d ms so others don't wait", own, g_own_delay * 1000 / 60);
+		chat_warning(t);
+		g_own_delay_said = g_own_delay;
+		g_own_delay_said_at = now;
+	} else if (g_own_delay_said && !g_own_delay && now - g_own_delay_said_at >= LAG_SAY_MS) {
+		chat_warning("Your ping is fine again: your controls don't lag any more");
+		g_own_delay_said = 0;
+		g_own_delay_said_at = now;
+	}
+}
 
 /* host: joiners in the lobby (links 1.. are kept together), spectators not counted */
 static u32 joiners(void)
@@ -1626,12 +1809,19 @@ static void hist_hash_put(u32 tick, u32 hash)
 	if (g_hist_ok && tick < g_hist_cap) g_hist_hash[tick / HASH_EVERY] = hash;
 }
 
+/* Ticks < this ran with this PC's own final inputs: a joiner's until the host's word on them ("A slow player pays") */
+static u32 own_final(void)
+{
+	return g_mode == NET_JOIN && ROLLING && !spect_place(g_slot) ? g_own_conf : NO_TICK;
+}
+
 /* the ticks whose inputs are all final now (the host's history for joiners; every PC's recording) */
 static void hist_append(void)
 {
 	u32 upto = remote_min();
 	if (!g_hist_ok || g_state != S_RUN) return;
 	if (g_gen < upto) upto = g_gen;
+	if (own_final() < upto) upto = own_final();
 	while (g_hist_n < upto) {
 		u32 t = g_hist_n, *row;
 		if (t + RING - 8 < g_gen || !hist_room(t + 1)) {
@@ -1831,7 +2021,7 @@ void net_tick_done(void)
 		catchup_check(slot);
 		return;
 	}
-	if (ROLLING && g_ticks > remote_min()) return;   /* a guess: published once verified (publish_verified) */
+	if (ROLLING && (g_ticks > remote_min() || g_ticks > own_final())) return;   /* a guess: published once verified (publish_verified) */
 	g_published[slot] = g_ticks;
 	g_last_hash_tick = g_ticks;
 	g_last_hash = g_mine[slot].hash;
@@ -1844,7 +2034,7 @@ static void publish_verified(void)
 {
 	for (u32 slot = 0; slot < HASH_SLOTS; slot++) {
 		u32 tick = g_mine[slot].tick;
-		if (!tick || g_published[slot] == tick || tick > g_verified) continue;
+		if (!tick || g_published[slot] == tick || tick > g_verified || tick > own_final()) continue;
 		g_published[slot] = tick;
 		hist_hash_put(tick, g_mine[slot].hash);
 		if (tick > g_last_hash_tick) {
@@ -2410,6 +2600,7 @@ static void send_lobby_all(int go)
  * after the PktHead but its own. */
 #define WIRE_HOST  1   /* the host's fields follow */
 #define WIRE_LOSS  2   /* rx_got, rx_lost follow */
+#define WIRE_OWN   4   /* own_conf follows (a joiner's, protocol 38) */
 typedef struct {
 	PktHead h;
 	u8 flags, nack, nstreams, nplaces;
@@ -2418,7 +2609,7 @@ typedef struct {
 	int adv;
 } WireIn;
 #define WIRE_HOST_U32S 8   /* gone, left, nplayers, absent, oos, rs_tick, rs_secs, rs_floor */
-#define WIRE_MAX   (sizeof(WireIn) + 8 + NPL * 4 + WIRE_HOST_U32S * 4 + NPL * 6)
+#define WIRE_MAX   (sizeof(WireIn) + 8 + NPL * 4 + 4 + WIRE_HOST_U32S * 4 + NPL * 6)
 
 static u32 input_wire_sum(const u8 *b, u32 size)
 {
@@ -2443,7 +2634,7 @@ static u8 *input_pack(const PktInput *p, int loss, u8 *out)
 	for (u32 q = 0; q < NPL; q++) if (p->base[q] || p->ping[q] != 0xffff) nplaces = q + 1;
 	memset(&w, 0, sizeof w);
 	w.h = p->h;
-	w.flags = (u8)((host ? WIRE_HOST : 0) | (loss ? WIRE_LOSS : 0));
+	w.flags = (u8)((host ? WIRE_HOST : WIRE_OWN) | (loss ? WIRE_LOSS : 0));
 	w.nack = (u8)nack;
 	w.nstreams = (u8)p->nstreams;
 	w.nplaces = (u8)(host ? nplaces : 0);
@@ -2451,6 +2642,7 @@ static u8 *input_pack(const PktInput *p, int loss, u8 *out)
 	w.seq = p->seq, w.rs_gen = p->rs_gen, w.adv = p->adv;
 	if (loss) o = put32(put32(o, p->rx_got), p->rx_lost);
 	for (u32 q = 0; q < nack; q++) o = put32(o, p->ack[q]);
+	if (!host) o = put32(o, p->own_conf);
 	if (host) {
 		const u32 f[WIRE_HOST_U32S] = { p->gone, p->left, p->nplayers, p->absent, p->oos, p->rs_tick, p->rs_secs, p->rs_floor };
 		for (int i = 0; i < WIRE_HOST_U32S; i++) o = put32(o, f[i]);
@@ -2470,7 +2662,8 @@ static int input_unpack(const u8 *b, u32 size, PktInput *p, const u8 **data, int
 	if (size < sizeof w) return 0;
 	memcpy(&w, b, sizeof w);
 	if (w.nack > NPL || w.nplaces > NPL || w.nstreams > 2 * NPL) return 0;   /* (send_inputs: two streams a player at most) */
-	if (i + ((w.flags & WIRE_LOSS) ? 8 : 0) + w.nack * 4 + ((w.flags & WIRE_HOST) ? WIRE_HOST_U32S * 4 + w.nplaces * 6 : 0) > end) return 0;
+	if (i + ((w.flags & WIRE_LOSS) ? 8 : 0) + w.nack * 4 + ((w.flags & WIRE_OWN) ? 4 : 0) +
+	    ((w.flags & WIRE_HOST) ? WIRE_HOST_U32S * 4 + w.nplaces * 6 : 0) > end) return 0;
 	memset(p, 0, sizeof *p);
 	for (int q = 0; q < NPL; q++) p->ping[q] = 0xffff;
 	p->h = w.h;
@@ -2479,6 +2672,7 @@ static int input_unpack(const u8 *b, u32 size, PktInput *p, const u8 **data, int
 	*loss = (w.flags & WIRE_LOSS) != 0;
 	if (*loss) i = get32(get32(i, &p->rx_got), &p->rx_lost);
 	for (u32 q = 0; q < w.nack; q++) i = get32(i, &p->ack[q]);
+	if (w.flags & WIRE_OWN) i = get32(i, &p->own_conf);
 	if (w.flags & WIRE_HOST) {
 		u32 *f[WIRE_HOST_U32S] = { &p->gone, &p->left, &p->nplayers, &p->absent, &p->oos, &p->rs_tick, &p->rs_secs, &p->rs_floor };
 		for (int k = 0; k < WIRE_HOST_U32S; k++) i = get32(i, f[k]);
@@ -2511,6 +2705,13 @@ static u32 sig_for(int l)
  * average after (54 at the 99th percentile). */
 #define REC_MAX_BYTES   (2 + 0x30)   /* a record changed in every word */
 #define PKT_INPUT_MAX   1400         /* send_inputs stops adding records here (one IP packet, no fragments) */
+
+static int rec_same(const u32 *a, const u32 *b)
+{
+	for (int w = 0; w < 12; w++)
+		if (a[w] != b[w]) return 0;
+	return 1;
+}
 
 static u8 *rec_put(u8 *out, const u32 *rec, const u32 *prev)
 {
@@ -2546,6 +2747,33 @@ static const u8 *rec_get(const u8 *data, const u8 *end, u32 *rec)
 
 /* Every input link l's PC hasn't acknowledged (at most MAX_SEND in all, shared between the
  * players): a joiner's own, or on the host every player's but the joiner's */
+/* host: joiner l's decided ticks in from..to as streams at out (runs: streams so far, at most max); returns the first
+ * decided tick that didn't go (to: all of them) */
+static u32 late_runs(int l, u32 from, u32 to, u32 max, PktInput *p, u8 **out, const u8 *end, u32 *runs)
+{
+	for (u32 t = from; t < to; ) {
+		Stream *st = (Stream *)*out;
+		const u32 *prev = 0;
+		u32 e = t, j;
+		if (g_dec_at[l][t % RING] != t + 1) { t++; continue; }
+		while (e < to && g_dec_at[l][e % RING] == e + 1) e++;
+		if (*runs >= max || *out + sizeof *st + REC_MAX_BYTES > end) return t;
+		st->first = t;
+		st->slot = (u16)l;
+		*out += sizeof *st;
+		for (j = 0; t + j < e && j < MAX_SEND && *out + REC_MAX_BYTES <= end; j++) {
+			const u32 *rec = g_in[l][(t + j) % RING];
+			*out = rec_put(*out, rec, prev);
+			prev = rec;
+		}
+		st->count = (u16)j;
+		p->nstreams++;
+		(*runs)++;
+		t += j;   /* (the run's rest, if MAX_SEND cut it, is the next stream) */
+	}
+	return to;
+}
+
 static void send_inputs(int l)
 {
 	static u8 buf[WIRE_MAX + 2 * NPL * sizeof(Stream) + MAX_SEND * REC_MAX_BYTES];   /* (two streams a player at most) */
@@ -2563,7 +2791,7 @@ static void send_inputs(int l)
 	for (int q = 0; q < NPL; q++) p->ack[q] = q < (int)g_nplayers || (g_mode == NET_JOIN && q == g_slot) ? have_of(q) : 0;
 	p->hash_tick = g_last_hash_tick;
 	p->hash = g_last_hash;
-	p->adv = (int)g_ticks - (int)g_have[l];
+	p->adv = (int)g_ticks - (int)sync_have(l);
 	p->stamp = GetTickCount();
 	p->echo = k->stamp;
 	p->held = k->stamp ? p->stamp - k->stamp_at : 0;
@@ -2579,6 +2807,27 @@ static void send_inputs(int l)
 	if (g_mode == NET_HOST && ((absent(l) && k->joining) || spect_place(l))) {   /* its own inputs don't count (yet): what came of them */
 		p->ack[l] = k->spect_gen;
 		p->adv = (int)g_ticks - (int)k->spect_gen;
+	}
+	if (g_mode == NET_JOIN) p->own_conf = g_own_conf_in;
+	/* "A slow player pays": the host's decisions of its own player's ticks, first (its game is put right by them), as
+	 * runs of decided ticks: the ones not sent yet, then from the oldest it hasn't acknowledged (a lost packet's). Each
+	 * went only from the oldest until 2026-12-04's lab (900 ms with jitter: many short runs, a round trip per few):
+	 * they reached it seconds late. Its own player's acknowledgement stops at the first one not sent in this packet */
+	if (g_mode == NET_HOST && late_player(l)) {
+		u32 to = g_have[l], from = k->own_ack, mid, cap, runs = 0;
+		if (from + RING - 8 < to) {   /* (the ring moved on: what it missed can't go any more; the hashes show it if it differed) */
+			if (!k->own_lost++) log_msg("net: %s (player %d) is missing the host's decisions of its inputs from tick %d, more "
+			                            "than the ring holds: its game may come apart", mp_name(l), l + 1, from);
+			from = to - (RING - 8);
+		}
+		mid = k->own_sent > from && k->own_sent < to ? k->own_sent : from;
+		cap = late_runs(l, mid, to, LATE_RUNS_MAX / 2, p, &out, send_end, &runs);   /* the new ones */
+		k->own_sent = cap;
+		if (mid > from) {
+			u32 old = late_runs(l, from, mid, LATE_RUNS_MAX, p, &out, send_end, &runs);   /* the oldest */
+			if (old < mid) cap = old;
+		}
+		p->ack[l] = cap;
 	}
 
 	for (int q = 0; q < (int)g_nplayers; q++) {
@@ -3140,6 +3389,47 @@ static void fill_gone(void)
 	}
 }
 
+/* host, "A slow player pays": a joiner's input the host decides (and plays) */
+static int late_player(int p)
+{
+	return p >= 1 && p < (int)g_nplayers && p < PLS && g_link[p].used && !g_link[p].joining && !g_link[p].waiting && !gone(p) &&
+	       !absent(p);
+}
+
+/* host, each running frame before its ticks (n of them): every joiner's inputs up to its deadline are here or decided */
+static void late_decide(u32 n)
+{
+	for (int p = 1; p < (int)g_nplayers && p < PLS; p++) {
+		u32 lag = 0, to = g_ticks + n, d;
+		if (!late_player(p)) continue;
+		for (int q = 1; q < (int)g_nplayers && q < PLS; q++)
+			if (q != p && late_player(q) && late_lag(g_link[q].ping) > lag) lag = late_lag(g_link[q].ping);
+		d = late_deadline(lag);
+		if (to <= d) continue;
+		to -= d;   /* (its ticks < to) */
+		while (g_have[p] < to) {
+			u32 t = g_have[p], slot = t % RING, *r = g_in[p][slot];
+			if (g_in_at[p][slot] == t + 1) {   /* (came after a missing one) */
+				g_have[p]++;
+				g_dec_streak[p] = 0;
+				continue;
+			}
+			/* the guess every PC ran (rb_fill_frames) */
+			if (t) memcpy(r, g_in[p][(t - 1) % RING], 0x30);
+			else memset(r, 0, 0x30);
+			r[7] = r[8] = r[9] = r[10] = 0;
+			r[11] &= ~PLAYERS_EMOTE_MASK;
+			if (++g_dec_streak[p] > LATE_RELEASE) memset(r, 0, 11 * 4);   /* (a lost link or a frozen PC: it stands) */
+			g_in_at[p][slot] = t + 1;
+			g_dec_at[p][slot] = t + 1;
+			g_dec_cmp[p][slot] = 0;
+			g_have[p]++;
+			g_dec_n[p]++;
+			g_dec_level++;
+		}
+	}
+}
+
 /* Players p (from g_nplayers to n-1) are added to the session: their inputs exist from base[p]
  * (before it nothing pressed, as this PC ran them), and nobody plays them until the host's record
  * says so */
@@ -3247,6 +3537,34 @@ static int input_arrived(int l, const u8 *b, u32 size, PktInput *p, const u8 **d
 	return 1;
 }
 
+/* joiner, "A slow player pays": the host decided its player's ticks first.. (its late inputs): they're its inputs now. One
+ * it ran otherwise sends its game back (rolling_frame: g_own_bad); one not made yet stays as the host has it (make_input) */
+static void own_decided(u32 first, u32 count, u32 (*recs)[12])
+{
+	for (u32 j = 0; j < count; j++) {
+		u32 t = first + j, slot = t % RING;
+		if (t < g_own_conf || t >= g_ticks + RING - 8) continue;
+		if (t + RING - 8 < g_gen) {
+			if (!g_own_lost++)
+				log_msg("net: the host's decision of this PC's input of tick %d came after the ring moved on (now %d): this game "
+				        "may come apart", t, g_ticks);
+			continue;
+		}
+		strip(recs[j]);
+		if (g_own_dec[slot] == t + 1) continue;   /* (had it: a packet sent again) */
+		g_own_dec[slot] = t + 1;
+		if (t >= g_gen) {   /* (not made yet: a PC that stood still) */
+			memcpy(g_in[g_slot][slot], recs[j], 0x30);
+			continue;
+		}
+		if (rec_same(g_in[g_slot][slot], recs[j])) continue;
+		memcpy(g_in[g_slot][slot], recs[j], 0x30);
+		g_own_fixed++;
+		g_own_level_fixed++;
+		if (t < g_ticks && t < g_own_bad) g_own_bad = t;
+	}
+}
+
 static void on_input(int l, const u8 *b, u32 size)
 {
 	static PktInput pk;
@@ -3279,6 +3597,9 @@ static void on_input(int l, const u8 *b, u32 size)
 			k->ping_sum += rtt;
 			k->ping_n++;
 			if (rtt > k->ping_max) k->ping_max = rtt;
+			/* (one sent before this PC's game stopped counts the stop as ping: a 3 s hitch's 3078 ms made the controls
+			 * lag 500 ms for 13 s after, its chat saying the ping was high; 2026-12-04 lab, FRZ3, WF4) */
+			if (g_mode == NET_JOIN && l == 0 && (!g_stall_at || (int)(p->echo - g_stall_at) >= 0)) ping_hi_note(rtt, now);
 		}
 	}
 	if (g_mode == NET_JOIN) {
@@ -3314,15 +3635,30 @@ static void on_input(int l, const u8 *b, u32 size)
 		    st->first + st->count > k->spect_gen)
 			k->spect_gen = st->first + st->count;
 		/* the host takes only the joiner's own player from it, and none of a gone or absent one's */
+		if (g_mode == NET_JOIN && q == g_slot && ROLLING && !spect_place(g_slot)) {   /* the host's decisions ("A slow player pays") */
+			own_decided(st->first, st->count, recs);
+			continue;
+		}
 		if (remote(q) && (g_mode == NET_JOIN || (q == l && !gone(q) && !absent(q)))) {
+			u32 had = g_have[q];
 			for (u32 j = 0; j < st->count; j++) {
 				u32 t = st->first + j, slot = t % RING;
+				if (t < g_have[q] && g_mode == NET_HOST && g_dec_at[q][slot] == t + 1 && !g_dec_cmp[q][slot] &&
+				    t + RING - 8 >= g_have[q]) {   /* came after the host decided it: was it the same? (the log's) */
+					u32 r[12];
+					memcpy(r, recs[j], 0x30);
+					strip(r);
+					g_dec_cmp[q][slot] = 1;
+					if (!rec_same(r, g_in[q][slot])) g_dec_diff[q]++, g_dec_level_diff++;
+				}
+				if (g_mode == NET_HOST && t + 1 > k->real_hi && t < g_ticks + RING) k->real_hi = t + 1;   /* (its time sync) */
 				if (t < g_have[q] || t >= g_ticks + RING - 8) continue;
 				memcpy(g_in[q][slot], recs[j], 0x30);
 				strip(g_in[q][slot]);
 				g_in_at[q][slot] = t + 1;
 			}
 			while (g_in_at[q][g_have[q] % RING] == g_have[q] + 1) g_have[q]++;
+			if (g_mode == NET_HOST && g_have[q] != had) g_dec_streak[q] = 0;
 			{   /* (one sample a player: its newest stream, the last of its two) */
 				const Stream *nx = (const Stream *)data;
 				int more = (const u8 *)(nx + 1) <= end && nx->slot == st->slot;
@@ -3330,6 +3666,10 @@ static void on_input(int l, const u8 *b, u32 size)
 			}
 		}
 	}
+	/* "A slow player pays": the host's word on this PC's own player (its decisions below it came, in this packet or
+	 * before), and how far this PC has it (the host sends its decisions from there) */
+	if (g_mode == NET_JOIN && l == 0 && p->ack[g_slot] > g_own_conf_in) g_own_conf_in = p->ack[g_slot];
+	if (g_mode == NET_HOST && p->own_conf > k->own_ack && p->own_conf <= g_have[l]) k->own_ack = p->own_conf;
 	if (g_mode == NET_JOIN && l == 0) g_rs_floor = p->rs_floor;   /* (which checkpoints to keep: the host's say) */
 	if (g_mode == NET_JOIN && l == 0 && p->rs_gen > g_rs_gen && !g_rs_want) {   /* the host resynced ("Resync") */
 		g_rs_want = 1;
@@ -6335,7 +6675,7 @@ static int over_confirmed(void)
 	u32 t = players_over_tick();
 	if (!t) return 0;
 	if (g_state == S_LOST || !ROLLING) return 1;
-	return t - g_start_tick <= g_verified;
+	return t - g_start_tick <= g_verified && t - g_start_tick <= own_final();
 }
 
 static void enter_over(u32 now)
@@ -6589,6 +6929,7 @@ static void joining_live(int l, u32 from)
 	k->stamp = k->stamp_at = 0;
 	k->sent_sig = 0;
 	k->spect_gen = k->live_from = from;
+	k->own_ack = k->own_sent = k->real_hi = from;
 	k->near_since = 0;
 	k->held_logged = 0;
 	log_msg("net: %s (player %d) caught up to tick %d (the session is at %d): in sync, coming in", mp_name(l), l + 1, from,
@@ -6611,8 +6952,11 @@ static void joining_frame(void)
 		Link *k = &g_link[l];
 		int known = 1;
 		if (!k->used || k->joining != 2 || !k->adv_known) continue;
-		if (k->spect_gen < k->live_from + JOIN_STEADY || k->spect_gen + JOIN_GAP < g_ticks || k->ack[0] + JOIN_GAP < g_gen ||
-		    (int)(now - k->last_recv) > JOIN_QUIET_MS) {
+		/* (near: a round trip later for ours to be acknowledged, half one for its inputs; 2026-12-04 lab: a joiner with a
+		 * 330 ms round trip never came in, JOIN_GAP's 333 ms less the frames an input waits on each PC) */
+		u32 trip = k->ping > 0 ? ((u32)k->ping * 60 + 999) / 1000 : 0;
+		if (k->spect_gen < k->live_from + JOIN_STEADY || k->spect_gen + JOIN_GAP + trip / 2 < g_ticks ||
+		    k->ack[0] + JOIN_GAP + trip < g_gen || (int)(now - k->last_recv) > JOIN_QUIET_MS) {
 			if (k->near_since && !k->held_logged++)
 				log_msg("net: %s (player %d) fell behind at tick %d (its inputs up to %d, %d ms since its last packet): it "
 				        "comes in once it keeps up", mp_name(l), l + 1, g_ticks, k->spect_gen, (int)(now - k->last_recv));
@@ -7145,8 +7489,13 @@ static void joiner_start(const PktStart *p)
 static void receive(void)
 {
 	static u8 buf[2048];
+	static u32 last;
 	SOCKADDR_IN from;
 	int len, n, l;
+	u32 t = GetTickCount();
+
+	if (last && t - last > STALL_MS) g_stall_at = t ? t : 1;
+	last = t;
 
 	for (;;) {
 		len = sizeof from;
@@ -7355,6 +7704,12 @@ static void log_floats(void)
 
 static void session_begin(u32 level)
 {
+	if (g_mode == NET_HOST) {   /* ("Max latency allowed") */
+		u32 m = GetPrivateProfileIntA("host", "max_latency", 0, ini_path());
+		g_max_latency = !m ? 0 : m < MAX_LATENCY_MIN ? MAX_LATENCY_MIN : m;
+		if (g_max_latency) log_msg("net: max latency allowed: %u ms (a player over it for %d s is kicked for a minute)",
+		                           g_max_latency, MAX_LATENCY_MS / 1000);
+	}
 	CharSum *c = g_mine[0].chars;
 	u32 n;
 
@@ -7370,6 +7725,7 @@ static void session_begin(u32 level)
 	g_ticks = 0;
 	g_stall_frames = g_stall_ticks = 0;
 	g_sync_skip_at = g_sync_skipped = 0;
+	g_sync_extra_at = g_sync_extra = 0;
 	g_has_pending = 0;
 	memset(g_in, 0, sizeof g_in);
 	memset(g_in_at, 0, sizeof g_in_at);
@@ -7382,7 +7738,7 @@ static void session_begin(u32 level)
 	g_last_hash_tick = g_last_hash = 0;
 	g_checks = g_bad_checks = g_first_bad = 0;
 	g_oos_said = g_oos_heard = 0;
-	g_rs_gen = g_oos_now = g_ck_last = 0;
+	g_rs_gen = g_oos_now = g_ck_last = g_ck_zero = 0;
 	g_rs_tick = g_rs_secs = g_rs_floor = g_rs_clear_at = 0;
 	g_rs_want = g_rewound_secs = 0;
 	memset(g_ckh, 0, sizeof g_ckh);
@@ -7398,6 +7754,18 @@ static void session_begin(u32 level)
 	g_joining = 0;
 	g_cu_abort = 0;
 	g_verified = 0;
+	memset(g_dec_at, 0, sizeof g_dec_at);   /* ("A slow player pays") */
+	memset(g_dec_cmp, 0, sizeof g_dec_cmp);
+	memset(g_dec_streak, 0, sizeof g_dec_streak);
+	memset(g_dec_n, 0, sizeof g_dec_n);
+	memset(g_dec_diff, 0, sizeof g_dec_diff);
+	memset(g_own_dec, 0, sizeof g_own_dec);
+	g_dec_level = g_dec_level_diff = 0;
+	g_own_conf = g_own_conf_in = 0;
+	g_own_bad = NO_TICK;
+	g_own_fixed = g_own_rb = g_own_deep = g_own_deep_ticks = g_own_deep_us = g_own_lost = 0;
+	g_own_level_fixed = g_own_level_deep = g_own_deep_at = 0;
+	g_ck_rerun = 0;
 	aim_reset();
 	g_rb_started = g_rb_off = 0;
 	g_rollbacks = g_resim_ticks = g_rb_failed = g_rb_deepest = g_rb_frames = 0;
@@ -7436,6 +7804,7 @@ static void session_begin(u32 level)
 		k->sent_sig = 0;
 		k->arrived = k->ready = k->end_ready = 0;
 		k->knows = 0;
+		k->own_ack = k->own_sent = k->own_lost = k->real_hi = k->over_at = 0;
 	}
 	if (g_state == S_LOBBY) g_catchup = 0;
 	if (g_state == S_LOBBY) {
@@ -7565,6 +7934,9 @@ static void catchup_live(u32 now)
 	}
 	g_absent = 0;
 	g_gen = g_verified = g_ticks;
+	g_own_conf = g_own_conf_in = g_ticks;   /* ("A slow player pays": its inputs before count as made) */
+	g_own_bad = NO_TICK;
+	memset(g_own_dec, 0, sizeof g_own_dec);
 	g_has_pending = 0;
 	memset(g_last_local, 0, sizeof g_last_local);
 	g_ninputs_recv = 0;
@@ -8089,6 +8461,12 @@ static void session_end(const char *why)
 		        g_bad_checks ? ", see DESYNC above" : "", g_bad_input_packets);
 		loss_text(lost, sizeof lost, 0);
 		if (lost[0]) log_msg("net: input packets lost this level: %s", lost);
+		if (g_dec_level)   /* ("A slow player pays") */
+			log_msg("net: the host decided %u late inputs this level (%u of them came later and differed)", g_dec_level,
+			        g_dec_level_diff);
+		if (g_own_level_fixed)
+			log_msg("net: the host decided %u of this PC's inputs otherwise this level (%u times put right from a checkpoint)",
+			        g_own_level_fixed, g_own_level_deep);
 	}
 	else if (g_state == S_WAIT)
 		log_msg("net: level %d ended (%s) before the match started", g_level, why);
@@ -8113,6 +8491,7 @@ static u32 players_playing(void)
 static int silent_limit_ms(void) { return players_playing() >= LOST_MANY_PLAYERS ? LOST_MANY_MS : LOST_MS; }
 
 /* host: a joiner of the match that's been silent for silent_limit_ms is gone (one still coming in: LOST_MS) */
+static const char *kick_link(int l, u32 minutes, const char *reason, int voted);
 static void host_check_silence(u32 now)
 {
 	int limit = silent_limit_ms();
@@ -8125,6 +8504,37 @@ static void host_check_silence(u32 now)
 			mark_gone(l, 0, "stopped answering", 1);
 			report_net(REPORT_DROP, g_session, net_local_slot(), g_ticks, 0, 0, 0);
 		}
+	/* "Max latency allowed" */
+	for (int l = 1; l < (int)g_nplayers && l < PLS && g_max_latency; l++) {
+		Link *k = &g_link[l];
+		char why[48];
+		if (!late_player(l) || k->ping < 0 || (u32)k->ping <= g_max_latency) {
+			k->over_at = 0;
+			continue;
+		}
+		if (!k->over_at) {
+			k->over_at = now | 1;
+			continue;
+		}
+		if (now - k->over_at < MAX_LATENCY_MS) continue;
+		k->over_at = 0;
+		log_msg("net: %s (player %d): round trip %d ms, over the max latency (%u ms) for %d s", mp_name(l), l + 1, k->ping,
+		        g_max_latency, MAX_LATENCY_MS / 1000);
+		fmt(why, "ping over %u ms (the host's max latency)", g_max_latency);
+		kick_link(l, 1, why, 0);
+	}
+	/* a PC so far behind that the host no longer has the inputs it needs (the host doesn't wait for it: "A slow player
+	 * pays"; it stood still most of the ring's 8 s) can't come back in step: out, as one that stopped answering */
+	for (int l = 1; l < (int)g_nplayers && l < PLS; l++) {
+		if (!late_player(l)) continue;
+		for (int q = 0; q < (int)g_nplayers; q++)
+			if (q != l && have_of(q) > g_link[l].ack[q] + RING - 32) {
+				log_msg("net: %s (player %d) has player %d's inputs up to tick %d, the host up to %d: too far behind", mp_name(l),
+				        l + 1, q + 1, g_link[l].ack[q], have_of(q));
+				mark_gone(l, 0, "fell too far behind", 1);
+				break;
+			}
+	}
 }
 
 /* ---- Input -------------------------------------------------------------------------------- */
@@ -8179,7 +8589,10 @@ static u32 busy_word(void)
 
 static void make_input(void)
 {
-	u32 *in = g_in[g_slot][g_gen % RING];
+	u32 decided[12], *in = g_in[g_slot][g_gen % RING];
+	/* (the host decided this tick before this PC made it, "A slow player pays": its record stays; this PC's own goes on
+	 * as the input its next ones repeat) */
+	if (g_mode == NET_JOIN && g_own_dec[g_gen % RING] == g_gen + 1) in = decided;
 
 	if (live_menu_open() || char_menu_open() || fx_menu_open() || music_menu_open() || g_dedicated) {
 		memset(in, 0, 0x30);                 /* a menu is up (or a dedicated server's): our player stands */
@@ -8706,6 +9119,7 @@ static int g_rerun;   /* 1: a rollback's re-run is running, 2: a rollback check'
 int net_rerun(void) { return g_rerun; }
 
 /* Run the ticks again from g_ticks (just put back) up to to, silently */
+static void ck_frame(void);
 static void rb_resimulate(u32 to)
 {
 	int was = g_rerun;
@@ -8719,6 +9133,7 @@ static void rb_resimulate(u32 to)
 		players_net_frame(g_frames, n);
 		run_update(n, 0);
 		if (g_ticks == before) break;   /* the update ran nothing: don't spin */
+		if (g_ck_rerun) ck_frame();   /* (own_deep's: the ticks just run are in the ring) */
 	}
 	update_cap(6);
 	rollback_impulses(1);
@@ -8757,7 +9172,7 @@ static int ahead(void)
 	for (int l = 0; l < NPL; l++) {
 		Link *k = &g_link[l];
 		if (!live(l) || !k->adv_known || (g_mode == NET_HOST && (l >= (int)g_nplayers || gone(l) || k->joining))) continue;
-		int a = ((int)g_ticks - (int)g_have[l] - k->adv) / 2;
+		int a = ((int)g_ticks - (int)sync_have(l) - k->adv) / 2;
 		if (a < best) best = a;
 		any = 1;
 	}
@@ -8982,6 +9397,20 @@ static void ck_frame(void)
 {
 	u32 c = (g_ck_last / CKPT_EVERY + 1) * CKPT_EVERY;
 	int frozen = g_oos_now || g_oos_said || (g_mode == NET_JOIN && g_oos_heard);
+	/* and some near the level's start: the host may decide a joiner's first inputs otherwise ("A slow player pays"), and
+	 * a PC put right goes back to a checkpoint (own_deep). Tick 0's start, final with no input before it (2026-12-04 lab,
+	 * TWO3: tick 0 decided otherwise, the earliest checkpoint tick 1: "no checkpoint reaches back there"), then the
+	 * newest final tick still in the ring */
+	if (g_mode == NET_JOIN && !g_ck_zero && g_ticks >= 1) {
+		g_ck_zero = 1;
+		if (!frozen) rollback_checkpoint_take(0, g_rs_floor);   /* (0 if out of the ring already: a hitch at the start) */
+	}
+	if (g_mode == NET_JOIN && !g_ck_last && g_verified >= 1 && g_ticks >= 2) {
+		u32 e = g_verified < g_ticks - 1 ? g_verified : g_ticks - 1;
+		if (!frozen && rollback_checkpoint_take(e, g_rs_floor)) g_ck_last = e;
+		else if (g_ticks > RB_AHEAD + 2) g_ck_last = 1;   /* (none in the ring: as the others, at the next) */
+		return;
+	}
 	while (c <= g_verified && c < g_ticks) {   /* (c < g_ticks: tick c began, its snapshot was taken) */
 		if (!frozen) rollback_checkpoint_take(c, g_rs_floor);   /* (0 if out of the ring already: a hitch over 12 ticks) */
 		g_ck_last = c;
@@ -9101,6 +9530,47 @@ static void rs_rewind(u32 now)
 	        g_ticks == to ? "" : ", fewer ticks ran than asked");
 	g_rewound_secs = g_rs_want_secs ? g_rs_want_secs : (to - t + 30) / 60;
 	g_fight_at = now | 1;
+}
+
+/* joiner, "A slow player pays": the host decided an input of this PC's own player otherwise, past the ring's reach: back
+ * to the newest checkpoint before it and every tick since again (as a resync's re-run: the one-shot sounds of all but
+ * the last second silent), the checkpoints the re-run passes taken again */
+static void own_deep(u32 now)
+{
+	u32 t = g_own_bad, to = g_ticks, c = rollback_checkpoint_newest(t), c0 = counter(), took;
+	g_own_deep_at = now;
+	g_own_bad = NO_TICK;
+	/* (the re-run reads every player's input of ticks c.. from the ring, this PC's made up to g_gen: past RING they're
+	 * gone. 2026-12-04 lab, 900 ms with jitter: a re-run of 512 ticks read inputs written over, a desync) */
+	if (c != NO_TICK && c < to && g_gen - c > RING - 16 && !(g_hist_ok && g_hist_n >= to)) c = NO_TICK;
+	if (c == NO_TICK || c >= to || !rollback_checkpoint_restore(c)) {
+		if (!g_own_lost++)
+			log_msg("net: the host decided this PC's input of tick %d otherwise and no checkpoint reaches back there (now %d): "
+			        "this game will come apart", t, to);
+		return;
+	}
+	rollback_gap_hold(1);
+	aim_rewound(c);
+	g_ticks = c;
+	g_ck_last = c;   /* (the later ones were dropped with the timeline: taken again on the way) */
+	g_ck_rerun = 1;
+	if (to > c + RS_LOUD_TICKS) {
+		lockstep_sounds_quiet(1);
+		rb_resimulate(to - RS_LOUD_TICKS);
+		lockstep_sounds_quiet(0);
+	}
+	rb_resimulate(to);
+	g_ck_rerun = 0;
+	rollback_gap_hold(0);
+	took = us(counter() - c0);
+	g_own_deep++;
+	g_own_level_deep++;
+	g_own_deep_ticks += g_ticks - c;
+	if (took > g_own_deep_us) g_own_deep_us = took;
+	g_lag_depth = to - c;
+	if (g_own_level_deep <= 8)
+		log_msg("net: the host decided this PC's input of tick %d otherwise (it came late): back to checkpoint tick %d from "
+		        "tick %d, %d ticks run again in %u ms%s", t, c, to, g_ticks - c, took / 1000, g_ticks == to ? "" : ", fewer ran than asked");
 }
 
 /* ---- What a rollback changed on screen ------------------------------------------------------ *
@@ -9227,6 +9697,17 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 		n--;
 		g_sync_skip_at = g_ticks;
 		g_sync_skipped++;
+	} else if (g_mode == NET_JOIN && !spect_place(g_slot) && n && n < 6 && ahead() <= -3 && (int)(g_ticks - g_sync_extra_at) >= 2) {
+		/* behind the host (a hitch here: the host no longer waits for this PC, "A slow player pays", and a frame runs 6 ticks
+		 * at most): a tick more, every other tick, until back in step. Only in frames that run a tick anyway: never the old
+		 * catch-up's extra tick in every frame, which ran the game ~3x as fast at high frame rates */
+		n++;
+		g_sync_extra_at = g_ticks;
+		g_sync_extra++;
+	}
+	if (g_mode == NET_HOST) {   /* the deadline: no joiner's late input holds the host ("A slow player pays") */
+		late_decide(n);
+		avail = remote_min();
 	}
 	if (g_ticks + n > avail + RB_AHEAD) {
 		u32 can = avail + RB_AHEAD > g_ticks ? avail + RB_AHEAD - g_ticks : 0;
@@ -9241,7 +9722,8 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 			}
 	}
 	if ((count & 0xffff) && actions) take_record((const u32 *)actions);
-	while (g_gen < g_ticks + n) make_input();
+	own_delay_frame(now);
+	while (g_gen < g_ticks + n + g_own_delay) make_input();   /* ("A slow player pays") */
 	if (g_mode == NET_HOST) joining_frame();
 	hist_append();   /* every PC: the host's history for joiners, everyone's recording */
 	send_inputs_due(now);
@@ -9264,6 +9746,24 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 				bad_player = p;
 				bad_kind = 1;
 			}
+		}
+	}
+	/* the host decided this PC's own inputs otherwise ("A slow player pays"): from the ring as for a wrong guess, else from
+	 * a checkpoint (own_deep, which runs every input it has: the guesses' rollback with it), at most every OWN_DEEP_MS */
+	if (g_mode == NET_JOIN && g_own_bad != NO_TICK) {
+		if (g_own_bad >= g_ticks) {
+			g_own_bad = NO_TICK;   /* (not run yet: nothing to put right) */
+		} else if (rollback_tick_kept(g_own_bad)) {
+			if (g_own_bad < bad) {
+				bad = g_own_bad;
+				bad_player = g_slot;
+				bad_kind = 0;
+			}
+			g_own_bad = NO_TICK;
+			g_own_rb++;
+		} else if (now - g_own_deep_at >= OWN_DEEP_MS) {
+			own_deep(now);
+			bad = 0xffffffffu;
 		}
 	}
 	if (bad != 0xffffffffu) {
@@ -9307,6 +9807,8 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 		u32 m = remote_min();
 		g_verified = m < g_ticks ? m : g_ticks;
 	}
+	/* this PC's own inputs: final up to the host's word, less one still to be put right */
+	if (g_mode == NET_JOIN) g_own_conf = g_own_bad < g_own_conf_in ? g_own_bad : g_own_conf_in;
 	publish_verified();
 	ck_frame();
 
@@ -9318,6 +9820,25 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 		if (g_stall_frames)
 			log_msg("net: in the last %d s, %d frames waited for the %s' inputs (%d ticks in all)",
 			        STALL_LOG_MS / 1000, g_stall_frames, others(), g_stall_ticks);
+		if (g_own_delay) log_msg("net: this PC's inputs are made %d ticks ahead (%d ms; \"A slow player pays\")", g_own_delay, g_own_delay * 1000 / 60);
+		{   /* ("A slow player pays": the host's deadline) */
+			char line[300] = "";
+			for (int p = 1; p < (int)g_nplayers && p < PLS; p++) {
+				char one[80];
+				if (!g_dec_n[p]) continue;
+				fmt(one, "%splayer %d: %u (%u came later and differed)", line[0] ? "; " : "", p + 1, g_dec_n[p], g_dec_diff[p]);
+				if (str_len(line) + str_len(one) < sizeof line) str_cpy(line + str_len(line), sizeof line - str_len(line), one);
+			}
+			if (line[0]) log_msg("net: in the last %d s the host decided late inputs: %s", STALL_LOG_MS / 1000, line);
+			memset(g_dec_n, 0, sizeof g_dec_n);
+			memset(g_dec_diff, 0, sizeof g_dec_diff);
+			if (g_own_fixed || g_own_lost)
+				log_msg("net: in the last %d s the host decided %u of this PC's inputs otherwise (they came late): %u put right "
+				        "from the ring, %u from a checkpoint (%u ticks run again, the longest %u ms)%s", STALL_LOG_MS / 1000,
+				        g_own_fixed, g_own_rb, g_own_deep, g_own_deep_ticks, g_own_deep_us / 1000,
+				        g_own_lost ? "; some couldn't be" : "");
+			g_own_fixed = g_own_rb = g_own_deep = g_own_deep_ticks = g_own_deep_us = 0;
+		}
 		{   /* ("What a rollback changed on screen") */
 			char seen[300];
 			seen_text(g_seen_30, seen, sizeof seen);
@@ -9326,10 +9847,10 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 		}
 		if (g_rb_started)
 			log_msg("net: rollback so far: %d rollbacks, %d ticks run again (deepest %d), %d pages kept per tick, "
-			        "%d ambient sounds stopped; time sync left out %d ticks, now %d ahead of the %s; ping %s; "
+			        "%d ambient sounds stopped; time sync left out %d ticks, added %d, now %d ahead of the %s; ping %s; "
 			        "a rollback took %d.%d ms on average, at most %d.%d ms (putting back at most %d.%d ms)",
 			        g_rollbacks, g_resim_ticks, g_rb_deepest, rollback_known_pages(), rollback_ambients_stopped(),
-			        g_sync_skipped, ahead(), others(), pings[0] ? pings : "-",
+			        g_sync_skipped, g_sync_extra, ahead(), others(), pings[0] ? pings : "-",
 			        g_rb_timed ? g_rb_us_sum / g_rb_timed / 1000 : 0, g_rb_timed ? g_rb_us_sum / g_rb_timed / 100 % 10 : 0,
 			        g_rb_us_max / 1000, g_rb_us_max / 100 % 10, g_rb_restore_us_max / 1000, g_rb_restore_us_max / 100 % 10);
 		{   /* by player: waits, rollbacks (buttons/aim/analog/word 11), and a rollback's two parts */
@@ -11635,6 +12156,7 @@ static int net_open(void)
 		}
 		g_link[0].used = 1;
 		link_reset(&g_link[0]);
+		own_delay_reset();
 		const u8 *ip = (const u8 *)&g_link[0].addr.addr;
 		log_msg("net: joining %d.%d.%d.%d:%d", ip[0], ip[1], ip[2], ip[3], ntohs(g_link[0].addr.port));
 	} else {

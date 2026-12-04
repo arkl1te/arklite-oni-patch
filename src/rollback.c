@@ -1155,6 +1155,86 @@ static int rb_wine_segment(u32 a, const u32 *page)
 	return !(a & 0xffff) && page[5] == (u32)ONgCrtHeap && page[3] && page[4] && !((page[3] | page[4]) & 3) && rb_on_wine();
 }
 
+/* Every critical section Oni.exe enters (2026-12-04 lab, a Linux joiner with the laptop hosting: it
+ * froze 25 s at tick ~1100 and the host dropped it; Wine: "section 016249A0 wait timed out in thread
+ * 01c0, blocked by 01a4", in page 01624000, which rollback knew and shared with that thread). Wine's
+ * sections have no debug record, so rb_lock_mask can't tell them from game data, and a restore could
+ * put back a lock's owner and counts: held by the main thread with nobody in it, the other thread
+ * waits for good. Oni.exe's imports of InitializeCriticalSection, EnterCriticalSection and
+ * DeleteCriticalSection note each section's address (its runtime's locks too: they're entered there,
+ * whichever way they were made), and its 24 bytes are never put back or compared. A deleted one's
+ * memory is the game's again. Any thread calls these: the table is lock-free, slots never freed (a
+ * deleted section's slot holds 1). */
+#define CS_SLOTS   1024                 /* (a power of two) */
+#define CS_LIVE    256
+static volatile u32 g_cs[CS_SLOTS];
+static volatile long g_cs_ver;          /* changed with every section noted or deleted */
+static long g_cs_seen = -1;
+static u32 g_cs_live[CS_LIVE], g_cs_nlive, g_cs_full, g_cs_kept;
+static void (WINAPI *g_init_cs)(void *), (WINAPI *g_enter_cs)(void *), (WINAPI *g_delete_cs)(void *);
+
+static void cs_note(u32 a, int deleted)
+{
+	u32 h = (a >> 3) * 2654435761u >> 22;   /* (10 bits: CS_SLOTS) */
+	for (u32 i = 0; i < CS_SLOTS; i++, h = (h + 1) & (CS_SLOTS - 1)) {
+		u32 v = g_cs[h];
+		if (v == a) {
+			if (deleted && __sync_bool_compare_and_swap(&g_cs[h], a, 1)) __sync_fetch_and_add(&g_cs_ver, 1);
+			return;
+		}
+		if (v) continue;
+		if (deleted) return;
+		v = __sync_val_compare_and_swap(&g_cs[h], 0, a);
+		if (!v) { __sync_fetch_and_add(&g_cs_ver, 1); return; }
+		if (v == a) return;
+	}
+	g_cs_full = 1;
+}
+
+static void WINAPI rb_init_cs(void *cs)   { g_init_cs(cs); cs_note((u32)cs, 0); }
+static void WINAPI rb_enter_cs(void *cs)  { cs_note((u32)cs, 0); g_enter_cs(cs); }
+static void WINAPI rb_delete_cs(void *cs) { cs_note((u32)cs, 1); g_delete_cs(cs); }
+
+#define IAT_LeaveCriticalSection      0x5290ec
+#define IAT_EnterCriticalSection      0x5290f4
+#define IAT_DeleteCriticalSection     0x5290fc
+#define IAT_InitializeCriticalSection 0x529100
+
+static void rb_hook_cs(void)
+{
+	void *e = *(void **)IAT_EnterCriticalSection, *i = *(void **)IAT_InitializeCriticalSection,
+	     *d = *(void **)IAT_DeleteCriticalSection, *l = *(void **)IAT_LeaveCriticalSection;
+	if (!e || !i || !d || !l || e == i || e == d || i == d || e == l) {
+		log_msg("rollback: Oni.exe's critical section imports aren't where they were: its locks aren't kept out of restores");
+		return;
+	}
+	g_enter_cs = e;
+	g_init_cs = i;
+	g_delete_cs = d;
+	void *h = (void *)rb_enter_cs;
+	patch_write(IAT_EnterCriticalSection, &h, 4);
+	h = (void *)rb_init_cs;
+	patch_write(IAT_InitializeCriticalSection, &h, 4);
+	h = (void *)rb_delete_cs;
+	patch_write(IAT_DeleteCriticalSection, &h, 4);
+}
+
+/* The sections noted, as a list (rebuilt on the main thread when the table changed) */
+static void cs_live_update(void)
+{
+	long ver = g_cs_ver;
+	if (ver == g_cs_seen) return;
+	g_cs_seen = ver;
+	g_cs_nlive = 0;
+	for (u32 h = 0; h < CS_SLOTS; h++) {
+		u32 v = g_cs[h];
+		if (v > 1 && g_cs_nlive < CS_LIVE) g_cs_live[g_cs_nlive++] = v;
+		else if (v > 1) g_cs_full = 1;
+	}
+	static int said;
+	if (g_cs_full && !said++) log_msg("rollback: more critical sections than the table holds: some may be put back");
+}
+
 static void rb_keep_mask(u32 p)
 {
 	u32 a = p << PAGE_SHIFT;
@@ -1162,6 +1242,39 @@ static void rb_keep_mask(u32 p)
 		if (g_keep_hi[x] <= a || g_keep_lo[x] >= a + 0x1000) continue;
 		u32 lo = g_keep_lo[x] > a ? (g_keep_lo[x] - a) / 4 : 0, hi = g_keep_hi[x] < a + 0x1000 ? (g_keep_hi[x] - a + 3) / 4 : 1024;
 		for (u32 k = lo; k < hi; k++) g_e->mask[k] = 1;
+	}
+}
+
+/* the first time a section is kept from a restore: logged (each once, 8 at most) */
+static int cs_first_kept(u32 s)
+{
+	static u32 seen[8];
+	for (u32 i = 0; i < g_cs_kept; i++)
+		if (seen[i] == s) return 0;
+	if (g_cs_kept >= 8) return 0;
+	seen[g_cs_kept++] = s;
+	return 1;
+}
+
+/* rb_lock_mask: the sections Oni entered that lie in page p (other: the copy put back or compared) */
+static void rb_cs_mask(u32 p, const u32 *other)
+{
+	u32 a = p << PAGE_SHIFT;
+	cs_live_update();
+	for (u32 x = 0; x < g_cs_nlive; x++) {
+		u32 s = g_cs_live[x];
+		if (s + 24 <= a || s >= a + 0x1000) continue;
+		u32 lo = s > a ? (s - a) / 4 : 0, hi = s + 24 < a + 0x1000 ? (s + 24 - a + 3) / 4 : 1024;
+		int differs = 0;
+		for (u32 k = lo; k < hi; k++) {
+			differs |= ((const u32 *)a)[k] != other[k];
+			g_e->mask[k] = 1;
+		}
+		if (differs && cs_first_kept(s))
+			log_msg("rollback: critical section %08x kept as it is (lock count %d, owner thread %x; the copy put back had %d, %x)", s,
+			        s >= a && s + 12 <= a + 0x1000 ? (int)((const u32 *)a)[lo + 1] : 0,
+			        s >= a && s + 12 <= a + 0x1000 ? ((const u32 *)a)[lo + 3] : 0,
+			        s >= a && s + 12 <= a + 0x1000 ? (int)other[lo + 1] : 0, s >= a && s + 12 <= a + 0x1000 ? other[lo + 3] : 0);
 	}
 }
 
@@ -1228,6 +1341,7 @@ static void rb_lock_mask(u32 p, const u32 *other)
 	if (rb_wine_segment(p << PAGE_SHIFT, page))
 		for (u32 k = 0; k < 8; k++) g_e->mask[k] = 1;
 	rb_keep_mask(p);
+	rb_cs_mask(p, other);
 }
 
 static void rb_restore_page(u32 i, const u8 *from)
@@ -2038,6 +2152,7 @@ static void rb_hook_alloc(void)
 {
 	static int done;
 	if (done++) return;
+	rb_hook_cs();
 	rb_hook_iat(IAT_HeapAlloc, (const u8 *)0x51fc90, (void *)rb_heap_alloc, (void **)&g_heap_alloc);
 	rb_hook_iat(IAT_HeapReAlloc, (const u8 *)0x51fd88, (void *)rb_heap_realloc, (void **)&g_heap_realloc);
 	rb_hook_iat(IAT_VirtualAlloc, (const u8 *)0x524515, (void *)rb_virtual_alloc, (void **)&g_virtual_alloc);
@@ -3367,6 +3482,26 @@ int rollback_checkpoint_take(u32 tick, u32 keep_below)
 }
 
 int rollback_checkpoint_has(u32 tick) { return g_e && g_e->active && g_e->ck && ck_find(tick) >= 0; }
+
+/* The newest checkpoint at or before tick, 0xffffffff none (net.c "A slow player pays": the host decided this PC's
+ * input of a tick the ring no longer reaches) */
+u32 rollback_checkpoint_newest(u32 tick)
+{
+	Engine *e = g_e;
+	u32 best = 0xffffffffu;
+	if (!e || !e->active || !e->ck) return best;
+	for (u32 c = 0; c < RB_CKPTS; c++)
+		if (e->ck_valid[c] && e->ck_tick[c] <= tick && (best == 0xffffffffu || e->ck_tick[c] > best)) best = e->ck_tick[c];
+	return best;
+}
+
+/* The start of tick is still in the ring: rollback_restore_tick(tick) can put it back */
+int rollback_tick_kept(u32 tick)
+{
+	Engine *e = g_e;
+	u32 s = tick % RB_SLOTS;
+	return e && e->active && e->slot_valid[s] && e->slot_tick[s] == tick;
+}
 
 void rollback_checkpoints_drop(void)
 {

@@ -140,6 +140,7 @@ __declspec(dllimport) long WINAPI CallWindowProcW(WNDPROC, void *, u32, u32, lon
 #define GREEN           0xff90e090u   /* the server's lines: who entered or left */
 #define GRAY            0xffa0a0a0u   /* the "Press ENTER to chat" hint */
 #define INFO            0xff90c8ffu   /* answers to commands: only this screen's */
+#define WARN_YELLOW     0xffffe040u   /* a warning for this screen (chat_warning): mp_hud.c's YELLOW */
 #define PINK            0xffff90e0u   /* whispers */
 
 typedef struct {
@@ -312,6 +313,15 @@ void chat_receive(int who, const char *text)
 	add(who, 0, t);
 	mp_names_say(who, t);
 	mp_sound("autosave");
+}
+
+/* net.c: a warning for this PC's player alone (its ping is slow), no name, in the HUD's warnings' yellow */
+void chat_warning(const char *text)
+{
+	Message *m = new_message();
+	str_cpy(m->line, sizeof m->line, text);
+	m->color = WARN_YELLOW;
+	log_msg("chat: (this PC) %s", m->line);
 }
 
 /* net.c: the server's line (someone entered or left), no name, in its own color */

@@ -376,6 +376,8 @@ void rollback_keep(const void *p, u32 n); /* memory a rewind never puts back (HU
 int  rollback_checkpoint_take(u32 tick, u32 keep_below);   /* the ring's snapshot of tick kept as a checkpoint (none
                                             * older than keep_below replaced): 1, 0 not kept or no room */
 int  rollback_checkpoint_has(u32 tick);
+u32  rollback_checkpoint_newest(u32 tick);   /* the newest checkpoint <= tick, 0xffffffff none */
+int  rollback_tick_kept(u32 tick);           /* rollback_restore_tick(tick) would work */
 int  rollback_checkpoint_restore(u32 tick); /* back to the start of tick from its checkpoint (later ones dropped): 1, 0 none */
 void rollback_checkpoints_drop(void);
 #define NET_UPDATE_MAX      ROLLBACK_KEPT_TICKS   /* ticks in one update at most (a rollback's re-run: net.c update_cap) */
@@ -455,6 +457,9 @@ u32  net_host_char_rules_saved(void);
                                       /spectate): never in the session's players, so no one waits for them */
 #define NET_SLOTS           (NET_PLAYER_SLOTS + NET_WATCHERS_MAX)   /* the netcode's places (32 at most: u32
                                       masks; the players' places a u16 in the history and recordings) */
+#define NET_PING_PASS_MS    150    /* a round trip to the host past this is slow (user, 2026-12-04): the F1 screen shows
+                                      it in yellow; a slow player's own controls lag, not the others' (net.c "A slow
+                                      player pays") */
 #define NET_TIME_LIMIT_MAX  999
 #define NET_SCORE_LIMIT_MAX 999
 #define NET_MOTD_MAX        (CHAT_MAX - 13)  /* the message of the day (Arklite.ini [host] motd): a chat line after "Server MOTD: " */
@@ -919,6 +924,7 @@ typedef struct { char situation[64], keys[96], name[64], note[96]; } MoveListRow
 int  chat_move_rows(MoveListRow *out, int max, char *title, u32 tsize);   /* -1: no character, -2: no moves known */
 void chat_receive(int who, const char *text);   /* net.c: player who (another PC's) said it */
 void chat_server(const char *text);   /* net.c: a server line ("Name entered the game") */
+void chat_warning(const char *text);  /* net.c: a line for this PC alone, in yellow ("Your ping ... is high") */
 void chat_spectate(int on);           /* /spectate (1) or /join (0), as typed (the F1 screen's Spectate and Join) */
 int  chat_wrap(const char *s, int width, int *starts, int max);   /* line starts of s wrapped to width (HUD text); returns the count */
 int  net_chat_send(const char *text); /* net.c: to the other PCs; 0 if there's nobody */
