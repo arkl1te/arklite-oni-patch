@@ -866,7 +866,10 @@ you were). Someone who joins to play and finds no player's place free (the serve
 downloaded its map or level0) gets a spectator's place instead, and `/join` puts them in the queue to
 play (first come, first served) until a place is free. Spectators waiting in that queue come first:
 someone new who joins to play while they wait gets a spectator's place too. Spectating needs rollback:
-a host with input delay turns spectators away. Each packet of inputs the host sends shares its room
+a host with input delay turns spectators away. A spectator's link is a light one: the host sends it the players'
+inputs every 50 ms and it confirms what it has every 100 ms, instead of every frame, with no visible difference:
+each spectator costs the host about 5–9 KB/s of upload instead of 20–30, and the spectator itself uploads under
+1 KB/s. Each packet of inputs the host sends shares its room
 between the players: when the round trip is longer than a player's share, it carries the inputs not
 sent yet and, with the rest of the share, the oldest ones the other PC hasn't confirmed (the oldest
 alone kept a player's inputs from crossing faster than one share per round trip, so the games of four

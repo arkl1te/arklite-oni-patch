@@ -197,6 +197,13 @@ typedef unsigned long long u64;
 #define HELLO_MS        200
 #define NAME_MS         1000         /* the player's name goes out this often (and at once on a change) */
 #define RESEND_MS       30
+/* A spectator's link, both ways, at most every this many ms (0: as every other link): it plays no input, so nobody
+ * waits on what it confirms, and its screen showed no difference. Fewer packets on a thin line (2026-12-04, user: "for connections that may have 2Mb/s it could amount for a lot"). The lab, 90 s
+ * matches, a spectator at 80 ms (tmp/ping spect*.sh): the host's upload to it 21.5 -> 5.5 KB/s with 3 players, 27 ->
+ * 8.8 with 8; its own 6.1 -> 0.7; as smooth as every frame (frames that ran 2+ ticks: 8-16 of ~5100 against 8-13;
+ * 8 players 22 against 50). Every 100 ms both ways: 2.8 KB/s but 123 such frames, choppy */
+#define SPECT_ACK_MS    100          /* a spectator's PC to the host: what it has */
+#define SPECT_FEED_MS   50           /* the host to a spectator's PC: the players' inputs */
 #define CHAT_RESEND_MS  250          /* a chat message nobody acknowledged goes again this often */
 #define CHAT_GIVE_UP_MS 10000        /* ...for this long */
 #define CHAT_QUEUE      16
@@ -2689,8 +2696,8 @@ static u32 sig_for(int l)
 	u32 s = g_last_hash_tick * 31u;
 	for (int p = 0; p < (int)g_nplayers; p++)
 		if (p != l) s = s * 0x01000193u + have_of(p);
-	/* a spectator's PC has no input of its own in the session: its acknowledgements still go each
-	 * tick (or the host's next packet starts from old ones, MAX_SEND shared by every player) */
+	/* a spectator's PC has no input of its own in the session: its acknowledgements still go as it runs (at most
+	 * every SPECT_ACK_MS: the host's next packet starts from old ones till then) */
 	if (g_mode == NET_JOIN && spect_place(g_slot)) s = s * 0x01000193u + g_gen;
 	return s;
 }
@@ -2842,6 +2849,11 @@ static void send_inputs(int l)
 	 * was longer: everyone waited, more with each player who came (the 2026-11-14 games). The
 	 * receiver takes ticks in any order (on_input). */
 	per = nsend ? MAX_SEND / nsend : 0;
+	/* (a spectator's PC fed every SPECT_FEED_MS: each player's ticks of that long and the last ones again must fit, or
+	 * it falls behind: 2026-12-04 lab, every 100 ms in 3-player games, 5 new ticks a packet, back to its lobby 4 times
+	 * in 90 s; 8 players' 3 each would at 50 ms. Each player's stream as long as a stream goes, the packet's bytes the
+	 * limit: the records go as changes, a few bytes each) */
+	if (g_mode == NET_HOST && spect_place(l) && SPECT_FEED_MS != 0) per = MAX_SEND;
 	for (int i = 0; i < nsend; i++) {
 		int q = send[i];
 		u32 from = k->ack[q], to = have_of(q), n, part[2][2], parts = 1;
@@ -2903,8 +2915,11 @@ static void send_inputs(int l)
 /* Inputs to every PC that needs them: new ones at once, the rest every RESEND_MS */
 static void send_inputs_due(u32 now)
 {
-	for (int l = 0; l < NPL; l++)
-		if (live(l) && (g_link[l].sent_sig != sig_for(l) || now - g_link[l].last_send >= RESEND_MS)) send_inputs(l);
+	for (int l = 0; l < NPL; l++) {
+		u32 every = g_mode == NET_JOIN && spect_place(g_slot) ? SPECT_ACK_MS : g_mode == NET_HOST && spect_place(l) ? SPECT_FEED_MS : 0;
+		if (!live(l) || (every && now - g_link[l].last_send < every)) continue;
+		if (g_link[l].sent_sig != sig_for(l) || now - g_link[l].last_send >= RESEND_MS) send_inputs(l);
+	}
 }
 
 /* Names: a joiner sends its own to the host, the host every player's to every joiner */
