@@ -611,7 +611,8 @@ static u32 WINAPI profile_thread(void *arg)
 	GetPrivateProfileStringA("multiplayer", "name", "", name, sizeof name, ini_path());
 	line("Arklite machine and setup dump");
 	section("arklite");
-	LINE("version: %s, source %08x", ARKLITE_VERSION, (u32)ARKLITE_SRC_HASH);
+	LINE("version: %s, source %08x (game code %08x, client side %08x)", ARKLITE_VERSION, (u32)ARKLITE_SRC_HASH,
+	     (u32)ARKLITE_GAME_HASH, (u32)ARKLITE_CLIENT_HASH);
 	LINE("player: %s", name[0] ? name : "(no name)");
 	LINE("written: %04u-%02u-%02u %02u:%02u:%02u (%s)", t.year, t.month, t.day, t.hour, t.minute, t.second, s->why);
 	LINE("session: %s, slot %d", s->session[0] ? s->session : "none", s->slot);

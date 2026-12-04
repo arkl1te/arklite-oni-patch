@@ -1075,6 +1075,21 @@ AE's Bink and put Arklite's loader in as `install.bat` does. It lives in `AE/ark
 
 `ARKLITE_TEST=1 ./build.sh` builds one into `build/test/` without packaging it.
 
+**Your own build online**: two PCs play together when their Arklite has the same game code, whatever
+else differs. `build.sh` prints three hashes, and Arklite logs them when a network game starts:
+
+- **source**: every file; it names the build in logs and problem reports.
+- **game code**: every file but the client-side ones; this is what joining compares.
+- **client side**: the files in `CLIENT_FILES` at the top of `build.sh`: drawing, the HUD, menus, text,
+  chat, sound, screenshots, reports and the network's helpers.
+
+A build of a release's commit with changes in client-side files only joins that release's players (and
+the other way round). A change anywhere else, headers included, needs the same change on every PC, or
+joining stops with "Arklite's game code (not the same release or commit)". A new source file counts as
+game code until it's added to `CLIENT_FILES`, and only a file that never runs in a game tick, writes no
+game state and isn't called by game code in a tick belongs there: anything else can make the games come
+apart.
+
 | File | What |
 | --- | --- |
 | `build.sh` | Builds `build/Arklite.dll` and `build/realbink.dll` with clang + lld |

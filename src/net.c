@@ -287,6 +287,12 @@ __declspec(dllimport) u32  WINAPI GetCurrentThreadId(void);
 #ifndef ARKLITE_SRC_HASH
 #define ARKLITE_SRC_HASH 0   /* build.sh: a hash of the source, the same for every build of it */
 #endif
+#ifndef ARKLITE_GAME_HASH
+#define ARKLITE_GAME_HASH 0   /* build.sh: of the game code alone (every file but its CLIENT_FILES) */
+#endif
+#ifndef ARKLITE_CLIENT_HASH
+#define ARKLITE_CLIENT_HASH 0   /* build.sh: of its CLIENT_FILES (drawing, HUD, menus, chat, sound, reports...) */
+#endif
 
 #define INVALID_SOCKET  0xffffffffu
 #define FIONBIO         0x8004667e
@@ -316,7 +322,8 @@ typedef struct { u32 magic; u16 proto; u8 type, pad; u32 key; } PktHead;
 typedef struct {
 	char version[16];
 	u32 files[NFILES];
-	u32 dll;               /* Arklite's source (ARKLITE_SRC_HASH), not the DLL's bytes */
+	u32 dll;               /* Arklite's game code (ARKLITE_GAME_HASH), not the DLL's bytes: builds that differ
+	                          only in client-side files (build.sh CLIENT_FILES) play together */
 	u32 map;               /* the level's files: the custom level's whole folder */
 	u32 players;           /* [players] p2 isn't 0 */
 	u32 mods;
@@ -1177,9 +1184,10 @@ static void hash_files(void)
 	g_files[2] = hash_file("GameDataFolder\\level0_Final.dat");
 	g_files[3] = hash_file("GameDataFolder\\level0_Final.raw");
 	g_mods_hash = hash_tree("GameDataFolder\\IGMD\\global\\", "", 0);
-	g_dll_hash = ARKLITE_SRC_HASH;
-	log_msg("net: Arklite source %08x, Daodan %08x, its settings %08x, level0 %08x %08x, mods' scripts %08x", g_dll_hash, g_files[0],
-	        g_files[1], g_files[2], g_files[3], g_mods_hash);
+	g_dll_hash = ARKLITE_GAME_HASH;
+	log_msg("net: Arklite source %08x (game code %08x, client side %08x), Daodan %08x, its settings %08x, level0 %08x %08x, "
+	        "mods' scripts %08x", (u32)ARKLITE_SRC_HASH, g_dll_hash, (u32)ARKLITE_CLIENT_HASH, g_files[0], g_files[1], g_files[2],
+	        g_files[3], g_mods_hash);
 }
 
 /* Every file below dir (which ends with '\\'), in whatever order the file system lists them
@@ -1261,7 +1269,7 @@ const char *net_problem_text(u32 bit)
 	switch (bit) {
 	case NETBAD_FULL:       return "the server is full";
 	case NETBAD_PROTO:      return "Arklite's version";
-	case NETBAD_DLL:        return "Arklite (not the same release or commit)";
+	case NETBAD_DLL:        return "Arklite's game code (not the same release or commit)";
 	case NETBAD_DAODAN:     return "Daodan (binkw32.dll)";
 	case NETBAD_DAODAN_INI: return "daodan.ini [gameplay] or [devmode]";
 	case NETBAD_LEVEL0:     return "GameDataFolder\\level0_Final.dat or .raw";
@@ -3035,8 +3043,8 @@ static u32 check_files(const char *who, const Compat *c)
 	if (!str_ieq_n(v, ARKLITE_VERSION, 17))
 		log_msg("net: the %s runs Arklite %s, this PC %s", who, v, ARKLITE_VERSION);
 	if (bad & NETBAD_DLL)
-		log_msg("net: Arklite differs on the %s (source %08x there, %08x here): use the same Arklite release or commit on every PC",
-		        who, c->dll, g_dll_hash);
+		log_msg("net: Arklite's game code differs on the %s (%08x there, %08x here): use the same Arklite release or commit on "
+		        "every PC (builds may differ in client-side files only)", who, c->dll, g_dll_hash);
 	if (bad & NETBAD_MAP)
 		log_msg("net: the map's files differ on the %s (%08x there, %08x here): copy the map's CustomLevels folder from one PC to the other",
 		        who, c->map, g_map_hash);
