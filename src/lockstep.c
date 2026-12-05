@@ -1236,6 +1236,37 @@ static u32 decor_watch_scan(char *names, u32 size)
 
 static u32 g_quality_mask;   /* network games: definition flags2 bits this PC's quality turns off (see "Particle quality") */
 
+/* Particle references past 1024 classes (found 2026-12-05 in the lab on a custom map, v0.7.0 and the tree alike: two
+ * PCs' effects seeds apart from tick 811, every character equal). A particle's reference (header +0x2c, what
+ * emitters, links and attractors keep of it) packs: bit 31 valid, bits 24-30 its memory block, bits 14-23 its place
+ * in the block / 64, bits 4-13 its class number, bits 0-3 a count of the slot's uses. Ten bits of class: 1024
+ * classes, but the class table holds 2048 (0x65c520), AE's level0 alone fills 1024, and a level's own class is
+ * number 1024 or more. Making a particle ORs the class number in (P3rNewParticleStorage; P3rFindFreeParticle,
+ * the reuse of a freed slot, clears bits 4-13 first; both inside P3rCreateParticle, 0x455e40), so a class past
+ * 1023 sets bit 14: the place's lowest bit. A slot at an even place then names the slot after it, and keeps doing
+ * so for every particle made in it later, of any class: the reference never matches the particle, so every link
+ * to it reads as broken. A Distance emitter (the dust a moving body raises, h2h_dust_e01: one more h2h_dust_p01
+ * once the last is 1 unit away, 0x45d0f2's test of the reference) whose last particle sits in such a slot stops
+ * emitting. Which slots a level's own class (rain, here: 623 drops) went through is each PC's: its particles
+ * only look, so their lives come from this PC's stream and what it draws. The same dust, emitted in different
+ * ticks on two PCs, drew differently from the tick's stream.
+ * Every particle made gets its place written back into its reference: the slot's address is known. A reference to
+ * a particle of a class past 1023 still names the class 1024 below it (Oni has no room for more); what reads it
+ * does the same on every PC. weapon_check.c names such classes at every level load. */
+#define P3gMemoryBlocks       ((u8 **)0x659b0c)   /* P3gMemory.block[]: a reference's block (bits 24-30) */
+
+static void particle_ref_fix(u8 *p)
+{
+	u32 ref, at;
+	u8 *base;
+
+	if (!p) return;
+	ref = *(u32 *)(p + 0x2c);
+	base = P3gMemoryBlocks[(ref >> 24) & 0x7f];
+	if (!(ref & 0x80000000u) || !base || p < base || (at = (u32)(p - base)) >= 0x10000 || (at & 0x3f)) return;
+	*(u32 *)(p + 0x2c) = (ref & ~(0x3ffu << 14)) | ((at >> 6) << 14);
+}
+
 static u8 *ONI_FC decor_create_particle(u8 *cls, u32 time)
 {
 	u8 *r;
@@ -1243,6 +1274,7 @@ static u8 *ONI_FC decor_create_particle(u8 *cls, u32 time)
 	 * whose particles only look (Oni's quality is High in network games: "Particle quality" below) */
 	if (g_quality_mask && decor_looks_only(cls, 0) && (P3_DEF_FLAGS2(P3_DEF(cls)) & g_quality_mask)) return 0;
 	DECOR_CALL(cls, r = ((u8 *(ONI_FC *)(u8 *, u32))P3rCreateParticle_)(cls, time));
+	particle_ref_fix(r);
 	return r;
 }
 

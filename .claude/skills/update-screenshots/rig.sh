@@ -146,6 +146,7 @@ kwin_up() {   # $1 pc: a nested KWin with Xwayland, its own config folder, softw
 #!/bin/bash
 echo "\$DBUS_SESSION_BUS_ADDRESS" > "$R/bus.txt"
 export XDG_CONFIG_HOME="$R/kwincfg"
+export XDG_CACHE_HOME="$R/kwincache"
 exec -a shots-kwin-$pc /usr/bin/kwin_wayland --virtual --xwayland --no-lockscreen --socket shots-$pc --width $sw --height $sh
 X
 	chmod +x "$R/wrap.sh"; rm -f "$R/bus.txt"

@@ -8,11 +8,24 @@
  *   - every frame, before the draw: a weapon lying on the ground whose class has no model now,
  *     once a class a level (the line comes before the crash's).
  * An instance's file is at its data -4 once Oni resolved it (TMrInstance_GetInstanceName does);
- * the file's name is its first 32 bytes (0x423d90 compares the file's index at +0x20). */
+ * the file's name is its first 32 bytes (0x423d90 compares the file's index at +0x20).
+ *
+ * Character classes without animations, the same way. Two v0.7.0 reports (2026-11-30 and
+ * 2026-12-03, single player, a map in the works and a numbered level of an AE package) crashed at
+ * Oni.exe 0x427e75 reading 0x16: the animation lookup (0x427f00, from 0x4d827c when a character
+ * comes into view and turns active) ran on a class whose collection (ONCC +0xc80) was 0. The
+ * crash's lines don't name the class, so each level's load names every such ONCC and its file. */
 #include "arklite.h"
 
 #define TAG_ONWC          0x4f4e5743u   /* 'ONWC' */
 #define ONWC_MODEL(c)     (*(void **)((u8 *)(c) + 0x58))
+#define TAG_ONCC          0x4f4e4343u   /* 'ONCC' */
+#define ONCC_ANIMATIONS(c) (*(void **)((u8 *)(c) + 0xc80))   /* TRAC */
+#define MAX_NAMED         16
+#define P3gClassCount     (*(const u16 *)0x6a8666)
+#define P3cClasses        0x65c520u   /* the class table: 0x98 bytes a class, its name first */
+#define P3cClassSize      0x98u
+#define P3cRefClasses     1024u
 #define WPgWeapons        ((u8 *)0x6221c0)   /* 64 weapons, 0x170 bytes each (the glow loop's bounds) */
 #define WPcWeaponSize     0x170
 #define WPcWeapons        64
@@ -37,6 +50,36 @@ static void file_name(void *data, char *out, u32 size)
 	out[n] = 0;
 }
 
+static void character_check_level(void)
+{
+	u32 count = TMrInstance_GetTagCount(TAG_ONCC), bad = 0;
+
+	for (u32 i = 0; i < count; i++) {
+		void *c = 0;
+		const char *name;
+		char file[32];
+		if (TMrInstance_GetDataPtr_ByNumber(TAG_ONCC, i, &c) || !c || ONCC_ANIMATIONS(c)) continue;
+		if (bad++ >= MAX_NAMED) continue;
+		name = TMrInstance_GetInstanceName(c);   /* (resolves the file pointer at data -4) */
+		file_name(c, file, sizeof file);
+		log_msg("characters: ONCC %s (from %s) has no animations: Oni crashes (0x427e75) when a character of it turns active",
+		        name ? name : "?", file);
+	}
+	if (bad > MAX_NAMED) log_msg("characters: %u more character classes without animations", bad - MAX_NAMED);
+}
+
+/* A particle's reference has 10 bits for its class (lockstep.c "Particle references past 1024 classes"); AE's
+ * level0 has exactly 1024 classes, so a level's or a package's own are past them */
+static void particle_class_check(void)
+{
+	u32 count = P3gClassCount;
+
+	if (count <= P3cRefClasses) return;
+	log_msg("particles: %u classes, %u past the %u a particle's reference can name (%.60s%s): Oni reads a link to such a particle as the class %u below it",
+	        count, count - P3cRefClasses, P3cRefClasses, (const char *)(P3cClasses + P3cRefClasses * P3cClassSize),
+	        count > P3cRefClasses + 1 ? ", ..." : "", P3cRefClasses);
+}
+
 void weapon_check_level(void)
 {
 	u32 count = TMrInstance_GetTagCount(TAG_ONWC), bad = 0, nfiles = 0;
@@ -45,6 +88,8 @@ void weapon_check_level(void)
 	char line[400] = "";
 
 	g_nsaid = 0;
+	character_check_level();
+	particle_class_check();
 	for (u32 i = 0; i < count; i++) {
 		void *c = 0;
 		const char *name;
