@@ -223,13 +223,18 @@ static int is_original(u32 level)
 	return 0;
 }
 
-/* The stock Load Game list: the original levels only. The custom level's number is no level of
- * the game's, and a level installed the classic way (an AE map: numbered files in GameDataFolder)
- * is listed in Custom Game with its save points instead. */
+static int level_playable(u32 level);
+
+/* The stock Load Game list: every level of the game's, AE's numbered ones included, as without Arklite. Not the
+ * custom level's slot (no level of the game's), nor an add-on's leftover file without a level (level_playable).
+ * Until 2026-12-05 only the original levels were listed here, the AE ones in Custom Game alone: a player of an AE
+ * level package (level 32, unlocked by the AE Installer for this very list) reported it gone with Arklite
+ * installed and back without it. Custom Game still lists them too, with their save points. */
 static u8 ONI_FC load_list_exists_hook(u32 level)
 {
 	level &= 0xffff;
-	if (!is_original(level)) return 0;
+	if ((int)level == g_slot) return 0;
+	if (!is_original(level) && !level_playable(level)) return 0;
 	return TMrLevel_Exists(level);
 }
 

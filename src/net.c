@@ -1624,7 +1624,9 @@ static void dump_images(u32 slot, u32 tick)
  * (gs+0xb8) and each character in use (up to TRING_CHARS, as image_of). A rollback runs a tick
  * again and its entry is overwritten, so a verified tick's entry is its run with the real inputs.
  * The hash every HASH_EVERY ticks only says that the PCs came apart in those ticks; this says
- * where. */
+ * where. From 2026-12-05 (file version 2) each tick also has its draws from the tick's stream by particle class
+ * (lockstep.c "Who drew"), and the file ends with the names of the classes those ticks name: "AKCN", then a
+ * class number and 64 bytes of name each, to the file's end. */
 #define TRING        256
 #define TRING_CHARS  4
 typedef struct {
@@ -1632,6 +1634,7 @@ typedef struct {
 	u32 input[PLS][12];   /* (the players' places: tools/desync_ticks.py's layout) */
 	u32 gs_input[12];
 	CharImage chars[TRING_CHARS];
+	TickDraws draws;      /* (version 2) */
 } TickRec;
 static TickRec *g_tring;
 
@@ -1656,6 +1659,7 @@ static void tring_capture(u32 ticks)
 		}
 	}
 	memcpy(r->gs_input, ONgGameState + 0xb8, 0x30);
+	lockstep_get_draws(&r->draws);
 	r->nchars = 0;
 	if (slots > MAX_CHARS) slots = MAX_CHARS;
 	for (u32 i = 0; i < slots && r->nchars < TRING_CHARS; i++, chr += CHR_SIZE) {
@@ -1669,7 +1673,7 @@ static void tring_capture(u32 ticks)
 static void tring_dump(u32 tick)
 {
 	char name[48], path[MAX_PATH];
-	u32 head[8] = { 0x54444b41 /* "AKDT" */, 1, tick, 0, PLS, TRING_CHARS, IMG_SIZE, sizeof(TickRec) }, w, n = 0;   /* (PLS: a record's inputs; NPL until 0.6.0) */
+	u32 head[8] = { 0x54444b41 /* "AKDT" */, 2, tick, 0, PLS, TRING_CHARS, IMG_SIZE, sizeof(TickRec) }, w, n = 0;   /* (PLS: a record's inputs; NPL until 0.6.0) */
 	HANDLE f;
 
 	if (!g_tring) return;
@@ -1687,6 +1691,28 @@ static void tring_dump(u32 tick)
 	WriteFile(f, head, sizeof head, &w, 0);
 	for (u32 t = tick + 1 - (tick < TRING ? tick : TRING); t <= tick; t++)   /* oldest first */
 		if (t && g_tring[t % TRING].tick == t) WriteFile(f, &g_tring[t % TRING], sizeof(TickRec), &w, 0);
+	{   /* the names of the classes those ticks' draws name */
+		static u8 seen[0x10000 / 8];   /* (static: 8 KB, and the build has no stack probes) */
+		u32 magic = 0x4e434b41;   /* "AKCN" */
+		memset(seen, 0, sizeof seen);
+		WriteFile(f, &magic, 4, &w, 0);
+		for (u32 t = tick + 1 - (tick < TRING ? tick : TRING); t <= tick; t++) {
+			const TickRec *r = &g_tring[t % TRING];
+			if (!t || r->tick != t) continue;
+			for (u32 i = 0; i < DRAW_CLASSES; i++) {
+				struct { u32 index; char name[64]; } e;
+				u32 c = r->draws.by[i].cls;
+				const char *nm;
+				if (!r->draws.by[i].n || (seen[c >> 3] >> (c & 7) & 1)) continue;
+				seen[c >> 3] |= (u8)(1 << (c & 7));
+				memset(&e, 0, sizeof e);
+				e.index = c;
+				nm = lockstep_particle_class_name(c);
+				for (u32 k = 0; nm && k < sizeof e.name - 1 && nm[k]; k++) e.name[k] = nm[k];
+				WriteFile(f, &e, sizeof e, &w, 0);
+			}
+		}
+	}
 	CloseHandle(f);
 	log_msg("net: wrote %s (%d ticks up to %d, one by one): send it with the other PC's", path, n, tick);
 	str_cpy(g_dump_ticks, sizeof g_dump_ticks, path);
@@ -8558,6 +8584,9 @@ static void host_check_silence(u32 now)
 				log_msg("net: %s (player %d) has player %d's inputs up to tick %d, the host up to %d: too far behind", mp_name(l),
 				        l + 1, q + 1, g_link[l].ack[q], have_of(q));
 				mark_gone(l, 0, "fell too far behind", 1);
+				/* (2026-12-05: a PC that crashed or froze goes this way before the silence limit, and the host sent
+				 * nothing: if that player never starts Oni again, no report of the crash's session existed) */
+				report_net(REPORT_DROP, g_session, net_local_slot(), g_ticks, 0, 0, 0);
 				break;
 			}
 	}
@@ -9964,6 +9993,8 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 		        g_rb_started ? "on" : "FAILED", others(), RB_AHEAD, g_record ? " (the old .akr recording is off with rollback; the session is recorded to .akn)" : "");
 		/* Without it the guesses stand and this PC's game comes apart from the others' (a desync a
 		 * second later in the 2026-11-28 log): a joiner leaves, a host says so */
+		/* (2026-12-05: nothing told the developer; a hidden test with 120 and 40 MB left sent no report) */
+		if (g_rb_off) report_net(REPORT_MEMORY, g_session, net_local_slot(), g_ticks, 0, 0, 0);
 		if (g_rb_off && g_mode == NET_JOIN) join_gone(GONE_MEMORY, "rollback");
 		else if (g_rb_off) chat_server("This PC ran out of memory and can't keep the game in sync. Restart Oni.");
 	}
@@ -10108,7 +10139,11 @@ static u32 net_update_frame(u32 count, void *actions, u32 *ticks_run)
 		} else if (g_mode == NET_HOST && now - g_wait_since >= LOST_MS) {   /* the ones still loading don't play */
 			int any = 0;
 			for (int l = 1; l < (int)g_nplayers; l++) {
-				if (!g_link[l].arrived) mark_gone(l, 0, "didn't load the match in time", 0);   /* still in the lobby */
+				if (!g_link[l].arrived) {
+					mark_gone(l, 0, "didn't load the match in time", 0);   /* still in the lobby */
+					/* (2026-12-05: a PC that crashed as the warm-up ended went this way, and the host sent nothing) */
+					report_net(REPORT_DROP, g_session, net_local_slot(), g_ticks, 0, 0, 0);
+				}
 				any |= !gone(l);
 			}
 			if (!any) {

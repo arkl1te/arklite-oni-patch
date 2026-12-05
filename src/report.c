@@ -15,7 +15,8 @@
  * The dumps hold game memory only (the characters, inputs, RNG), no names or addresses. The helper
  * keeps no sender address. Arklite.ini [reports] send=0 turns reports off.
  *
- * When: the first DESYNC of a session, a player who stopped answering or the host lost, a bad
+ * When: the first DESYNC of a session, a player who stopped answering or the host lost, rollback left without
+ * memory (from 2026-12-05; if even the report can't be allocated, its log goes at the next start), a bad
  * free heap_check.c caught (once a session each), and a crash: the fault handler can't send, so it leaves logs\report-pending.txt
  * and the next start of Oni sends that log. Sending runs on its own thread; a failure is logged
  * and dropped (no retries, nothing piles up). Runs with ARKLITE_PLAYBACK or ARKLITE_BENCH set send
@@ -51,6 +52,8 @@ __declspec(dllimport) int  WINAPI VirtualFree(void *, u32, u32);
 __declspec(dllimport) HANDLE WINAPI CreateThread(void *, u32, u32 (WINAPI *)(void *), void *, u32, u32 *);
 __declspec(dllimport) u32  WINAPI GetModuleFileNameA(void *, char *, u32);
 __declspec(dllimport) int  WINAPI DeleteFileA(const char *);
+__declspec(dllimport) void WINAPI Sleep(u32);
+__declspec(dllimport) u32  WINAPI GetLastError(void);
 
 #define REPORT_MAGIC    0x50524b41u   /* "AKRP" */
 #define REPORT_VERSION  1
@@ -305,10 +308,12 @@ static const char *base_name(const char *p)
 	return b;
 }
 
+void report_crash(void);
+
 static const char *reason_name(u32 r)
 {
 	return r == REPORT_DESYNC ? "desync" : r == REPORT_CRASH ? "crash" : r == REPORT_DROP ? "drop" : r == REPORT_HEAP ? "heap" :
-	       r == REPORT_MATCH ? "match" : r == REPORT_BUG ? "bug" : "?";
+	       r == REPORT_MATCH ? "match" : r == REPORT_BUG ? "bug" : r == REPORT_MEMORY ? "memory" : "?";
 }
 
 static u32 WINAPI report_thread(void *arg)
@@ -318,35 +323,55 @@ static u32 WINAPI report_thread(void *arg)
 	u32 *table = VirtualAlloc(0, 4u << 16, 0x3000, 4), len = 0, files = 0, packed_all = 0, raw_all = 0;
 	u8 wsa[512];
 
-	if (!body || !table) goto done;
+	if (!body || !table) {   /* (a PC out of memory, reporting just that: 2026-12-05) the log goes at the next start instead */
+		log_msg("report: no memory to send the %s report now: this log goes at the next start", reason_name(j->reason));
+		report_crash();
+		goto done;
+	}
 	memset(body, 0, 0x60);
 	str_cpy((char *)body, 32, ARKLITE_VERSION);
 	u32 head[4] = { ARKLITE_SRC_HASH, j->reason, j->slot, j->tick };
 	memcpy(body + 32, head, 16);
 	str_cpy((char *)body + 48, 40, j->session);
 	len = 32 + 16 + 40 + 4;
+	for (int w = 0; w < 50 && sysinfo_busy(); w++) Sleep(100);   /* the machine dump's own thread is writing it: up to 5 s */
 	for (int f = 0; f < j->nfiles; f++) {
-		HANDLE h = CreateFileA(j->files[f], 0x80000000 /* GENERIC_READ */, 3 /* share read+write */, 0, 3 /* OPEN_EXISTING */, 0x80, 0);
+		HANDLE h = INVALID_HANDLE_VALUE;
 		u32 n, got = 0;
-		if (h == INVALID_HANDLE_VALUE) continue;
+		/* a file left out is said (2026-12-05: they were dropped without a word) */
+		for (int w = 0; w < 10 && h == INVALID_HANDLE_VALUE; w++) {   /* (its writer may still hold it: up to 1 s) */
+			if (w) Sleep(100);
+			h = CreateFileA(j->files[f], 0x80000000 /* GENERIC_READ */, 3 /* share read+write */, 0, 3 /* OPEN_EXISTING */, 0x80, 0);
+		}
+		if (h == INVALID_HANDLE_VALUE) {
+			log_msg("report: %s left out (can't be opened, error %u)", base_name(j->files[f]), GetLastError());
+			continue;
+		}
 		n = GetFileSize(h, 0);
-		if (n == 0xffffffffu || n > FILE_MAX) { CloseHandle(h); continue; }
+		if (n == 0xffffffffu || n > FILE_MAX) {
+			log_msg("report: %s left out (%u MB: too big)", base_name(j->files[f]), n >> 20);
+			CloseHandle(h);
+			continue;
+		}
 		raw = VirtualAlloc(0, n + 16, 0x3000, 4);
 		if (raw && !ReadFile(h, raw, n, &got, 0)) got = 0;
 		CloseHandle(h);
-		if (!raw) continue;
+		if (!raw) {
+			log_msg("report: %s left out (no memory for its %u KB)", base_name(j->files[f]), n >> 10);
+			continue;
+		}
 		u8 *src = raw;
 		u32 sn = got;
 		if (text_file(j->files[f])) {   /* cleaned; may grow a little ([address]) */
 			u32 cap = got * 2 + 4096;
 			txt = VirtualAlloc(0, cap, 0x3000, 4);
-			if (!txt) goto next;
+			if (!txt) { log_msg("report: %s left out (no memory to clean its %u KB)", base_name(j->files[f]), got >> 10); goto next; }
 			sn = anonymize((const char *)raw, got, (char *)txt, cap);
 			src = txt;
 		}
 		u32 bound = sn + sn / 255 + 16, packed;
 		u8 *pk = VirtualAlloc(0, bound, 0x3000, 4);
-		if (!pk) goto next;
+		if (!pk) { log_msg("report: %s left out (no memory to pack its %u KB)", base_name(j->files[f]), sn >> 10); goto next; }
 		packed = lz4_pack(src, sn, pk, table);
 		if (len + 72 + packed > SEND_MAX) {   /* doesn't fit: left out */
 			log_msg("report: %s left out (%d KB packed: the report would be too big)", base_name(j->files[f]), packed / 1024);
@@ -430,7 +455,17 @@ static void job_go(Job *j)
 {
 	HANDLE t = CreateThread(0, 0x40000, report_thread, j, 0, 0);
 	if (t) CloseHandle(t);
-	else VirtualFree(j, 0, 0x8000);
+	else {
+		/* No thread. Out of memory (errors 8, 14, 1455), or the memory report itself: the log goes at the next start.
+		 * Anything else is Oni closing (a match report from the game's end: no thread starts then), and a pending
+		 * report there would call a normal exit a crash at the next start (seen in a test, 2026-12-05). */
+		u32 e = GetLastError();
+		if (j->reason == REPORT_MEMORY || e == 8 || e == 14 || e == 1455) {
+			log_msg("report: no thread to send the %s report now (error %u): this log goes at the next start", reason_name(j->reason), e);
+			report_crash();
+		} else log_msg("report: no thread to send the %s report (error %u): not sent", reason_name(j->reason), e);
+		VirtualFree(j, 0, 0x8000);
+	}
 }
 
 /* net.c: a reason's report for this session (once each), with the dumps it wrote */
@@ -445,7 +480,11 @@ void report_net(u32 reason, const char *session, int slot, u32 tick, const char 
 	}
 	if (g_sent_mask & (1u << reason)) return;
 	g_sent_mask |= 1u << reason;
-	if (!(j = job_new(reason))) return;
+	if (!(j = job_new(reason))) {   /* (no memory even for the job: 2026-12-05, a laptop with 11 MB left sent nothing) */
+		log_msg("report: no memory to make the %s report now: this log goes at the next start", reason_name(reason));
+		report_crash();
+		return;
+	}
 	j->slot = (u32)slot;
 	j->tick = tick;
 	str_cpy(j->session, sizeof j->session, session);
@@ -492,14 +531,14 @@ void report_crash(void)
 	if (!g_on) return;
 	f = CreateFileA(PENDING, 0x40000000, 0, 0, 2 /* CREATE_ALWAYS */, 0x80, 0);
 	if (f == INVALID_HANDLE_VALUE) return;
-	fmt(line, "%s\r\n%s\r\n%d\r\n", log_path(), net_session_id(), net_local_slot());
+	fmt(line, "%s\r\n%s\r\n%d\r\n%u\r\n", log_path(), net_session_id(), net_local_slot(), crash_game_tick());   /* (the tick: from 2026-12-05) */
 	WriteFile(f, line, str_len(line), &w, 0);
 	CloseHandle(f);
 }
 
 static void send_pending(void)
 {
-	char text[MAX_PATH + 64], *lines[3] = { 0 };
+	char text[MAX_PATH + 64], *lines[4] = { 0 };
 	u32 got = 0, k = 0;
 	HANDLE f = CreateFileA(PENDING, 0x80000000, 1, 0, 3, 0x80, 0);
 	Job *j;
@@ -509,7 +548,7 @@ static void send_pending(void)
 	DeleteFileA(PENDING);
 	text[got] = 0;
 	lines[k++] = text;
-	for (char *c = text; *c && k < 3; c++)
+	for (char *c = text; *c && k < 4; c++)
 		if (*c == '\n') { *c = 0; if (c > text && c[-1] == '\r') c[-1] = 0; lines[k++] = c + 1; }
 	if (k < 3 || !(j = job_new(REPORT_CRASH))) return;
 	for (char *c = lines[2]; *c; c++) if (*c == '\r' || *c == '\n') *c = 0;
@@ -518,6 +557,8 @@ static void send_pending(void)
 		for (const char *c = lines[2] + neg; digit(*c); c++) v = v * 10 + (*c - '0');
 		j->slot = neg ? 0xffffffffu : (u32)v;
 	}
+	if (k > 3)   /* the game's tick at the crash (a pending file from before 2026-12-05 has none) */
+		for (const char *c = lines[3]; digit(*c); c++) j->tick = j->tick * 10 + (u32)(*c - '0');
 	str_cpy(j->session, sizeof j->session, lines[1]);
 	job_add(j, lines[0]);
 	{
@@ -561,6 +602,6 @@ void report_install(void *instance)
 		log_msg("report: problem reports off (Arklite.ini [reports] send=0, no helper, or ARKLITE_PLAYBACK/ARKLITE_BENCH set)");
 		return;
 	}
-	log_msg("report: problem reports on, to the helper %s (desyncs, dropped players, crashes, heap damage; with the players' names, chat and the machine and setup dump; [reports] send=0 turns them off)", g_helper);
+	log_msg("report: problem reports on, to the helper %s (desyncs, dropped players, crashes, out of memory, heap damage; with the players' names, chat and the machine and setup dump; [reports] send=0 turns them off)", g_helper);
 	send_pending();
 }

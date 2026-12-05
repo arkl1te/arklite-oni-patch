@@ -386,6 +386,16 @@ int  l0p_make(const char *base, u32 base_hash, const char *target, u32 target_ha
 int  l0p_check(const char *patch, u32 base_size, u32 base_hash, u32 size, u32 hash);
 int  l0p_apply(const char *patch, const char *base, u32 base_hash, const char *out, int (*progress)(u32, u32), const char **why);
 void lockstep_get_seeds(u32 *game, u32 *tick_local);   /* the game RNG and the tick-local stream */
+/* The running tick's draws from the tick-local stream, by the particle class whose code drew (lockstep.c "Who
+ * drew"): net.c's tick ring keeps one a tick for the desync dump */
+#define DRAW_CLASSES 14
+typedef struct {
+	u32 total, other, more;   /* all draws; those outside any particle class's code; those of classes past the list */
+	struct { u16 cls, n; } by[DRAW_CLASSES];   /* class number and its draws, in the order of the first draw; n 0: unused */
+} TickDraws;
+void lockstep_get_draws(TickDraws *out);
+const char *lockstep_particle_class_name(u32 index);   /* 0: no such class */
+void memory_log(const char *when);   /* rollback.c: a "memory:" line with Oni's address space and what's free of it */
 void lockstep_set_seeds(u32 game, u32 tick_local);
 void lockstep_level_begin(void);   /* players.c, as every level begins: the path search's neighbour order to 0 */
 int  lockstep_replay_spawn_seed(u32 *seed);   /* replaying: the recording's spawn seed (1), else 0 */
@@ -1185,6 +1195,7 @@ void spin_particle_level_end(void);   /* from any level unload (particle_table.c
 
 /* ---- crash_log.c -------------------------------------------------------------------------- */
 
+u32  crash_game_tick(void);               /* the game's tick, read with care (0: no level) */
 void crash_log_install(void *instance);   /* log faults with registers and stack */
 void crash_log_exit(void);                /* log the stack when the process exits */
 int  modules_changed(char *out, u32 size);   /* the DLLs in Oni outside the Windows folder, by name: 1 if changed since last asked */
@@ -1200,7 +1211,8 @@ int  net_rerun(void);                  /* net.c: ticks run now are a rollback's 
 
 
 /* ---- report.c: problem reports ------------------------------------------------------------ */
-enum { REPORT_DESYNC = 1, REPORT_CRASH = 2, REPORT_DROP = 3, REPORT_HEAP = 4, REPORT_MATCH = 5, REPORT_BUG = 6 };
+enum { REPORT_DESYNC = 1, REPORT_CRASH = 2, REPORT_DROP = 3, REPORT_HEAP = 4, REPORT_MATCH = 5, REPORT_BUG = 6,
+       REPORT_MEMORY = 7 /* (2026-12-05) rollback couldn't get its memory: a joiner gives up, a host plays on out of sync */ };
 int  lagometer_on(void);               /* lagometer.c: the Lag-o-meter ([hud] lagometer, /lagometer) */
 void lagometer_toggle(void);
 void lagometer_frame(u32 ran, u32 guessed, u32 depth, int waited);   /* net.c, every rolling frame */
@@ -1225,6 +1237,7 @@ int  report_net_sent(u32 reason, const char *session);   /* the helper took this
 void sysinfo_frame(void);              /* lockstep.c, every level frame: the machine and setup dump when due */
 void sysinfo_write(const char *why);   /* the dump now (main thread, GL current) */
 const char *sysinfo_path(void);        /* this run's dump: <log>.profile.txt */
+int  sysinfo_busy(void);               /* it is being written now */
 void sysinfo_path_for_log(const char *log, char *out, u32 size);
 void report_install(void *instance);   /* [reports] send; sends a crash's log left by the last run */
 void report_net(u32 reason, const char *session, int slot, u32 tick, const char *dump1, const char *dump2, const char *extra);

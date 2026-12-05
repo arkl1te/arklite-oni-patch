@@ -117,6 +117,17 @@ void rollback_free_space(u32 *total_mb, u32 *largest_mb)
 	*largest_mb = largest >> 10;
 }
 
+/* Oni's address space in the log (2026-12-05): at the start, at each level's start, at a fault and when Oni runs out
+ * (crash_log.c). Before, only a rollback that couldn't allocate said how much was free, and nothing said whether
+ * this Oni had 2 GB or 4 GB (Oni-4GB.exe, oni_4gb.c) unless it went through the switch. */
+void memory_log(const char *when)
+{
+	u32 total, largest;
+	rollback_free_space(&total, &largest);
+	log_msg("memory: %s: Oni has %u MB of address space, %u MB free, the largest piece %u MB", when, (rb_top() >> 20) + 1,
+	        total, largest);
+}
+
 static int own(u32 addr)
 {
 	for (u32 i = 0; i < g_nown; i++)

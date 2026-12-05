@@ -155,6 +155,13 @@ HUD, scores, respawns, menus, joining). Count one problem once even when every P
     `cpu:` lines, any `the x87 control word is ...` / `SSE's control register (MXCSR) is ...` line
     during the session, and `net: modules in Oni: ...` (a DLL on one PC only, such as an overlay).
     Different floats lines mean the PCs compute differently: name which part differs.
+- **Effects seed apart, every character equal** (builds from 2026-12-05): the tick dumps hold each tick's draws from
+  the effects stream by particle class. `desync_ticks.py` lists them; the class marked `<-- differs` in the first
+  tick is where to look.
+- **Memory** (builds from 2026-12-05): `memory: <when>: Oni has N MB of address space, F MB free, the largest piece
+  L MB` at the start, each level's start, a fault and an out-of-memory (2048 = Oni.exe, 4096 = Oni-4GB.exe).
+  `memory: Oni ran out of memory ...` with a stack is Oni's own popup, sent as a crash report. A level's
+  `particles: N particles made ..., H of classes past the 1024 ...` line counts a map's own particle classes.
 - **Dropped player or lost host**: `net: <name> (player N) stopped answering|left; …`,
   `the host stopped answering`, then the lines before it on both PCs.
 - **Version or file mismatches** come from `net: Arklite source …, Daodan …, its settings …, level0 …`

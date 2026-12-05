@@ -9,7 +9,13 @@ active data) and the inputs it ran with. Prints the first tick where anything di
 the inputs of that tick and the one before, the seeds, and every 4-byte value of the characters
 (as desync_diff.py, without the fields each PC's drawing writes and pairs of pointers). Inputs that
 differ alone don't count (a guess a rollback corrects, a joiner's input before it's in the game). Only the first TRING_CHARS (4)
-characters are in these files: on a map with AIs, compare the Arklite-desync-*.bin pair too."""
+characters are in these files: on a map with AIs, compare the Arklite-desync-*.bin pair too.
+
+Files written from 2026-12-05 (version 2) also hold, per tick, how many draws the tick made from the
+effects stream and which particle classes made them. When those differ, the classes are listed in the
+order they first drew in that tick: the first one marked is the likeliest place the PCs' effects came
+apart ("every character equal, only the effects seed apart"); those after it may differ only because
+the stream had already shifted."""
 import struct
 import sys
 
@@ -64,12 +70,13 @@ def f(v):
 def load(path):
     data = open(path, "rb").read()
     magic, version, tick, n, npl, nchars, img, rec = struct.unpack_from("<8I", data)
-    if magic != 0x54444B41 or version != 1 or img != IMG:
+    if magic != 0x54444B41 or version not in (1, 2) or img != IMG:
         sys.exit(f"{path}: not an Arklite tick-by-tick desync file")
+    extra = DRAWS_SIZE if version >= 2 else 0   # net.c TickRec's draws, after the characters
     # A record holds the inputs of the players' places only (net.c TickRec input[PLS]), but from
     # 2026-11-15 (spectator places) to 0.6.0 the header gave every netcode place (8): take the
     # count from the record's size, which is always right.
-    npl = (rec - 24 - 48 - nchars * (8 + IMG)) // 48
+    npl = (rec - extra - 24 - 48 - nchars * (8 + IMG)) // 48
     ticks, pos = {}, 32
     for _ in range(n):
         t, s0, s1, nplayers, guessed, nc = struct.unpack_from("<6I", data, pos)
@@ -82,10 +89,41 @@ def load(path):
         for c in range(nc):
             index = struct.unpack_from("<I", data, q + c * (8 + IMG))[0]
             chars[index] = data[q + c * (8 + IMG) + 8 : q + c * (8 + IMG) + 8 + IMG]
+        draws = None
+        if extra:
+            total, other, more = struct.unpack_from("<3I", data, pos + rec - extra)
+            by = {}
+            for i in range(DRAW_CLASSES):
+                c, k = struct.unpack_from("<2H", data, pos + rec - extra + 12 + 4 * i)
+                if k:
+                    by[c] = k
+            draws = dict(total=total, other=other, more=more, by=by)
         ticks[t] = dict(seeds=(s0, s1), nplayers=nplayers, guessed=guessed, inputs=inputs[:nplayers],
-                        gs_input=gs_input, chars=chars)
+                        gs_input=gs_input, chars=chars, draws=draws)
         pos += rec
-    return tick, ticks
+    names = {}
+    if extra and data[pos:pos + 4] == b"AKCN":
+        for q in range(pos + 4, len(data) - 67, 68):
+            names[struct.unpack_from("<I", data, q)[0]] = data[q + 4:q + 68].split(b"\0")[0].decode("latin-1")
+    return tick, ticks, names
+
+
+DRAW_CLASSES = 14
+DRAWS_SIZE = 12 + 4 * DRAW_CLASSES   # arklite.h TickDraws
+
+
+def draw_lines(x, y, names):
+    """The two PCs' effects-stream draws of one tick, the classes whose counts differ first"""
+    out = [f"  effects draws: A {x['total']} B {y['total']}; outside any particle class: A {x['other']} B {y['other']}"
+           + (f"; of classes past the list: A {x['more']} B {y['more']}" if x["more"] or y["more"] else "")]
+    # in the order the classes first drew in the tick (the PC that names more of them, then the other's own): the
+    # first one marked is the likeliest origin, the ones after it may differ only because the stream had shifted
+    first, second = (y, x) if len(y["by"]) > len(x["by"]) else (x, y)
+    rows = list(first["by"]) + [c for c in second["by"] if c not in first["by"]]
+    for c in rows:
+        ka, kb = x["by"].get(c, 0), y["by"].get(c, 0)
+        out.append(f"    class {c:4} {names.get(c, '?'):32} A {ka:5} B {kb:5}" + ("" if ka == kb else "   <-- differs"))
+    return out
 
 
 def char_diffs(a, b):
@@ -121,7 +159,8 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     show = int(sys.argv[3]) if len(sys.argv) > 3 else 2
-    (ta, a), (tb, b) = load(sys.argv[1]), load(sys.argv[2])
+    (ta, a, na), (tb, b, nb) = load(sys.argv[1]), load(sys.argv[2])
+    names = {**nb, **na}
     common = sorted(set(a) & set(b))
     print(f"desync at tick {ta} / {tb}; ticks in both files: {common[0] if common else '-'}..{common[-1] if common else '-'}")
     shown = 0
@@ -133,6 +172,9 @@ def main():
         # against the joiner's own input (2026-11-21: both came 70 and 250 ticks before the real split)
         if x["seeds"] != y["seeds"]:
             problems.append("seeds")
+        both_draws = x["draws"] is not None and y["draws"] is not None
+        if both_draws and x["draws"] != y["draws"]:
+            problems.append("effects draws")
         diffs = {}
         for i in sorted(set(x["chars"]) | set(y["chars"])):
             if i not in x["chars"] or i not in y["chars"]:
@@ -154,6 +196,8 @@ def main():
                     if mark:
                         print(f"  tick {k} player {p + 1} input B {words(ib)}")
                 print(f"  tick {k} guessed A {a[k]['guessed']:#x} B {b[k]['guessed']:#x}; seeds A {a[k]['seeds'][0]:08x}/{a[k]['seeds'][1]:08x} B {b[k]['seeds'][0]:08x}/{b[k]['seeds'][1]:08x}")
+        if both_draws and (x["draws"] != y["draws"] or x["seeds"][1] != y["seeds"][1]):
+            print("\n".join(draw_lines(x["draws"], y["draws"], names)))
         if x["gs_input"] != y["gs_input"]:
             print(f"  gs+0xb8 A {words(x['gs_input'])}\n  gs+0xb8 B {words(y['gs_input'])}")
         for i, d in diffs.items():

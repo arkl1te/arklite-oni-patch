@@ -192,6 +192,14 @@ static int g_in_tick;
 static int g_decor;   /* drawing for a decorative particle that only looks: this PC's stream (see below) */
 static int g_trace;                       /* recording or replaying: keep RNG callers */
 static u32 g_tick_local_seed TICK_STATE = 0xfded;   /* UUrLocalRandom inside ticks */
+/* Who drew (2026-12-05). "Every character equal, only the tick's effects seed apart" is the desync that came back
+ * most (the sections below), and each time naming the particle class whose draws differed took a recording
+ * replayed twice with TEMP logs. Now each tick counts its draws from the tick's stream by the class whose code
+ * was running (every road into a class's code goes through DECOR_CALL or the two register stubs), net.c keeps
+ * the counts of the last 256 ticks, and the desync dump's tick file carries them with the classes' names:
+ * tools/desync_ticks.py shows the first tick whose counts differ on two PCs. Not game state: never hashed. */
+static TickDraws g_draws;
+static int g_draw_cls = -1;   /* the class whose code runs, -1: none */
 static u32 g_fpu_cw;                      /* at the start of this tick */
 
 static u32 fpu_control_word(void)
@@ -278,6 +286,17 @@ __attribute__((no_caller_saved_registers)) static u32 local_random(void)
 	if (g_trace) {
 		if (g_ncalls < MAX_CALLS) g_calls[g_ncalls] = (u32)__builtin_return_address(0) | 0x40000000u;
 		g_ncalls++;
+	}
+	g_draws.total++;
+	if (g_draw_cls < 0) g_draws.other++;
+	else {
+		u32 i = 0;
+		while (i < DRAW_CLASSES && g_draws.by[i].n && g_draws.by[i].cls != (u16)g_draw_cls) i++;
+		if (i == DRAW_CLASSES) g_draws.more++;
+		else {
+			g_draws.by[i].cls = (u16)g_draw_cls;
+			if (g_draws.by[i].n < 0xffff) g_draws.by[i].n++;
+		}
 	}
 	g_tick_local_seed = g_tick_local_seed * 0x19660d + 0x3c6ef35f;
 	return g_tick_local_seed >> 16;
@@ -1232,7 +1251,14 @@ static u32 decor_watch_scan(char *names, u32 size)
 }
 
 /* The wrappers: the class decides while the call runs, then the caller's choice again */
-#define DECOR_CALL(cls, call) do { int was_ = g_decor; g_decor = decor_looks_only((cls), 0); call; g_decor = was_; } while (0)
+#define DECOR_CALL(cls, call) do { \
+	int was_ = g_decor, wcls_ = g_draw_cls; \
+	g_decor = decor_looks_only((cls), 0); \
+	g_draw_cls = decor_class_index(cls);   /* ("Who drew") */ \
+	call; \
+	g_decor = was_; \
+	g_draw_cls = wcls_; \
+} while (0)
 
 static u32 g_quality_mask;   /* network games: definition flags2 bits this PC's quality turns off (see "Particle quality") */
 
@@ -1255,16 +1281,20 @@ static u32 g_quality_mask;   /* network games: definition flags2 bits this PC's 
  * does the same on every PC. weapon_check.c names such classes at every level load. */
 #define P3gMemoryBlocks       ((u8 **)0x659b0c)   /* P3gMemory.block[]: a reference's block (bits 24-30) */
 
+static u32 g_ref_made, g_ref_high, g_ref_fixed;   /* this level's particles: all, of classes past 1023, references put right */
+
 static void particle_ref_fix(u8 *p)
 {
-	u32 ref, at;
+	u32 ref, at, right;
 	u8 *base;
 
 	if (!p) return;
 	ref = *(u32 *)(p + 0x2c);
 	base = P3gMemoryBlocks[(ref >> 24) & 0x7f];
 	if (!(ref & 0x80000000u) || !base || p < base || (at = (u32)(p - base)) >= 0x10000 || (at & 0x3f)) return;
-	*(u32 *)(p + 0x2c) = (ref & ~(0x3ffu << 14)) | ((at >> 6) << 14);
+	right = (ref & ~(0x3ffu << 14)) | ((at >> 6) << 14);
+	if (right != ref) g_ref_fixed++;
+	*(u32 *)(p + 0x2c) = right;
 }
 
 static u8 *ONI_FC decor_create_particle(u8 *cls, u32 time)
@@ -1274,6 +1304,10 @@ static u8 *ONI_FC decor_create_particle(u8 *cls, u32 time)
 	 * whose particles only look (Oni's quality is High in network games: "Particle quality" below) */
 	if (g_quality_mask && decor_looks_only(cls, 0) && (P3_DEF_FLAGS2(P3_DEF(cls)) & g_quality_mask)) return 0;
 	DECOR_CALL(cls, r = ((u8 *(ONI_FC *)(u8 *, u32))P3rCreateParticle_)(cls, time));
+	if (r) {
+		g_ref_made++;
+		if (decor_class_index(cls) >= 1024) g_ref_high++;
+	}
 	particle_ref_fix(r);
 	return r;
 }
@@ -1333,21 +1367,25 @@ u8 ONI_FC lockstep_p3_send_event(u8 *cls, u8 *particle, u32 event, float time)
 /* The texture frame draws after a particle is made: the class or its definition in a register */
 __attribute__((no_caller_saved_registers, used)) u32 lockstep_local_random_def(const u8 *def)
 {
-	int was = g_decor, looks = 0;
+	int was = g_decor, wcls = g_draw_cls, looks = 0;
+	g_draw_cls = -1;
 	for (u32 i = 0; i < P3cMaxClasses; i++)   /* the class whose definition it is */
-		if (g_decor_def[i] == def) { looks = g_decor_kind[i] == 1; break; }
+		if (g_decor_def[i] == def) { looks = g_decor_kind[i] == 1; g_draw_cls = (int)i; break; }
 	g_decor = looks;
 	u32 r = local_random();
 	g_decor = was;
+	g_draw_cls = wcls;
 	return r;
 }
 
 __attribute__((no_caller_saved_registers, used)) u32 lockstep_local_random_class(const u8 *cls)
 {
-	int was = g_decor;
+	int was = g_decor, wcls = g_draw_cls;
 	g_decor = decor_looks_only(cls, 0);
+	g_draw_cls = decor_class_index(cls);
 	u32 r = local_random();
 	g_decor = was;
+	g_draw_cls = wcls;
 	return r;
 }
 
@@ -2216,6 +2254,11 @@ void lockstep_decor_level_log(void)
 {
 	if (g_decor_classes) log_msg("decorative particles: %u classes used %s, %u of them only look", g_decor_classes,
 	                              g_decor_level_counts ? "in this level" : "so far", g_decor_looks);
+	/* ("Particle references past 1024 classes"; re-run ticks count again) */
+	if (g_ref_high || g_ref_fixed)
+		log_msg("particles: %u particles made in this level, %u of classes past the 1024 a reference can name; %u references put right",
+		        g_ref_made, g_ref_high, g_ref_fixed);
+	g_ref_made = g_ref_high = g_ref_fixed = 0;
 }
 
 static void local_rng_install(void)
@@ -2953,6 +2996,7 @@ static void phys_check_level(void)
 static void tick_body(void *action)
 {
 	/* Konoko's aim (net.c "Aim held back while unarmed"): here, after the tick's snapshot (rollback_test_tick) */
+	memset(&g_draws, 0, sizeof g_draws);   /* ("Who drew": a re-run of the tick counts from 0 again) */
 	phys_check_begin();            /* (before anything of the tick: "Physics contexts in network games") */
 	if (action && ONgGameState) net_aim_tick(0, *(u8 **)(ONgGameState + 0xac), action);
 	visited_wipe();                /* the same empty visited marks on every PC (see visited_wipe) */
@@ -3212,6 +3256,13 @@ void lockstep_get_seeds(u32 *game, u32 *tick_local)
 {
 	*game = UUgRandomSeed;
 	*tick_local = g_tick_local_seed;
+}
+
+void lockstep_get_draws(TickDraws *out) { *out = g_draws; }
+
+const char *lockstep_particle_class_name(u32 index)
+{
+	return index < P3gClassCount && index < P3cMaxClasses ? (const char *)(P3cClasses + index * P3cClassSize) : 0;
 }
 
 /* The level loads before the replay starts (session_begin, its first update), and its spawns

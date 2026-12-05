@@ -94,6 +94,13 @@ static void where(u32 a, char *out, u32 size)
 	    "other", m.alloc, m.protect);
 }
 
+/* The game's tick for a fault's lines and its report (0: no level): read with care, the game may be the broken part */
+u32 crash_game_tick(void)
+{
+	u32 gs = readable(0x5ece7c, 4) ? *(const u32 *)0x5ece7c : 0;   /* ONgGameState */
+	return gs && readable(gs + 0x144, 4) ? *(const u32 *)(gs + 0x144) : 0;
+}
+
 static int g_faults;
 static u32 g_last_at, g_last_ms;
 
@@ -125,6 +132,10 @@ static long WINAPI fault_handler(u32 **info)
 		for (int i = 0; i < 6; i++) heap_check_fault(names[i], R(offs[i]));
 	}
 	log_stack(R(0xc4));
+	if (g_faults == 1) {
+		log_msg("  game tick %u, session %s, this PC's slot %d", crash_game_tick(), net_session_id(), net_local_slot());
+		memory_log("at the fault");
+	}
 #undef R
 	log_flush();   /* (the process may end in the next handler) */
 	if (g_faults == 1) report_crash();   /* its log goes with the next start's problem report */
@@ -186,12 +197,61 @@ int modules_changed(char *out, u32 size)
 	return 1;
 }
 
+/* Oni running out of memory (2026-12-05). Each of Oni's allocators (0x424a50..0x425a10, 21 places) ends a failed
+ * allocation the same way: it frees its reserve (0x5711bc), shows "Sorry, Oni has run out of memory!" through
+ * 0x4378c0 (1, the text) and exits with 1. No fault, so nothing reached the log and no report was sent (the
+ * laptop's 8-player loads, 2026-11-30). The popup's call goes through here first: who asked (the stack), what
+ * was free, and the log goes with the next start's problem report, as a crash's does. */
+#define UUrError_Popup     0x4378c0u
+#define OOM_TEXT           0x5323c8u
+static const u32 g_oom_pushes[] = {   /* each place's push of the text */
+	0x424a7a, 0x424ae0, 0x424b96, 0x424c13, 0x424c6c, 0x424cbf, 0x424e12, 0x424e69, 0x424f50, 0x424fcd, 0x42506a,
+	0x425300, 0x425377, 0x42543b, 0x42550b, 0x4255ee, 0x4256a6, 0x425791, 0x425869, 0x425945, 0x4259ec };
+#define OOM_SITES (sizeof g_oom_pushes / sizeof g_oom_pushes[0])
+static u32 g_oom;
+
+static void oom_popup(u32 level, const char *text)
+{
+	if (!g_oom++) {
+		u32 esp;
+		__asm__ volatile("movl %%esp, %0" : "=r"(esp));
+		log_msg("memory: Oni ran out of memory and closes after its popup (game tick %u, session %s, this PC's slot %d); who asked (stack):",
+		        crash_game_tick(), net_session_id(), net_local_slot());
+		log_stack(esp);
+		memory_log("out of memory, Oni's reserve already freed");
+		log_flush();
+		report_crash();
+	}
+	((void (*)(u32, const char *))UUrError_Popup)(level, text);
+}
+
+static void oom_install(void)
+{
+	u32 calls[OOM_SITES];
+
+	for (u32 i = 0; i < OOM_SITES; i++) {   /* push text; push 1; mov [0x5711bc], 0 or a register; call the popup */
+		const u8 *p = (const u8 *)g_oom_pushes[i], *q = p + 7;
+		if (p[0] != 0x68 || *(const u32 *)(p + 1) != OOM_TEXT || p[5] != 0x6a || p[6] != 1) q = 0;
+		else if (q[0] == 0x89) q += 6;
+		else if (q[0] == 0xc7 && q[1] == 0x05) q += 10;
+		else q = 0;
+		if (!q || q[0] != 0xe8 || (u32)q + 5 + *(const u32 *)(q + 1) != UUrError_Popup) {
+			log_msg("memory: 0x%x changed, Oni running out of memory isn't logged", g_oom_pushes[i]);
+			return;
+		}
+		calls[i] = (u32)q;
+	}
+	for (u32 i = 0; i < OOM_SITES; i++) patch_call(calls[i], UUrError_Popup, (u32)oom_popup);
+	log_msg("memory: Oni running out of memory is logged and reported (%u places)", (u32)OOM_SITES);
+}
+
 void crash_log_install(void *instance)
 {
 	add_module(0, GetModuleHandleA(0), "Oni.exe");
 	add_module(1, GetModuleHandleA("binkw32.dll"), "daodan");
 	add_module(2, instance, "Arklite");
 	AddVectoredExceptionHandler(1, fault_handler);
+	oom_install();
 }
 
 void crash_log_exit(void)

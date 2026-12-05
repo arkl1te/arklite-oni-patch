@@ -143,7 +143,7 @@ REPORT_CONNS_PER_IP = 2     # ...and from one IP (a slow sender can't keep every
 REPORT_IDLE_S = 60          # a connection that sent nothing for this long is closed...
 REPORT_TIMEOUT_S = 900      # ...and one that hasn't sent its report by then (12 MB on a slow upload takes minutes)
 REPORT_KEEP_DAYS = 30
-REASONS = {1: "desync", 2: "crash", 3: "drop", 4: "heap", 5: "match", 6: "bug"}
+REASONS = {1: "desync", 2: "crash", 3: "drop", 4: "heap", 5: "match", 6: "bug", 7: "memory"}
 
 
 class Bucket:

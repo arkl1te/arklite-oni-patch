@@ -1167,6 +1167,7 @@ static u32 ONI_FC spawn_players(u32 type, void *callback, u32 param)
 	OBJrEnumerate(OBJcType_CHAR, collect_spawn, 0);
 	mp_rules_level();   /* multiplayer_map() is known now, and no character is made yet */
 	weapon_check_level();
+	memory_log("at a level's start");   /* (its number isn't Oni's current level yet: the lines around name it) */
 	char_menu_level_spawns();   /* F2 on by default on a multiplayer map */
 	music_level_spawns();       /* the music player's choice, before main() starts the level's music */
 	g_ntaken = 0;

@@ -652,6 +652,10 @@ void sysinfo_path_for_log(const char *log, char *out, u32 size)
 	if (n + 13 < size) str_cpy(out + n, size - n, ".profile.txt");
 }
 
+/* report.c's thread: the dump is being written right now (a report made in a session's first frame read it
+ * half-written or not at all: 2026-12-05, a memory report arrived without it) */
+int sysinfo_busy(void) { return g_busy != 0; }
+
 const char *sysinfo_path(void)
 {
 	if (!g_profile_path[0]) sysinfo_path_for_log(log_path(), g_profile_path, sizeof g_profile_path);
