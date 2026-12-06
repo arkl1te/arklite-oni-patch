@@ -2296,6 +2296,7 @@ void lockstep_decor_level_log(void)
 		log_msg("particles: Oni's particle memory: at most %u of %u blocks of 50000 bytes", g_pmem_peak, P3cMemoryMaxBlocks);
 	g_pmem_peak = g_pmem_full_tick = g_pmem_lost = g_pmem_took = 0;
 	g_pmem_full_seen = 0;
+	sort_buffer_level_log();
 }
 
 static void local_rng_install(void)

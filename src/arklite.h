@@ -378,6 +378,7 @@ int  rollback_checkpoint_take(u32 tick, u32 keep_below);   /* the ring's snapsho
                                             * older than keep_below replaced): 1, 0 not kept or no room */
 int  rollback_checkpoint_has(u32 tick);
 u32  rollback_checkpoint_newest(u32 tick);   /* the newest checkpoint <= tick, 0xffffffff none */
+u32  rollback_checkpoints_drop_after(u32 tick);   /* checkpoints of ticks after tick dropped (a rollback went back before them): how many */
 int  rollback_tick_kept(u32 tick);           /* rollback_restore_tick(tick) would work */
 int  rollback_checkpoint_restore(u32 tick); /* back to the start of tick from its checkpoint (later ones dropped): 1, 0 none */
 void rollback_checkpoints_drop(void);
@@ -1256,6 +1257,8 @@ int  screenshot_hooked(void);          /* screenshot.c: both SwapBuffers calls a
 
 /* ---- invis.c: the phase cloak in network games ----------------------------------------------- */
 void motion_blur_install(void);        /* motion_blur.c: afterimages without depth writes */
+void sort_buffer_install(void);        /* sort_buffer.c: Oni's see-through sort buffer 16384 objects, not 4096 */
+void sort_buffer_level_log(void);      /* its most and dropped objects of the level before */
 void invis_install(void);
 /* The cloaked player's own look (invis.c): the knobs the O key's menu (fx_menu.c) changes */
 enum { FX_OPACITY, FX_WATER_PERIOD, FX_WATER_RADIUS, FX_WATER_VERTEX, FX_WATER_VCELLS, FX_WATER_TEXTURE, FX_WATER_TCELLS,

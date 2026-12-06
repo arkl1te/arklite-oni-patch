@@ -1297,9 +1297,9 @@ static void add_custom_game_button(WMtWindow *dialog)
 }
 
 /* The continue a start at save point sp hands the engine (start_continue_hook): the level's own
- * saved game, else the original level's (the player must have reached it there). The level's
- * script reads the number as save_point; with no continue it would read 0. Returns the save
- * point the level starts at (0 = its beginning). */
+ * saved game, else the original level's (the player must have reached it there), else one that
+ * restore_game ignores. The level's script reads the number as save_point; with no continue it
+ * would read 0. Returns the save point the level starts at (0 = its beginning). */
 static u32 prepare_save_point(const CustomLevel *cl, u32 sp)
 {
 	const u8 *from = 0;
@@ -1325,9 +1325,18 @@ static u32 prepare_save_point(const CustomLevel *cl, u32 sp)
 		from = persist_entry(cl->source, sp);
 		log_msg("save point %d: level %d's saved game", (int)sp, (int)cl->source);
 	} else {
-		log_msg("save point %d: no saved game here or in level %d; starting from the beginning",
+		/* No saved game for it: the save point still, with a continue restore_game ignores, as
+		 * level 1's Warehouse has. The script reads save_point and sets the level up itself
+		 * (Catwalk's Play at a save point not reached yet; until 2026-12-06 this started at 0,
+		 * and the map's own beginning then saved save point 1). */
+		memset(g_pendingContinue, 0, sizeof g_pendingContinue);
+		fmt((char *)g_pendingContinue, "Save Point %d", (int)sp);
+		*(u32 *)(g_pendingContinue + 0x40) = CONTINUE_VALID | CONTINUE_IGNORE_RESTORE;
+		g_pendingSavePoint = sp;
+		g_pendingSet = 1;
+		log_msg("save point %d: no saved game here or in level %d; the level's script sets it up",
 		        (int)sp, (int)cl->source);
-		return 0;
+		return sp;
 	}
 	for (u32 i = 0; i < PERSIST_ENTRY; i++) g_pendingContinue[i] = from[i];
 	g_pendingSavePoint = sp;

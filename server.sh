@@ -16,10 +16,13 @@ AE="${ONI_AE_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 [ $# -ge 1 ] || { echo "usage: $0 [--terminal] MapFolder [port]" >&2; exit 1; }
 export ARKLITE_DEDICATED="$1${2:+:$2}"
 cd "$AE"
+# Oni-4GB.exe (install.sh's copy, 4 GB of memory) when it's there
+EXE=Oni.exe
+[ -f Oni-4GB.exe ] && EXE=Oni-4GB.exe
 if [ "${ARKLITE_SERVER_STDIO:-}" = 1 ]; then
 	# Wine gives a windowed program no terminal, but it does take pipes: the terminal still edits
 	# the line, and Wine's own messages stay out of it. After quit, press Enter once more.
-	cat | WINEDEBUG="${WINEDEBUG:--all}" wine Oni.exe -noswitch 2>/dev/null | cat
+	cat | WINEDEBUG="${WINEDEBUG:--all}" wine "$EXE" -noswitch 2>/dev/null | cat
 else
-	exec wine Oni.exe -noswitch
+	exec wine "$EXE" -noswitch
 fi

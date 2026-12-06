@@ -61,6 +61,7 @@ else
 fi
 
 rm -f "$AE/Arklite.dll"
+rm -f "$AE/Oni-4GB.exe" "$AE/Oni-4GB.exe.part"   # install.sh's copy of Oni.exe
 # The dedicated server's scripts (only Arklite's own: a link, or one that says it), and the console
 # files a server writes.
 for s in server.sh server.bat; do

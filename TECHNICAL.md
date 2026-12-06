@@ -25,7 +25,7 @@ setting, and how custom levels, player 2 and network games work.
      Without a path (or `ONI_AE_DIR`) it looks next to itself, in `~/.wine`, `~/Games/*` and Bottles
      prefixes, and in `~/Games/Oni/AE` and `~/Oni/AE`.
 4. Start Oni. On Windows, with the **Oni Arklite** shortcut the installer puts on the desktop
-   (`AE/Oni-4GB.exe`, below); on Linux/macOS from `Oni/AE/` as usual. The main menu has a
+   (`AE/Oni-4GB.exe`, below); on Linux/macOS from `Oni/AE/` as usual, or with `AE/Oni-4GB.exe`. The main menu has a
    **Custom Game** button, and the newest `AE/logs/Arklite_<date>_<time>.log` lists what was patched.
 
 The installer puts these files in `AE/`:
@@ -34,7 +34,7 @@ The installer puts these files in `AE/`:
 | --- | --- |
 | `Arklite.dll` | The mod. |
 | `realbink.dll` | Arklite's 3.5 KB loader. Daodan loads a DLL by this name, so the loader takes it. The zip carries it as `arklite_loader.dll`, so extracting the zip into `AE/` can't overwrite AE's own `realbink.dll`. |
-| `Oni-4GB.exe` | Windows only: a copy of your `Oni.exe` with one flag in its header set, "large address aware". `Oni.exe` doesn't have it, so Windows gives Oni 2 GB of memory; the copy gets 4 GB on 64-bit Windows. Loading an 8-player match could use up 2 GB. `Oni.exe` itself is never changed. The installer makes the copy from your own `Oni.exe` at every install, only when it's the one Arklite was made for (the sha256 above), and puts an **Oni Arklite** shortcut to it on the desktop. The AE Installer's **Run Oni** still starts `Oni.exe`: from it, the Join page's **Play** and **Spectate** and the Host page's **Host** first ask, in a **Network game** popup, "The game will now switch to 4GB limit". **OK** closes Oni and opens `Oni-4GB.exe`, which joins the same server, or hosts the same map with the same settings, on its own; **Cancel** stays on the page. **Dedicate** doesn't ask. No popup when Oni already has 4 GB or there's no `Oni-4GB.exe`. The first time `Oni-4GB.exe` hosts or joins a game, Windows asks whether to let it through the firewall, as it did for `Oni.exe`: allow it. `server.bat` starts it when it's there. Not made on Linux/macOS: under Wine, `Oni.exe` has room enough. |
+| `Oni-4GB.exe` | A copy of your `Oni.exe` with one flag in its header set, "large address aware". `Oni.exe` doesn't have it, so Windows (and Wine) give Oni 2 GB of memory; the copy gets 4 GB on 64-bit Windows and under Wine. Loading an 8-player match could use up 2 GB. `Oni.exe` itself is never changed. The installer makes the copy from your own `Oni.exe` at every install, only when it's the one Arklite was made for (the sha256 above), and on Windows puts an **Oni Arklite** shortcut to it on the desktop. The AE Installer's **Run Oni** still starts `Oni.exe`: from it, the Join page's **Play** and **Spectate** and the Host page's **Host** first ask, in a **Network game** popup, "The game will now switch to 4GB limit". **OK** closes Oni and opens `Oni-4GB.exe`, which joins the same server, or hosts the same map with the same settings, on its own; **Cancel** stays on the page. **Dedicate** doesn't ask. No popup when Oni already has 4 GB or there's no `Oni-4GB.exe`. The first time `Oni-4GB.exe` hosts or joins a game, Windows asks whether to let it through the firewall, as it did for `Oni.exe`: allow it. `server.bat` and `server.sh` start it when it's there. |
 | `bink_orig.dll` | AE's original `realbink.dll` (the Bink video DLL), renamed. The loader forwards Bink calls to it. It isn't part of the download: the installer renames your own copy. If that copy was overwritten (an Arklite zip of 0.4.0 or older extracted straight into `AE/`), the installer takes Bink from the AE Installer's Daodan package or `Oni/binkw32.dll`, the same file. |
 
 It also makes `AE/GameDataFolder/CustomLevels/` and, the first time, copies `AE/persist.dat`
@@ -51,7 +51,7 @@ Installer**, run Arklite's installer again: the AE Installer may put the origina
 
 Without a path, the uninstaller looks in the same places as the installer.
 
-This removes `Arklite.dll`, `Oni-4GB.exe` and the **Oni Arklite** desktop shortcut, puts the
+This removes `Arklite.dll`, `Oni-4GB.exe` and the **Oni Arklite** desktop shortcut (Windows), puts the
 original `realbink.dll` back and removes `CustomLevels/` if it's empty. Your settings (`AE/Arklite.ini`) and logs (`AE/logs/`) are kept; pass
 `/purge` (Windows) or `--purge` (Linux/macOS), before any path, to remove them too. Custom
 levels, their saves (`AE/saves/`), recordings (`*.akr`), `persist.dat` and
@@ -335,7 +335,8 @@ Known gap: what happens when a custom level ends (its "next level") isn't handle
 
 For testing, `ARKLITE_AUTOSTART=<folder>` opens Custom Game and plays that folder as if
 clicked, and `ARKLITE_SAVEPOINT=<n>` starts it at save point n (0–9, the level script's
-`save_point`): the level's own saved game for it, else the `source` level's from `persist.dat`.
+`save_point`): the level's own saved game for it, else the `source` level's from `persist.dat`,
+else none (the save point all the same, with a continue `restore_game` ignores: the script sets it up).
 
 ### Dedicated server
 

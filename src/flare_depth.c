@@ -3,13 +3,14 @@
  * Every lens flare particle (Muro's and the ninjas' glows, flashes and trails, lamps, weapon
  * flashes; 129 classes in level 0) asks each frame whether its point is hidden. The particle draw
  * (P3rPointVisible) goes through the geom engine's pointVisible (0x412b10), which, when the draw
- * engine supports depth reads (0x41a670 -> 0x405b50: Oni's multitexture mode is 2, nVidia register
- * combiners, which every NVIDIA card gets), projects the point and calls gl_point_visible
+ * engine supports depth reads (0x41a670 -> 0x405b50), projects the point and calls gl_point_visible
  * (0x405ad0): glReadBuffer(GL_BACK) and a 1x1 glReadPixels of the depth buffer, through Oni's GL
  * table (*0x560604 +0x3b0, +0x3b4). Each read makes the CPU wait until the GPU has drawn everything
  * sent so far, so Muro's four-punch combo, with its glows emitting two flares every 0.01 s, stalled
- * dozens of times a frame: 170 FPS fell to 15 (super_ninja_1's specials: 11). Other cards take
- * Oni's raycast path (0x412c09), which doesn't see characters.
+ * dozens of times a frame: 170 FPS fell to 15 (super_ninja_1's specials: 11). A draw engine without
+ * depth reads takes Oni's raycast path (0x412c09), which doesn't see characters. Seen reading depth:
+ * NVIDIA, an AMD Radeon laptop GPU on Windows and Mesa's software GL under Wine (2026-12-06, the
+ * 600-frame summary below: 1582, 2054 and 1552 tests).
  *
  * All of those tests come in one pass after the whole 3D scene (the lens flare pass of the overlay
  * elements, then the sun's), when nothing writes depth any more. So gl_point_visible is replaced:

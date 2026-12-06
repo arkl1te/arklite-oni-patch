@@ -303,6 +303,7 @@ int WINAPI DllMain(void *instance, u32 reason, void *reserved)
 	flare_depth_install();
 	invis_install();
 	motion_blur_install();
+	sort_buffer_install();
 	sprite_aspect_install();
 	photo_install();
 	report_install(instance);

@@ -454,10 +454,18 @@ void rollback_tick_end(void)
 #define SSgPlaying           (*(u32 **)0x5eb7ec)  /* the channels the sound thread mixes: Oni's array {size, count, grow, capacity, items} */
 #define SSrLock              ((void (ONI_FC *)(void *))0x487070)
 #define SSrUnlock            ((void (ONI_FC *)(void *))0x487060)
+/* The page limit: a page a tick writes past it isn't kept ("over the limit" in the "tick N done"
+ * lines), so a rollback can't put it back and the PCs can come apart later. The most any match held
+ * was 724 pages (8 players, 2026-11-30); a joiner whose BSL heap grew at every scripted kick passed
+ * 2048 and desynced 3500 ticks later (2026-12-05). Every slot, checkpoint and copy is max_pages
+ * long, so the limit costs 20 of them: 160 MB at 2048, 320 MB at 4096. Oni-4GB.exe (oni_4gb.c) has
+ * the room: 4096. Oni.exe's 2 GB doesn't (a joiner ran out loading an 8-player match with 2048,
+ * 2026-11-30): 2048. A PC's limit is its own: the other PCs never see its snapshots. */
 #define RB_SLOTS         12               /* snapshots: ticks t-11..t */
 #define RB_CKPTS         ROLLBACK_CHECKPOINTS   /* older snapshots kept for a resync (net.c "Resync") */
 #define RB_BACK          8                /* the test rewinds this far */
-#define RB_MAX_PAGES     2048             /* pages a snapshot holds (8 MB) */
+#define RB_MAX_PAGES     4096             /* pages a snapshot holds with 4 GB (Oni-4GB.exe): 16 MB (see "The page limit") */
+#define RB_MAX_PAGES_2GB 2048             /* and with Oni.exe's 2 GB: 8 MB */
 #define RB_MAX_RUNS      32768
 #define RB_MAX_ONI       8192             /* allocation bases of Oni's memory */
 #define ONgSbhHeaders    (*(u32 **)0x6d91fc)
@@ -506,7 +514,8 @@ typedef struct {
 	u8 *flag;                      /* by page: PF_* */
 	u16 *index;                    /* by page: 1 + its place in pages[], 0 not known */
 	u32 pages[RB_MAX_PAGES], npages, overflow, nforeign_pages;
-	u8 *slot[RB_SLOTS];            /* RB_MAX_PAGES pages each, in pages[] order */
+	u32 max_pages;                 /* this Oni's limit: RB_MAX_PAGES, or RB_MAX_PAGES_2GB with 2 GB (rb_alloc) */
+	u8 *slot[RB_SLOTS];            /* max_pages pages each, in pages[] order */
 	u32 slot_tick[RB_SLOTS], slot_valid[RB_SLOTS];
 	u8 action[RB_SLOTS][0x30];
 	u8 has_action[RB_SLOTS];       /* 0: the tick ran with no record (more ticks than records) */
@@ -530,7 +539,7 @@ typedef struct {
 	u8 endc_have[RB_MAX_PAGES];    /* endc holds this page (it was shared when the last tick ended) */
 	u32 endc_ok;                   /* endc holds the last tick's end (no restore since) */
 	u32 amb_lo[RB_SLOTS], amb_hi[RB_SLOTS];   /* SS2 ambient play ids the slot's tick started: (lo, hi] */
-	u8 *ck;                        /* checkpoints: RB_CKPTS snapshots of RB_MAX_PAGES pages, one allocation (see "Checkpoints") */
+	u8 *ck;                        /* checkpoints: RB_CKPTS snapshots of max_pages pages, one allocation (see "Checkpoints") */
 	u32 ck_tick[RB_CKPTS], ck_valid[RB_CKPTS], ck_amb[RB_CKPTS], ck_failed;
 	u32 ex_lo[RB_MAX_EXCL], ex_hi[RB_MAX_EXCL], nex;
 	u32 os_learned;                /* pages of Oni's ambient table made known by rb_os_table_known */
@@ -697,7 +706,7 @@ static int rb_candidate(const Region *r)
 }
 
 static u8 *slot_page(u32 slot, u32 i) { return g_e->slot[slot] + i * 0x1000; }
-static u8 *ck_page(u32 c, u32 i) { return g_e->ck + (c * RB_MAX_PAGES + i) * 0x1000; }
+static u8 *ck_page(u32 c, u32 i) { return g_e->ck + (c * g_e->max_pages + i) * 0x1000; }
 
 static int memcmp_pages(const u8 *a, const u8 *b)
 {
@@ -888,15 +897,15 @@ static long rb_fault_main(EXCEPTION_POINTERS *ep, u32 tid)
 	}
 	if (!(e->flag[p] & PF_PROT)) return rb_open_now(p) ? -1 : 0;   /* another thread just opened it */
 	if (r->info[0] != 1) return 0;
-	if (tid == e->main_tid && e->in_body && e->npages < RB_MAX_PAGES) {
+	if (tid == e->main_tid && e->in_body && e->npages < e->max_pages) {
 		rb_lock();
 		rb_learn(p);
 		rb_unlock();
-	} else if (tid != e->main_tid && e->npages < RB_MAX_PAGES) {
+	} else if (tid != e->main_tid && e->npages < e->max_pages) {
 		/* another thread writes it in a tick: known and shared, so the dwords only ticks write are
 		 * still put back once it has been watched (pages left out made particles come apart) */
 		rb_lock();
-		if (!e->index[p] && e->npages < RB_MAX_PAGES) {
+		if (!e->index[p] && e->npages < e->max_pages) {
 			rb_learn(p);
 			e->flag[p] |= PF_SHARED;
 			e->nshared++;
@@ -969,7 +978,7 @@ static void rb_start(void)
 		for (u32 i = 0; i < g_nregions; i++)
 			for (u32 p = g_regions[i].base >> PAGE_SHIFT; p < (g_regions[i].base + g_regions[i].size) >> PAGE_SHIFT; p++) {
 				if (g_h0[p] == g_h1[p] || !(e->flag[p] & PF_CAND)) continue;
-				if (e->npages >= RB_MAX_PAGES) {
+				if (e->npages >= e->max_pages) {
 					e->flag[p] |= PF_FOREIGN;
 					e->nforeign_pages++;
 					continue;
@@ -2924,7 +2933,7 @@ static int rb_learn_at(u32 a)
 	Engine *e = g_e;
 	u32 p = a >> PAGE_SHIFT, old;
 	if (p >= PAGES || !(e->flag[p] & PF_PROT) || e->index[p] || (e->flag[p] & PF_FOREIGN)) return 0;
-	if (e->npages >= RB_MAX_PAGES || __sync_lock_test_and_set(&e->learn_lock, 1)) return 0;
+	if (e->npages >= e->max_pages || __sync_lock_test_and_set(&e->learn_lock, 1)) return 0;
 	rb_learn(p);
 	rb_unlock();
 	VirtualProtect((void *)(p << PAGE_SHIFT), 0x1000, e->flag[p] & PF_EXEC ? 0x40 : 0x04, &old);
@@ -3028,37 +3037,43 @@ static u32 WINAPI rb_watchdog(void *unused)
 
 /* All or nothing: what a failed try got is given back. net.c tried every frame, and each try kept
  * up to ~110 MB (2026-11-28, test build 710bddc: 72 tries on a joiner short of memory, then the GL
- * driver crashed for want of it) */
+ * driver crashed for want of it). The page limit is the one this Oni's address space affords
+ * (see "The page limit"); short of memory for it, the 2 GB one. */
 static int rb_alloc(void)
 {
-	Engine *e;
-	int ok;
+	Engine *e = 0;
+	int ok = 0;
 	if (g_e) return 1;
-	if (!(e = alloc_own(sizeof *e))) return 0;
-	e->flag = alloc_own(PAGES);
-	e->index = alloc_own(PAGES * 2);
-	e->regs = alloc_own(MAX_REGIONS * sizeof(Region));
-	e->gimg = alloc_own(RB_MAX_CHARS * NET_CHAR_IMAGE_SIZE);
-	e->gnow = alloc_own(NET_CHAR_IMAGE_SIZE);
-	e->omask = alloc_own(RB_MAX_PAGES * 128);
-	e->tmask = alloc_own(RB_MAX_PAGES * 128);
-	e->endc = alloc_own(RB_MAX_PAGES * 0x1000);
-	ok = e->flag && e->index && e->regs && e->gimg && e->gnow && e->omask && e->tmask && e->endc;
-	for (u32 s = 0; ok && s < RB_SLOTS; s++)
-		ok = (e->slot[s] = alloc_own(RB_MAX_PAGES * 0x1000)) != 0;
-	if (!ok) {
-		free_own(e->flag);
-		free_own(e->index);
-		free_own(e->regs);
-		free_own(e->gimg);
-		free_own(e->gnow);
-		free_own(e->omask);
-		free_own(e->tmask);
-		free_own(e->endc);
-		for (u32 s = 0; s < RB_SLOTS; s++) free_own(e->slot[s]);
-		free_own(e);
-		return 0;
+	for (u32 max = rb_top() > 0x7ff00000u ? RB_MAX_PAGES : RB_MAX_PAGES_2GB; !ok && max >= RB_MAX_PAGES_2GB; max /= 2) {
+		if (!(e = alloc_own(sizeof *e))) return 0;
+		e->max_pages = max;
+		e->flag = alloc_own(PAGES);
+		e->index = alloc_own(PAGES * 2);
+		e->regs = alloc_own(MAX_REGIONS * sizeof(Region));
+		e->gimg = alloc_own(RB_MAX_CHARS * NET_CHAR_IMAGE_SIZE);
+		e->gnow = alloc_own(NET_CHAR_IMAGE_SIZE);
+		e->omask = alloc_own(max * 128);
+		e->tmask = alloc_own(max * 128);
+		e->endc = alloc_own(max * 0x1000);
+		ok = e->flag && e->index && e->regs && e->gimg && e->gnow && e->omask && e->tmask && e->endc;
+		for (u32 s = 0; ok && s < RB_SLOTS; s++)
+			ok = (e->slot[s] = alloc_own(max * 0x1000)) != 0;
+		if (!ok) {
+			free_own(e->flag);
+			free_own(e->index);
+			free_own(e->regs);
+			free_own(e->gimg);
+			free_own(e->gnow);
+			free_own(e->omask);
+			free_own(e->tmask);
+			free_own(e->endc);
+			for (u32 s = 0; s < RB_SLOTS; s++) free_own(e->slot[s]);
+			free_own(e);
+		}
 	}
+	if (!ok) return 0;
+	log_msg("rollback: a snapshot holds up to %u pages (%u MB; Oni has %u MB of address space)", e->max_pages,
+	        e->max_pages / 256, (rb_top() >> 20) + 1);
 	g_e = e;
 	CreateThread(0, 0x10000, rb_watchdog, 0, 0, 0);
 	rb_hook_alloc();
@@ -3473,7 +3488,7 @@ static void rb_learn_range(u32 lo, u32 n, u32 *learned)
 	for (u32 p = lo >> PAGE_SHIFT; n && p <= (lo + n - 1) >> PAGE_SHIFT && p < PAGES; p++) {
 		if (!(e->flag[p] & PF_CAND) || e->index[p] || (e->flag[p] & PF_FOREIGN)) continue;
 		if ((e->flag[p] & PF_PROT) && !e->gap) continue;
-		if (e->npages >= RB_MAX_PAGES) return;
+		if (e->npages >= e->max_pages) return;
 		rb_lock();
 		if (e->flag[p] & PF_PROT) rb_gap_open_locked(p);   /* (the kept protection: as if it were off) */
 		if (!(e->flag[p] & PF_PROT)) rb_learn(p);
@@ -3646,10 +3661,10 @@ int rollback_checkpoint_take(u32 tick, u32 keep_below)
 	int f, c = -1;
 	if (!e || !e->active || !e->slot_valid[s] || e->slot_tick[s] != tick) return 0;
 	if (!e->ck && !e->ck_failed) {
-		e->ck = alloc_own(RB_CKPTS * RB_MAX_PAGES * 0x1000);
+		e->ck = alloc_own(RB_CKPTS * e->max_pages * 0x1000);
 		if (!e->ck) {
 			e->ck_failed = 1;
-			log_msg("rollback: no memory for checkpoints (%u MB): /callvote resync can't go back", RB_CKPTS * RB_MAX_PAGES / 256);
+			log_msg("rollback: no memory for checkpoints (%u MB): /callvote resync can't go back", RB_CKPTS * e->max_pages / 256);
 		}
 	}
 	if (!e->ck) return 0;
@@ -3680,6 +3695,17 @@ u32 rollback_checkpoint_newest(u32 tick)
 	for (u32 c = 0; c < RB_CKPTS; c++)
 		if (e->ck_valid[c] && e->ck_tick[c] <= tick && (best == 0xffffffffu || e->ck_tick[c] > best)) best = e->ck_tick[c];
 	return best;
+}
+
+/* A rollback to tick: checkpoints of later ticks hold the timeline it takes back, dropped. How many */
+u32 rollback_checkpoints_drop_after(u32 tick)
+{
+	Engine *e = g_e;
+	u32 n = 0;
+	if (!e || !e->active) return 0;
+	for (u32 c = 0; c < RB_CKPTS; c++)
+		if (e->ck_valid[c] && e->ck_tick[c] > tick) { e->ck_valid[c] = 0; n++; }
+	return n;
 }
 
 /* The start of tick is still in the ring: rollback_restore_tick(tick) can put it back */
@@ -3739,7 +3765,7 @@ int rollback_check_begin(void)
 {
 	Engine *e = g_e;
 	if (!e || !e->active) return 0;
-	if (!e->vpages) e->vpages = alloc_own(RB_MAX_PAGES * 0x1000);
+	if (!e->vpages) e->vpages = alloc_own(e->max_pages * 0x1000);
 	if (!e->vdropped) e->vdropped = alloc_own(RB_MAX_DROPPED * 0x1000);
 	if (!e->vpages || !e->vdropped) return 0;
 	rb_gap_end();

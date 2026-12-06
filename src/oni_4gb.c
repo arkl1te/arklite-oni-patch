@@ -1,8 +1,10 @@
 /* Oni with 4 GB for network games (user design, 2026-11-30).
  *
  * Oni.exe isn't "large address aware": Windows gives it 2 GB, and loading an 8-player match could run
- * out ("Sorry, Oni has run out of memory!", the laptop, 2026-11-30). install.bat makes AE\Oni-4GB.exe,
- * Oni.exe with that one flag set (4 GB on 64-bit Windows); Oni.exe itself stays the original.
+ * out ("Sorry, Oni has run out of memory!", the laptop, 2026-11-30). install.bat and install.sh make
+ * AE\Oni-4GB.exe, Oni.exe with that one flag set (4 GB on 64-bit Windows, and under Wine: a 32-bit exe
+ * with the flag got addresses up to 0xfbff0000, without it 0x7ffeffff, wine-11.12, 2026-12-06); Oni.exe
+ * itself stays the original.
  *
  * From Oni.exe (2 GB), the Join page's Play or Spectate first asks, in a "Network game" popup: "The
  * game will now switch to 4GB limit", OK or Cancel. OK: this Oni starts Oni-4GB.exe with the same
@@ -13,13 +15,14 @@
  * the map fetched first when it isn't here. The game socket asks the helper to introduce it, and for
  * the relay, as any join does when the host doesn't answer at once (net.c helper_frame_join): the
  * Join page's socket, which a Play hands to the game, doesn't carry over. Cancel: the Join page, as
- * it was. No popup when this Oni has 4 GB already, or there's no Oni-4GB.exe (Linux/macOS: under Wine
- * Oni.exe has room enough, install.sh makes none).
+ * it was. No popup when this Oni has 4 GB already, or there's no Oni-4GB.exe (made only from the
+ * Oni.exe Arklite was made for; install.sh made none before 2026-12-06).
  *
  * The Host page's Host asks the same (user, 2026-11-30). The dialog's settings are saved first, as
  * any Host saves them; OK: the map (its CustomLevels folder, or a numbered level) and the settings go
  * in ARKLITE_4GB_HOST, and the new Oni hosts it from its main menu as the Host page would have.
- * Cancel: the Host page, as it was. Dedicate doesn't ask (server.bat starts Oni-4GB.exe itself). */
+ * Cancel: the Host page, as it was. Dedicate doesn't ask (server.bat and server.sh start Oni-4GB.exe
+ * themselves). */
 #include "arklite.h"
 
 __declspec(dllimport) u32    WINAPI GetModuleFileNameA(void *, char *, u32);

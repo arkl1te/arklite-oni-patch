@@ -367,9 +367,10 @@ static void queue_pickup_event(u8 *c, const char *item, const float *position)
  * (single player, a forward kick every 2 s at Condemned's vending machine): each kick's two calls
  * left 50304 bytes in use, a new 1 MB subheap about every 20 kicks; in the hotspot test of
  * 2026-12-05 those subheaps grew Oni's heap inside ticks, past what a rollback can take back.
- * So the call keeps a reference to its context and deletes it (SLrContext_Delete 0x4784f0) once
- * the function is done: unless a task of BSL's scheduler (32 of 0x70 bytes at 0x6574c0, +0 the
- * type, 0 unused) holds it, a function that sleeps or waits; then only the reference goes. */
+ * So in network games (see "Only in network games" below) the call keeps a reference to its context
+ * and deletes it (SLrContext_Delete 0x4784f0) once the function is done: unless a task of BSL's
+ * scheduler (32 of 0x70 bytes at 0x6574c0, +0 the type, 0 unused) holds it, a function that sleeps
+ * or waits; then only the reference goes. */
 #define SLrContext_Delete        ((void (ONI_FC *)(void *))0x4784f0)
 #define SLgScheduleTasks         ((const u32 *)0x6574c0)
 #define SL_TASKS                 32
@@ -399,7 +400,13 @@ static u32 g_bsl_freed, g_bsl_waiting;
  * slots). A context's function state: 0x248 bytes from +4; its symbols by scope level at +0x15c (8 levels), a
  * symbol's next at +0x10dc; UUrMemory_Heap_Block_Delete 0x425270 (ECX the heap, EDX the block). The database heap
  * is reset only with the scheduler, at a level's start (SLrScript_LevelBegin), so no older context is deleted
- * after a reset. */
+ * after a reset.
+ * Only in network games (net_active: hosting, joined, or a dedicated server), where BSL's heap growing inside ticks
+ * is what a rollback can't take back. In single player BSL runs as Oni and v0.8.0 run it (user, 2026-12-06): the
+ * push's clear frees nothing (its own stosd clears the slot, as stock), the context delete is Oni's own (the
+ * reference cleared, the block freed: 0x4784f0..0x47850d), and call_script keeps no reference (below). A symbol
+ * or context made before a network game starts and freed in it is a block of the same heap, so a switch either way
+ * mid-level is safe: freed, or left as Oni leaves it. */
 #define SL_FUNC_STATE_SIZE    0x248
 #define SL_FUNC_STATES        6
 #define SL_SYMBOL_LISTS       0x15c
@@ -414,6 +421,7 @@ static u32 g_bsl_symbols_freed;
 __attribute__((used)) static void __cdecl bsl_free_symbols(u8 *state)
 {
 	void **lists = (void **)(state + SL_SYMBOL_LISTS);
+	if (!net_active()) return;   /* (single player: as Oni, see above) */
 	for (int l = 0; l < SL_SCOPE_LEVELS; l++) {
 		u8 *s = lists[l];
 		lists[l] = 0;
@@ -492,7 +500,9 @@ static int bsl_symbols_install(void)
 static u16 call_script(const char *function, BslValue *args, u32 count)
 {
 	void *context = 0;
-	u16 r = SLrScriptCall(function, count, args, 0, (u32)&context);
+	/* (single player: no reference, the context left as Oni leaves it; one kept with no delete would point into this
+	 * stack frame once it returns) */
+	u16 r = SLrScriptCall(function, count, args, 0, net_active() ? (u32)&context : 0);
 	if (r) log_msg("mods: %s failed (error %u)", function, r);
 	if (context) {
 		if (bsl_context_scheduled(context)) {
@@ -1553,7 +1563,8 @@ void mods_install(void)
 	ok &= patch_call(CALL_LEVEL_MAIN, (u32)SLrScriptCall, (u32)run_level_main);
 	ok &= patch_call(CALL_GAME_DISPLAY, (u32)ONrGameState_Display, (u32)draw_game_with_shakes);
 	if (bsl_symbols_install())
-		log_msg("mods: BSL frees a script function's parameters and locals when its slot is used again or its context goes");
+		log_msg("mods: in network games BSL frees a script function's parameters and locals when its slot is used again or its "
+		        "context goes (single player: as Oni)");
 	else ok = 0;
 	log_msg(ok ? "mods: items, pickups, blows on furniture, shakes and speed boosts for global scripts installed"
 	           : "mods: some patches failed (see above): global scripts' items may misbehave");

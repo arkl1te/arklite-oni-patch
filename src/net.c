@@ -864,6 +864,7 @@ static u32 g_rs_gen;                   /* resyncs this session (every PC; the ho
 static u32 g_oos_now;                  /* a state hash differed since the last resync (this PC's own comparisons) */
 static u32 g_ck_last;                  /* the last checkpoint tick taken or passed */
 static u32 g_ck_zero;                  /* joiner: tick 0's checkpoint tried this level ("A slow player pays") */
+static u32 g_ck_kept, g_ck_missed;     /* checkpoints this level: kept, and not (out of the ring by the time final, no room) */
 static struct { u32 tick, ok, bad; } g_ckh[CKH_N];   /* host: links whose hash at a checkpoint tick matched / differed */
 static u32 g_rs_tick, g_rs_secs;       /* host: the last resync's checkpoint tick and seconds back (PktInput) */
 static u32 g_rs_floor;                 /* the next resync goes back before this tick (0: any checkpoint); the host's, sent */
@@ -8027,6 +8028,7 @@ static void session_begin(u32 level)
 	g_own_fixed = g_own_rb = g_own_deep = g_own_deep_ticks = g_own_deep_us = g_own_lost = 0;
 	g_own_level_fixed = g_own_level_deep = g_own_deep_at = 0;
 	g_ck_rerun = 0;
+	g_ck_kept = g_ck_missed = 0;
 	aim_reset();
 	g_rb_started = g_rb_off = 0;
 	g_rollbacks = g_resim_ticks = g_rb_failed = g_rb_deepest = g_rb_frames = 0;
@@ -8728,6 +8730,9 @@ static void session_end(const char *why)
 		if (g_own_level_fixed)
 			log_msg("net: the host decided %u of this PC's inputs otherwise this level (%u times put right from a checkpoint)",
 			        g_own_level_fixed, g_own_level_deep);
+		if (g_ck_kept || g_ck_missed)
+			log_msg("net: checkpoints this level: %u kept, %u not (their tick out of the ring by the time it was final, or no room)",
+			        g_ck_kept, g_ck_missed);
 	}
 	else if (g_state == S_WAIT)
 		log_msg("net: level %d ended (%s) before the match started", g_level, why);
@@ -9678,13 +9683,28 @@ static int g_lag_waited;  /* this frame waited for inputs */
  * differ (another CPU's x87 results): the desync comes back, and after the last checkpoint so does
  * the refusal. */
 
+/* ck_frame's checkpoints this level (g_ck_kept, g_ck_missed) */
+static int ck_count(int kept)
+{
+	if (kept) g_ck_kept++;
+	else g_ck_missed++;
+	return kept;
+}
+
 /* every PC, after rolling_frame's rollback: checkpoints of the ticks that became final. None while
  * any PC is out of sync: a vote takes up to 33 s, the checkpoints reach 12 s back, and new ones
  * would push out the last ones in sync (those after the desync can't be any resync's anyway). Nor
- * in place of one before g_rs_floor: that's the next resync's, if the desync comes back. */
+ * in place of one before g_rs_floor: that's the next resync's, if the desync comes back.
+ * Final: every other player's real input ran (g_verified) and, on a joiner, its own inputs too
+ * (own_final: the host may still decide them otherwise, "A slow player pays"). Until 2026-12-06 a
+ * joiner's checkpoints waited only for the others': the laptop (nobody at it: busy, a watch
+ * animation) kept tick 2's start while the host still had to decide its inputs of ticks 0-1; the
+ * host's word came, a rollback put the game right, the checkpoint stayed as it was, and the next
+ * restore from it (the host deciding tick 3 otherwise) brought the busy animation back: DESYNC at
+ * tick 60, 3 runs of 3 (PowerPlant lab, laptop joining; the runs with Oni.exe restored tick 0's). */
 static void ck_frame(void)
 {
-	u32 c = (g_ck_last / CKPT_EVERY + 1) * CKPT_EVERY;
+	u32 c = (g_ck_last / CKPT_EVERY + 1) * CKPT_EVERY, fin = g_verified < own_final() ? g_verified : own_final();
 	int frozen = g_oos_now || g_oos_said || (g_mode == NET_JOIN && g_oos_heard);
 	/* and some near the level's start: the host may decide a joiner's first inputs otherwise ("A slow player pays"), and
 	 * a PC put right goes back to a checkpoint (own_deep). Tick 0's start, final with no input before it (2026-12-04 lab,
@@ -9692,16 +9712,21 @@ static void ck_frame(void)
 	 * newest final tick still in the ring */
 	if (g_mode == NET_JOIN && !g_ck_zero && g_ticks >= 1) {
 		g_ck_zero = 1;
-		if (!frozen) rollback_checkpoint_take(0, g_rs_floor);   /* (0 if out of the ring already: a hitch at the start) */
+		if (!frozen) ck_count(rollback_checkpoint_take(0, g_rs_floor));   /* (0 if out of the ring already: a hitch at the start) */
 	}
-	if (g_mode == NET_JOIN && !g_ck_last && g_verified >= 1 && g_ticks >= 2) {
-		u32 e = g_verified < g_ticks - 1 ? g_verified : g_ticks - 1;
-		if (!frozen && rollback_checkpoint_take(e, g_rs_floor)) g_ck_last = e;
-		else if (g_ticks > RB_AHEAD + 2) g_ck_last = 1;   /* (none in the ring: as the others, at the next) */
+	if (g_mode == NET_JOIN && !g_ck_last && fin >= 1 && g_ticks >= 2) {
+		u32 e = fin < g_ticks - 1 ? fin : g_ticks - 1;
+		if (!frozen && rollback_checkpoint_take(e, g_rs_floor)) {
+			g_ck_last = e;
+			g_ck_kept++;
+		} else if (g_ticks > RB_AHEAD + 2) {   /* (none in the ring: as the others, at the next) */
+			g_ck_last = 1;
+			g_ck_missed += !frozen;
+		}
 		return;
 	}
-	while (c <= g_verified && c < g_ticks) {   /* (c < g_ticks: tick c began, its snapshot was taken) */
-		if (!frozen) rollback_checkpoint_take(c, g_rs_floor);   /* (0 if out of the ring already: a hitch over 12 ticks) */
+	while (c <= fin && c < g_ticks) {   /* (c < g_ticks: tick c began, its snapshot was taken) */
+		if (!frozen) ck_count(rollback_checkpoint_take(c, g_rs_floor));   /* (0 if out of the ring already: a hitch over 12 ticks) */
 		g_ck_last = c;
 		c += CKPT_EVERY;
 	}
@@ -10060,6 +10085,12 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 		Seen seen_a[PLS], seen_b[PLS];   /* ("What a rollback changed on screen") */
 		seen_take(seen_a);
 		if (rollback_restore_tick(t)) {
+			/* a checkpoint after t holds the timeline this rollback takes back: never to be restored (ck_frame keeps final
+			 * ticks only, so there should be none; 2026-12-06 there was, see ck_frame) */
+			static u32 dropped_logs;
+			u32 dropped = rollback_checkpoints_drop_after(t);
+			if (dropped && dropped_logs++ < 8)
+				log_msg("net: the rollback to tick %d went back before %u checkpoint(s): dropped (the timeline taken back)", t, dropped);
 			rollback_gap_hold(1);   /* the re-run's protection stays on for this frame's own ticks */
 			u32 t1 = us(counter() - t0);
 			aim_rewound(t);
