@@ -424,7 +424,7 @@ static int number(const char *s, int *out)
 
 static void help(void)
 {
-	say_back("Commands (anything else you type is said to every player as the server):\n"
+	say_back("Commands (with or without a / in front; text without a / that's no command is said to every player as the server):\n"
 	         "  say <text>            a server message to every player\n"
 	         "  players               who's here: number, name, id (one per address, /callvote kick's), state, score, ping, address\n"
 	         "  status                map, warm-up or match, players, limits\n"
@@ -433,6 +433,9 @@ static void help(void)
 	         "  bans                  who is kicked or banned, numbered\n"
 	         "  unban [who]           lets them back: number from 'bans', name, address or all\n"
 	         "                        (nothing needed when only one is out)\n"
+	         "  admin [player]        that player's F1 screen gets the Admin page: name, MOTD, limits,\n"
+	         "                        mutators, restart (until they leave); no player: who's an admin\n"
+	         "  unadmin <player>      takes the Admin page away\n"
 	         "  map <map>             change the map now (its folder or name); players stay connected\n"
 	         "  start                 the match now (from the warm-up)\n"
 	         "  warmup                back to a warm-up now (ends the match)\n"
@@ -458,45 +461,77 @@ static void players_cmd(void)
 		char ping[16];
 		if (r->ping >= 0) fmt(ping, "%d ms", r->ping);
 		else str_cpy(ping, sizeof ping, "-");
-		fmt(line, "  %d  %-24s id %-3d %-9s score %-4d ping %-7s %s", r->slot + 1, r->name, net_player_id(r->slot),
-		    r->gone ? "left" : r->joining ? "joining" : r->watching ? "watching" : "playing", r->score, ping, r->addr);
+		fmt(line, "  %d  %-24s id %-3d %-9s score %-4d ping %-7s %s%s", r->slot + 1, r->name, net_player_id(r->slot),
+		    r->gone ? "left" : r->joining ? "joining" : r->watching ? "watching" : "playing", r->score, ping, r->addr,
+		    r->admin && !r->gone ? "  admin" : "");
 		say_back(line);
 	}
 }
 
-/* kick/ban: "<player> [reason]": the longest name the text starts with, else the first word */
-static void remove_cmd(const char *args, u32 minutes)
+/* "<player> [rest]": the longest name the text starts with, else the first word (a number or a name's
+ * start); -1 when there's none (the console has said why) */
+static int find_player(const char *args, const char **rest)
 {
 	NetPlayerRow rows[NET_SLOTS];
 	int n = net_server_players(rows, NET_SLOTS), slot = -1, best = 0;
-	const char *reason = 0;
 	char word[32];
 	u32 k = 0;
 
-	if (!*args) {
-		say_back(minutes ? "Usage: kick <player> [reason]" : "Usage: ban <player> [reason]");
-		return;
-	}
+	*rest = "";
 	for (int i = 0; i < n; i++) {
 		u32 len = str_len(rows[i].name);
 		if ((int)len > best && str_ieq_n(args, rows[i].name, len) && (args[len] == ' ' || !args[len]))
-			best = (int)len, slot = rows[i].slot, reason = skip_space(args + len);
+			best = (int)len, slot = rows[i].slot, *rest = skip_space(args + len);
 	}
 	if (slot < 0) {
 		while (args[k] && args[k] != ' ' && k < sizeof word - 1) word[k] = args[k], k++;
 		word[k] = 0;
 		slot = net_server_find(word);
-		reason = skip_space(args + k);
+		*rest = skip_space(args + k);
 	}
-	if (slot == -2) {
-		say_back("More than one player's name starts with that: give more of it, or the number from 'players'.");
+	if (slot == -2) say_back("More than one player's name starts with that: give more of it, or the number from 'players'.");
+	else if (slot < 0) say_back("No such player ('players' lists them).");
+	return slot < 0 ? -1 : slot;
+}
+
+/* kick/ban: "<player> [reason]" */
+static void remove_cmd(const char *args, u32 minutes)
+{
+	const char *reason;
+	int slot;
+
+	if (!*args) {
+		say_back(minutes ? "Usage: kick <player> [reason]" : "Usage: ban <player> [reason]");
 		return;
 	}
-	if (slot < 0) {
-		say_back("No such player ('players' lists them).");
+	if ((slot = find_player(args, &reason)) >= 0) say_back(net_server_kick(slot, minutes, reason));
+}
+
+/* admin [player] / unadmin <player>: a dedicated server has no player of its own, so its console names
+ * the players whose F1 screen's Admin page changes it (2026-12-05, 0.8.0) */
+static void admin_cmd(const char *args, int on)
+{
+	const char *rest;
+	int slot;
+
+	if (!*args) {
+		NetPlayerRow rows[NET_SLOTS];
+		int n = net_server_players(rows, NET_SLOTS), any = 0;
+		char line[64];
+		if (!on) {
+			say_back("Usage: unadmin <player>");
+			return;
+		}
+		for (int i = 0; i < n; i++)
+			if (rows[i].admin && !rows[i].gone) {
+				fmt(line, "  %d  %s", rows[i].slot + 1, rows[i].name);
+				if (!any++) say_back("Admins (F1, Admin):");
+				say_back(line);
+			}
+		if (!any) say_back("No admins. 'admin <player>' makes one.");
 		return;
 	}
-	say_back(net_server_kick(slot, minutes, reason));
+	if ((slot = find_player(args, &rest)) >= 0) say_back(net_server_admin(slot, on));
 }
 
 static void command(const char *text)
@@ -504,7 +539,7 @@ static void command(const char *text)
 	char cmd[16], buf[1024];
 	const char *args;
 	u32 n = 0;
-	int v;
+	int v, slash;
 
 	text = skip_space(text);
 	if (!*text) return;
@@ -514,7 +549,8 @@ static void command(const char *text)
 	args = text;
 	while (*args && *args != ' ') args++;
 	args = skip_space(args);
-	if (cmd[0] == '/') memcpy(cmd, cmd + 1, sizeof cmd - 1);   /* "/kick" as in the chat works too */
+	slash = cmd[0] == '/';
+	if (slash) memcpy(cmd, cmd + 1, sizeof cmd - 1);   /* "/kick" as in the chat works too */
 
 	if (ieq(cmd, "help") || ieq(cmd, "?")) help();
 	else if (ieq(cmd, "say")) {
@@ -526,6 +562,8 @@ static void command(const char *text)
 	else if (ieq(cmd, "ban")) remove_cmd(args, 0);
 	else if (ieq(cmd, "bans")) say_back(net_server_bans(buf, sizeof buf));
 	else if (ieq(cmd, "unban")) say_back(net_server_unban(args));
+	else if (ieq(cmd, "admin") || ieq(cmd, "admins")) admin_cmd(args, 1);
+	else if (ieq(cmd, "unadmin")) admin_cmd(args, 0);
 	else if (ieq(cmd, "start")) say_back(net_server_start());
 	else if (ieq(cmd, "map")) say_back(*args ? net_server_map(args) : "Usage: map <the map's folder or name>");
 	else if (ieq(cmd, "warmup")) say_back(net_server_warmup());
@@ -560,6 +598,13 @@ static void command(const char *text)
 		}
 	} else if (ieq(cmd, "quit") || ieq(cmd, "exit")) {
 		g_quit = 1;
+	} else if (slash) {   /* "/" and no command: never said to the players (2026-12-05, 0.8.0) */
+		char word[48];
+		n = 0;
+		while (text[n] && text[n] != ' ' && n < sizeof word - 1) word[n] = text[n], n++;
+		word[n] = 0;
+		fmt(buf, "Unknown command %s ('help' lists them).", word);
+		say_back(buf);
 	} else if (!net_server_say(text)) {   /* plain text: a server message */
 		say_back("(nobody is here to read it)");
 	}

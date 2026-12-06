@@ -368,7 +368,9 @@ renames its hidden window to "Oni dedicated server", so it no longer counts. A s
 while a game is open; its log is `Arklite-server.log`.
 
 The console prints the time, the chat, players entering and leaving, and each match's start and
-result. Anything you type that isn't a command goes to every player as a green "Server: ..." line.
+result. Commands work with or without a `/` in front. Text without a `/` that isn't a command goes to every
+player as a green "Server: ..." line; a `/` and a word that isn't a command answers "Unknown command /word" and
+goes to nobody.
 **Up**/**Down** bring back earlier lines, **Esc** clears the line (Wine's and Windows' console).
 Closing the console window or pressing **Ctrl+C** is the same as `quit`.
 
@@ -392,6 +394,8 @@ console window comes instead; `ARKLITE_SERVER_CONSOLE=wine` asks for that from t
 | `ban <player> [reason]` | Out until the server closes |
 | `bans` | Who is kicked or banned, numbered, with the address and the time left |
 | `unban [who]` | Lets them back in: the number from `bans`, the player's name, the address, or `all`. Nothing needed when only one is out. A player still waiting in the warm-up comes in by itself |
+| `admin [player]` | Makes that player an admin: their F1 screen gets the **Admin** page (name, message of the day, Max players, limits, mutators, Restart) until they leave. Without a player: who's an admin (`players` marks them too) |
+| `unadmin <player>` | Takes the Admin page away again |
 | `map <map>` | Changes the map now, without a vote (its folder or name, as `/callvote map`); the players stay connected and come along |
 | `start` | Starts the match now, from the warm-up |
 | `warmup` | Ends the match and goes back to a warm-up |
@@ -921,11 +925,14 @@ use now is gray).
   names under `[level] preview`, looked for on your PC: "?" when you don't have the map). Double-click a map to
   call a map vote; the map on now is gray. **Restart** and **Resync** call those votes, and **Score limit** and
   **Time limit** each have a **Vote** button. A vote the host refuses says why there.
-- **Admin**, the hosting player's only (gray for everyone else): the server's name, message of the day, Max
+- **Admin**, the hosting player's, or on a dedicated server the players its console made admins (`admin <player>`);
+  gray for everyone else: the server's name, message of the day, Max
   players, time and score limits and the mutators, changed while the game goes on and saved as the Host page saves
   them. **Apply** changes what you edited: the name, message and Max players at once, the limits from the next
   match, the mutators when the game next restarts (in the lobby at once). If they wait, it asks whether to restart
-  now. **Restart** sends everyone back to a warm-up. The chat tells everyone of new limits and mutators.
+  now. **Restart** sends everyone back to a warm-up. The chat tells everyone of new limits and mutators. An admin of a
+  dedicated server sees "Sent to the server." and then the server's answer under the buttons. Made an admin (or no
+  longer one) while F1 is open, the page lights up with the server's values (or grays out) at once.
 - **Server Info**: what the Join page's Status says of the game you're in (admin, type, uptime, limits, time left,
   hosted or dedicated), with its name, map, players, mutators and mods.
 

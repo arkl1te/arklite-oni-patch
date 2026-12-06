@@ -492,12 +492,13 @@ int  net_join_level0_bytes(u32 *bytes);
 /* The dedicated server's console commands (server.c reads them, net.c does them); each returns a
  * line for the console */
 typedef struct {
-	int used, slot, playing, watching, joining, gone, ping, score;
+	int used, slot, playing, watching, joining, gone, ping, score, admin;
 	char name[24], addr[32];
 } NetPlayerRow;
 int  net_server_players(NetPlayerRow *rows, int max);   /* the joiners, in slot order */
 int  net_server_say(const char *text);                  /* a server line to every player; 0 if nobody's there */
 int  net_server_find(const char *who);                  /* a slot by number (2..) or name; -1 none, -2 more than one */
+const char *net_server_admin(int slot, int on);          /* admin <player> / unadmin <player>: the F1 screen's Admin page for that player */
 const char *net_server_kick(int slot, u32 minutes, const char *reason);   /* minutes 0: until the server closes */
 u32  net_server_port(void);                              /* the game's UDP port (the Linux console: TCP) */
 const char *net_server_unban(const char *who);          /* number from bans, name, IP, "all", or "" (only one out) */
@@ -806,6 +807,7 @@ WMtWindow *ui_field_integer(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *fon
 WMtWindow *ui_field_text(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *font, u32 id, int x, int y, int w, u32 max,
                          const char *text);
 void ui_field_get_text(WMtWindow *e, char *buf, u32 size);
+void ui_field_set_text(WMtWindow *e, const char *text);   /* cut to the field's width */
 int  ui_field_get_number(WMtWindow *e, int *out);
 /* A box of the small buttons' art, w x h (both 6 + 4n), its title in Tahoma plain (the Join page's Refresh); the
  * dialog's small and box buttons forgotten when it closes */
@@ -911,9 +913,10 @@ typedef struct {
 	int score_limit;
 	u32 rules, rules_now;          /* the mutators: the next session's, and the session's now */
 } NetAdmin;
-int  net_admin_get(NetAdmin *a);                        /* 0: this PC doesn't host (or it's a dedicated server) */
+int  net_admin_get(NetAdmin *a);                        /* 0: no Admin page here; 1: this PC hosts; 2: the dedicated server's console made this PC's player an admin */
 const char *net_admin_apply(const NetAdmin *a, int *restart_needed);   /* 0 done (else why not); restart_needed: mutators wait for a restart */
 const char *net_admin_restart(void);                    /* everyone reloads into a warm-up; 0 done, else why not */
+int  net_admin_reply(char *text, u32 size);             /* an admin (2): the server's new answer, -1 none; 0 refused, 1 applied, 2 mutators wait, 3 restarting */
 void mp_sound(const char *impulse);   /* a level 0 impulse by name, no position; outside a tick */
 void chat_install(void);              /* Arklite.ini [chat] */
 void menu_wheel_install(void);        /* menu_wheel.c: the mouse wheel in Oni's menus */

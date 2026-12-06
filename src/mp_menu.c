@@ -732,6 +732,13 @@ static int edit_number(WMtWindow *e, int *out)
 
 static u32 ONI_FC edit_proc(WMtWindow *w, u32 msg, u32 p1, u32 p2);
 
+/* text cut to what a field w wide shows (wider, the field would wrap it to a line below) */
+static void field_fit(char *fit, u32 size, const char *text, int w)
+{
+	str_cpy(fit, size, text);
+	while (fit[0] && ui_text_width(fit) > w - 8) fit[text_prev(fit, str_len(fit))] = 0;
+}
+
 /* max: characters (the field holds max + 1 with the zero) */
 static WMtWindow *add_field(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *font, u32 id, int x, int y, int w,
                             u32 max, const char *text, int numbers, int lo, int hi)
@@ -745,9 +752,7 @@ static WMtWindow *add_field(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *fon
 	u32 *proc = (u32 *)(*(u8 **)((u8 *)e + 0x14) + 4);
 	if (*proc == (u32)EFrProc) *proc = (u32)edit_proc;
 	WMrMessage_Send(e, EFcMessage_SetMaxLength, max + 1, 0);
-	/* never wider than the box (the field would wrap it to a line below) */
-	str_cpy(fit, sizeof fit, text);
-	while (fit[0] && ui_text_width(fit) > w - 8) fit[text_prev(fit, str_len(fit))] = 0;
+	field_fit(fit, sizeof fit, text, w);
 	WMrMessage_Send(e, EFcMessage_SetText, (u32)fit, 0);
 	if (g_nfields < MAX_FIELDS) {
 		UiField *f = &g_fields[g_nfields++];
@@ -785,6 +790,13 @@ WMtWindow *ui_field_text(WMtWindow *dialog, WMtWindow *anchor, WMtWindow *font, 
 }
 
 void ui_field_get_text(WMtWindow *e, char *buf, u32 size) { edit_text(e, buf, size); }
+
+void ui_field_set_text(WMtWindow *e, const char *text)
+{
+	char fit[128];
+	field_fit(fit, sizeof fit, text, WIN_W(e));
+	WMrMessage_Send(e, EFcMessage_SetText, (u32)fit, 0);
+}
 int  ui_field_get_number(WMtWindow *e, int *out) { return edit_number(e, out); }
 
 int ui_parse_thousandths(const char *s, int *out)

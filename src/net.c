@@ -175,7 +175,7 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           39   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+#define PROTO           40   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
                                  28: and a sequence number with the receiver's counts ("Lost input packets");
                                  29: their inputs as changes ("Inputs as changes"); 30: packed ("Compact input packets");
                                  31: the Short Grabs mutator (NET_MUT_SHORT_GRABS); 32: One Moveset, the Female
@@ -186,7 +186,8 @@ typedef unsigned long long u64;
                                  (arklite.h), roadmap step 1 B; 36: the host's map list for the F1 screen's Call Vote
                                  page (PKT_VMAPS, "Map list for votes"); 38: the host's deadline for late inputs
                                  (WIRE_OWN, "A slow player pays");
-                                 39: LOBBY says the host's mods' scripts (mods), which a joiner downloads ("Mods' scripts download") */
+                                 39: LOBBY says the host's mods' scripts (mods), which a joiner downloads ("Mods' scripts download");
+                                 40: admins a dedicated server's console names (CHAT_ADMIN, "Admins on a dedicated server") */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -463,6 +464,7 @@ typedef struct {
 #define CHAT_SERVER     0x100
 #define CHAT_ALL        0xffffffffu
 #define CHAT_VOTE       0xfffffffeu   /* to: a joiner's /callvote call or answer, for the host alone ("Votes") */
+#define CHAT_ADMIN      0xfffffffdu   /* to: an admin's request, or the host's answer to its admin ("Admins on a dedicated server") */
 /* A vote, as the host has it (see "Votes"): sent to every player's PC every VOTE_SEND_MS while it's
  * on, and for a moment after its end, so a lost one is never missed for long. A joiner's calls and
  * answers go the other way on the chat's stream (CHAT_VOTE), which is resent until acknowledged. */
@@ -621,6 +623,9 @@ typedef struct {
 	u32 checked[HASH_SLOTS];          /* the tick each slot was last compared at */
 	struct { u32 seq, at, from, to; char text[CHAT_MAX]; } chat_out[CHAT_QUEUE];
 	u32 chat_out_n, chat_seq, chat_stream, chat_sent_at, chat_in_stream, chat_in_seq;
+	u8 admin;                   /* host: the console made it an admin (until it leaves): its F1 Admin page changes the server */
+	u8 adm_pend;                /* host: its admin's name (1) and MOTD (2) came, for its next "apply" */
+	char adm_name[NET_SERVER_NAME_MAX], adm_motd[NET_MOTD_MAX];
 } Link;
 
 static int g_mode, g_state;
@@ -984,6 +989,11 @@ static void ginfo_received(const u8 *buf, u32 n);
 static int info_parse(const u8 *buf, u32 n, const SOCKADDR_IN *from, NetServerInfo *out);
 static void rules_take(void);
 static void vote_message(int l, const char *text);
+static void admin_message(int l, const char *text);
+static void admin_received(const char *text);
+static void admin_frame(void);
+static void admin_reset(void);
+static int g_adm_dirty;   /* host: the settings changed: every admin gets them (admin_frame) */
 static void vote_keys(void);
 static void vote_reset(void);
 
@@ -1200,7 +1210,10 @@ static void own_delay_frame(u32 now)
 		chat_warning(t);
 		g_own_delay_said = g_own_delay;
 		g_own_delay_said_at = now;
-	} else if (g_own_delay_said && !g_own_delay && now - g_own_delay_said_at >= LAG_SAY_MS) {
+	} else if (g_own_delay_said && now - g_own_delay_said_at >= LAG_SAY_MS &&
+	           (!g_own_delay || (own >= 0 && own <= NET_PING_PASS_MS && g_own_delay <= want + 1))) {
+		/* (back under the pass mark, the delay down to the others' part: with other joiners that part stays 1-5 ticks
+		 * and never reaches 0, so "fine again" never came after a spike; 2026-12-05 4-player match, 0.8.0) */
 		chat_warning("Your ping is fine again: your controls don't lag any more");
 		g_own_delay_said = 0;
 		g_own_delay_said_at = now;
@@ -1498,6 +1511,7 @@ static void set_char_rules(u32 rules, const char *whose)
 {
 	if (rules == g_char_rules) return;
 	g_char_rules = rules;
+	g_adm_dirty = 1;   /* (the admins' "now" mutators) */
 	log_msg("net: %s mutators %04x: Mutant Muro %s, Shinatama and Hasegawa %s, Mini Striker %s, Daodan %s, No Weapons %s, "
 	        "Fast Screamer %s, Fast Plasma %s, Fast Ball %s, Bombs For Days %s, Jamming Guns %s, One Moveset %s, Short Grabs %s, "
 	        "One Character %s", whose, rules,
@@ -3241,7 +3255,10 @@ static void chat_received(int l, const PktChat *p)
 		text[sizeof text - 1] = 0;
 		clean_text(text, sizeof text);
 		k->chat_in_seq = p->seq;
-		if (p->to == CHAT_VOTE) {
+		if (p->to == CHAT_ADMIN) {
+			if (g_mode == NET_HOST) admin_message(l, text);
+			else if (p->from == CHAT_SERVER) admin_received(text);
+		} else if (p->to == CHAT_VOTE) {
 			if (g_mode == NET_HOST) vote_message(l, text);
 		} else if (g_mode == NET_JOIN && p->from == CHAT_SERVER) {
 			chat_server(text);
@@ -3464,6 +3481,7 @@ static void mark_gone(int p, int left, const char *why, int said)
 	g_gone |= 1u << p;
 	if (left) g_left |= 1u << p;
 	g_link[p].chat_out_n = 0;
+	g_link[p].admin = 0;   /* (back in, the console names it again) */
 	if (g_off_from[p] > g_gen) g_off_from[p] = g_gen;
 	log_msg("net: %s (player %d) %s; their player stands still from tick %d and is out of the game from tick %d", mp_name(p),
 	        p + 1, why, g_have[p], g_gen);
@@ -10348,6 +10366,7 @@ static u32 net_update_frame(u32 count, void *actions, u32 *ticks_run)
 	send_status(now);
 	queue_frame(now);
 	chat_resend_due(now);
+	admin_frame();
 	u32 wanted = GS_SERVER_TIME(gs) - GS_TICK(gs);
 	if (wanted > 6) wanted = 6;
 
@@ -11172,6 +11191,7 @@ int net_server_players(NetPlayerRow *rows, int max)
 		r->watching = !r->gone && !r->joining && watches(l);
 		r->playing = !r->gone && !r->joining && !r->watching;
 		r->ping = g_link[l].ping;
+		r->admin = g_link[l].admin;
 		r->score = players_score(l);
 		str_cpy(r->name, sizeof r->name, mp_name(l)[0] ? mp_name(l) : "(no name yet)");
 		fmt(r->addr, "%d.%d.%d.%d:%d%s", ip[0], ip[1], ip[2], ip[3], ntohs(port), real ? " relay" : "");
@@ -11378,12 +11398,14 @@ void net_server_set_limits(int minutes, int score, int have_minutes, int have_sc
 		WritePrivateProfileStringA("host", "score_limit", v, ini_path());
 	}
 	limits_next(minutes, score, have_minutes, have_score);   /* (from the next match: "Limits for the next match") */
+	g_adm_dirty = 1;
 }
 
 void net_server_set_name(const char *name)
 {
 	str_cpy(g_server_name, sizeof g_server_name, name);
 	ini_text_write("host", "name", g_server_name);
+	g_adm_dirty = 1;
 }
 
 void net_server_set_max_players(u32 n)
@@ -11392,6 +11414,7 @@ void net_server_set_max_players(u32 n)
 	g_max_players = n;
 	fmt(v, "%d", n);
 	WritePrivateProfileStringA("host", "max_players", v, ini_path());
+	g_adm_dirty = 1;
 }
 
 void net_server_quit(void)
@@ -12282,10 +12305,10 @@ static int same_text(const char *a, const char *b)
 	return *a == *b;
 }
 
-int net_admin_get(NetAdmin *a)
+/* The settings as the admin page shows them (host) */
+static void admin_values(NetAdmin *a)
 {
 	memset(a, 0, sizeof *a);
-	if (g_mode != NET_HOST || g_dedicated) return 0;
 	str_cpy(a->name, sizeof a->name, g_server_name);
 	str_cpy(a->motd, sizeof a->motd, g_motd);
 	a->max_players = g_max_players;
@@ -12293,16 +12316,216 @@ int net_admin_get(NetAdmin *a)
 	a->score_limit = next_score_limit();
 	a->rules = g_next_rules_on ? g_next_rules : g_char_rules;
 	a->rules_now = g_char_rules;
+}
+
+/* ---- Admins on a dedicated server (protocol 40) -------------------------------------------- *
+ * A dedicated server has no player of its own to change it from the F1 screen (2026-12-05, 0.8.0: a
+ * player joining their own dedicated server from a second Oni found the Admin page off, and "admin"
+ * typed in the console went to everyone as chat). Its console names admins: "admin <player>" (Link.admin,
+ * until the player leaves or "unadmin"). An admin's Admin page works as the hosting player's, through the
+ * host: the chat's stream to CHAT_ADMIN, resent until acknowledged, carries it both ways.
+ *   host -> admin:  "name <text>", "motd <text>", then "on <max> <time> <score> <rules> <rules now>" (the
+ *                   settings, again whenever they change); "off" (no longer an admin); "re <code> <text>",
+ *                   the answer to a request (0 refused: why, 1 applied, 2 applied, the mutators wait for a
+ *                   restart, 3 restarting)
+ *   admin -> host:  "name <text>", "motd <text>" (taken by the next apply), "apply <mask> <max> <time> <score>
+ *                   <rules>" (mask: 1 max players, 2 time, 4 score, 8 mutators: only those change), "restart"
+ * The host checks Link.admin at every request: a player the console didn't name changes nothing. */
+static int g_adm_me;                      /* joiner: the host made this PC's player an admin */
+static NetAdmin g_adm_rx;                 /* joiner: the settings, as the host's last "on" said */
+static char g_adm_rx_name[NET_SERVER_NAME_MAX], g_adm_rx_motd[NET_MOTD_MAX];
+static int g_adm_re = -1;                 /* joiner: the host's last answer not read yet (net_admin_reply), -1 none */
+static char g_adm_re_text[CHAT_MAX];
+
+static void admin_reset(void)
+{
+	g_adm_me = 0;
+	g_adm_re = -1;
+}
+
+/* host: an admin's PC gets the settings */
+static void admin_state_send(int l)
+{
+	NetAdmin a;
+	char t[CHAT_MAX];
+	if (!chat_link(l)) return;
+	admin_values(&a);
+	fmt(t, "name %s", a.name);
+	chat_queue(l, CHAT_SERVER, CHAT_ADMIN, t);
+	fmt(t, "motd %s", a.motd);
+	chat_queue(l, CHAT_SERVER, CHAT_ADMIN, t);
+	fmt(t, "on %u %u %d %u %u", a.max_players, a.time_limit, a.score_limit, a.rules, a.rules_now);
+	chat_queue(l, CHAT_SERVER, CHAT_ADMIN, t);
+}
+
+/* host, each frame: the settings changed (the console, an admin, the next match's limits): every admin gets them */
+static void admin_frame(void)
+{
+	if (g_mode != NET_HOST || !g_adm_dirty) return;
+	g_adm_dirty = 0;
+	for (int l = 1; l < NPL; l++)
+		if (g_link[l].used && g_link[l].admin) admin_state_send(l);
+}
+
+static void admin_answer(int l, int code, const char *text)
+{
+	char t[CHAT_MAX];
+	fmt(t, "re %d %s", code, text);
+	if (chat_link(l)) chat_queue(l, CHAT_SERVER, CHAT_ADMIN, t);
+}
+
+static int admin_number(const char **s, int *v)
+{
+	const char *p = skip_space(*s);
+	int neg = *p == '-', n = 0, digits = 0;
+	if (neg) p++;
+	for (; *p >= '0' && *p <= '9' && digits < 10; p++, digits++) n = n * 10 + (*p - '0');
+	*v = neg ? -n : n;
+	*s = p;
+	return digits > 0;
+}
+
+static const char *admin_apply_as(const NetAdmin *a, int *restart_needed, const char *who);
+static const char *admin_restart_as(const char *who);
+
+/* host: an admin's request (see above) */
+static void admin_message(int l, const char *text)
+{
+	Link *k = &g_link[l];
+	if (!k->admin) {
+		log_msg("net: %s (player %d) asked the server for \"%.20s\" but isn't an admin", mp_name(l), l + 1, text);
+		admin_answer(l, 0, "Only the server's admins can change it.");
+		if (chat_link(l)) chat_queue(l, CHAT_SERVER, CHAT_ADMIN, "off");
+		return;
+	}
+	if (str_ieq_n(text, "name ", 5)) {
+		str_cpy(k->adm_name, sizeof k->adm_name, text + 5);
+		k->adm_pend |= 1;
+	} else if (str_ieq_n(text, "motd ", 5) || same_text(text, "motd")) {
+		str_cpy(k->adm_motd, sizeof k->adm_motd, text[4] ? text + 5 : "");
+		k->adm_pend |= 2;
+	} else if (str_ieq_n(text, "apply ", 6)) {
+		NetAdmin a;
+		const char *s = text + 6, *err;
+		int mask, v[4], restart = 0;
+		if (!admin_number(&s, &mask) || !admin_number(&s, &v[0]) || !admin_number(&s, &v[1]) || !admin_number(&s, &v[2]) ||
+		    !admin_number(&s, &v[3])) {
+			admin_answer(l, 0, "The server didn't understand that.");
+			k->adm_pend = 0;
+			return;
+		}
+		admin_values(&a);   /* (only what the admin changed changes: the rest as the server has it now) */
+		if (k->adm_pend & 1) str_cpy(a.name, sizeof a.name, k->adm_name);
+		if (k->adm_pend & 2) str_cpy(a.motd, sizeof a.motd, k->adm_motd);
+		k->adm_pend = 0;
+		if (mask & 1) a.max_players = (u32)v[0];
+		if (mask & 2) a.time_limit = (u32)v[1];
+		if (mask & 4) a.score_limit = v[2];
+		if (mask & 8) a.rules = (u32)v[3];
+		log_msg("net: %s (player %d, an admin) changes the server", mp_name(l), l + 1);
+		if ((err = admin_apply_as(&a, &restart, mp_name(l)))) admin_answer(l, 0, err);
+		else admin_answer(l, restart ? 2 : 1, restart ? "The new mutators apply at the next restart or match." : "Applied.");
+		g_adm_dirty = 1;
+	} else if (same_text(text, "restart")) {
+		char who[MP_NAME_MAX];
+		const char *err;
+		str_cpy(who, sizeof who, mp_name(l));   /* (the reload below names the players again) */
+		log_msg("net: %s (player %d, an admin) restarts the game", who, l + 1);
+		if (restart_possible()) admin_answer(l, 3, "Restarting.");   /* (before the reload: no chat while it loads) */
+		if ((err = admin_restart_as(who))) {
+			log_msg("net: not restarted: %s", err);
+			admin_answer(l, 0, err);
+		}
+	} else {
+		admin_answer(l, 0, "The server didn't understand that.");
+	}
+}
+
+/* joiner: the host's word to its admin (see above) */
+static void admin_received(const char *text)
+{
+	const char *s;
+	int v[5];
+	if (str_ieq_n(text, "name ", 5)) {
+		str_cpy(g_adm_rx_name, sizeof g_adm_rx_name, text + 5);
+	} else if (str_ieq_n(text, "motd ", 5) || same_text(text, "motd")) {
+		str_cpy(g_adm_rx_motd, sizeof g_adm_rx_motd, text[4] ? text + 5 : "");
+	} else if (str_ieq_n(text, "on ", 3)) {
+		s = text + 3;
+		for (int i = 0; i < 5; i++)
+			if (!admin_number(&s, &v[i])) return;
+		if (!g_adm_me) log_msg("net: the host made this PC's player an admin (the F1 screen's Admin page)");
+		memset(&g_adm_rx, 0, sizeof g_adm_rx);
+		str_cpy(g_adm_rx.name, sizeof g_adm_rx.name, g_adm_rx_name);
+		str_cpy(g_adm_rx.motd, sizeof g_adm_rx.motd, g_adm_rx_motd);
+		g_adm_rx.max_players = (u32)v[0];
+		g_adm_rx.time_limit = (u32)v[1];
+		g_adm_rx.score_limit = v[2];
+		g_adm_rx.rules = (u32)v[3];
+		g_adm_rx.rules_now = (u32)v[4];
+		g_adm_me = 1;
+	} else if (same_text(text, "off")) {
+		if (g_adm_me) log_msg("net: this PC's player is no longer an admin");
+		g_adm_me = 0;
+	} else if (str_ieq_n(text, "re ", 3) && text[3] >= '0' && text[3] <= '3') {
+		g_adm_re = text[3] - '0';
+		str_cpy(g_adm_re_text, sizeof g_adm_re_text, skip_space(text + 4));
+		log_msg("net: the server's answer to this PC's admin: %s", g_adm_re_text);
+	}
+}
+
+int net_admin_get(NetAdmin *a)
+{
+	memset(a, 0, sizeof *a);
+	if (g_mode == NET_JOIN && g_adm_me && chat_link(0)) {
+		*a = g_adm_rx;
+		return 2;
+	}
+	if (g_mode != NET_HOST || g_dedicated) return 0;
+	admin_values(a);
 	return 1;
 }
 
-const char *net_admin_apply(const NetAdmin *a, int *restart_needed)
+int net_admin_reply(char *text, u32 size)
+{
+	int code = g_adm_re;
+	if (code < 0) return -1;
+	str_cpy(text, size, g_adm_re_text);
+	g_adm_re = -1;
+	return code;
+}
+
+/* joiner: an admin's Apply, to the host (only what differs from the host's settings) */
+static const char *admin_send_apply(const NetAdmin *a)
+{
+	char t[CHAT_MAX];
+	u32 mask = 0;
+	if (!chat_link(0)) return "The server isn't answering.";
+	if (!same_text(a->name, g_adm_rx.name)) {
+		fmt(t, "name %s", a->name);
+		chat_queue(0, (u32)g_slot, CHAT_ADMIN, t);
+	}
+	if (!same_text(a->motd, g_adm_rx.motd)) {
+		fmt(t, "motd %s", a->motd);
+		chat_queue(0, (u32)g_slot, CHAT_ADMIN, t);
+	}
+	mask |= (a->max_players != g_adm_rx.max_players) * 1u | (a->time_limit != g_adm_rx.time_limit) * 2u |
+	        (a->score_limit != g_adm_rx.score_limit) * 4u | (a->rules != g_adm_rx.rules) * 8u;
+	fmt(t, "apply %u %u %u %d %u", mask, a->max_players, a->time_limit, a->score_limit, a->rules);
+	chat_queue(0, (u32)g_slot, CHAT_ADMIN, t);
+	log_msg("net: this PC's admin sends the server's settings (changed: %s%s%s%s%s%s)", same_text(a->name, g_adm_rx.name) ? "" : "name ",
+	        same_text(a->motd, g_adm_rx.motd) ? "" : "MOTD ", mask & 1 ? "max players " : "", mask & 2 ? "time limit " : "",
+	        mask & 4 ? "score limit " : "", mask & 8 ? "mutators" : "");
+	return 0;
+}
+
+static const char *admin_apply_as(const NetAdmin *a, int *restart_needed, const char *who)
 {
 	NetAdmin was;
 	char what[CHAT_MAX];
 
 	*restart_needed = 0;
-	if (!net_admin_get(&was)) return "Only the hosting PC's player can change the server.";
+	admin_values(&was);
 	if (a->max_players < 2 || a->max_players > NET_PLAYERS_MAX) return "Max players: 2 to 8.";
 	if (a->time_limit > NET_TIME_LIMIT_MAX) return "Time limit: 0 (none) to 999 minutes.";
 	if (a->score_limit < -NET_SCORE_LIMIT_MAX || a->score_limit > NET_SCORE_LIMIT_MAX) return "Score limit: -999 to 999 (0: none).";
@@ -12336,7 +12559,7 @@ const char *net_admin_apply(const NetAdmin *a, int *restart_needed)
 		                 later ? " (from the next match)" : "");
 		else if (t) fmt(what, "set the time limit to %u min%s", a->time_limit, later ? " (from the next match)" : "");
 		else fmt(what, "set the score limit to %d%s", a->score_limit, later ? " (from the next match)" : "");
-		server_line(mp_name_local(), what);
+		server_line(who, what);
 	}
 	if ((a->rules & NET_MUTATORS_ALL) != was.rules) {
 		u32 rules = a->rules & NET_MUTATORS_ALL;
@@ -12350,24 +12573,81 @@ const char *net_admin_apply(const NetAdmin *a, int *restart_needed)
 			set_char_rules(rules, "the admin's");
 			if (g_state != S_IDLE) send_lobby_all(0);   /* the joiners' F2 menus follow */
 		}
-		server_line(mp_name_local(), g_next_rules_on ? "changed the mutators (from the next restart or match)" : "changed the mutators");
+		server_line(who, g_next_rules_on ? "changed the mutators (from the next restart or match)" : "changed the mutators");
 	}
 	*restart_needed = g_next_rules_on && restart_possible();
+	g_adm_dirty = 1;
 	return 0;
 }
 
-const char *net_admin_restart(void)
+const char *net_admin_apply(const NetAdmin *a, int *restart_needed)
 {
-	if (g_mode != NET_HOST || g_dedicated) return "Only the hosting PC's player can restart.";
+	NetAdmin was;
+	*restart_needed = 0;
+	switch (net_admin_get(&was)) {
+	case 1: return admin_apply_as(a, restart_needed, mp_name_local());
+	case 2: return admin_send_apply(a);
+	default: return "Only the server's admins can change it.";
+	}
+}
+
+static const char *admin_restart_as(const char *who)
+{
 	if (!restart_possible()) return "Not now: no match or warm-up is on.";
 	if (g_vote.state == NET_VOTE_OPEN || (g_vote.state == NET_VOTE_PASSED && !g_vote.acted)) {
 		g_vote.state = NET_VOTE_NONE;   /* (as the console's map change does) */
 		log_msg("net: the open vote is called off: the admin restarts");
 	}
 	log_msg("net: the admin restarts the %s: everyone reloads into a warm-up", g_warm ? "warm-up" : "match");
-	server_line(mp_name_local(), "restarted the game from a warm-up");
+	server_line(who, "restarted the game from a warm-up");   /* (the console prints chat lines) */
 	host_go(1);
 	return 0;
+}
+
+const char *net_admin_restart(void)
+{
+	NetAdmin a;
+	switch (net_admin_get(&a)) {
+	case 1: return admin_restart_as(mp_name_local());
+	case 2:
+		if (!chat_link(0)) return "The server isn't answering.";
+		chat_queue(0, (u32)g_slot, CHAT_ADMIN, "restart");
+		log_msg("net: this PC's admin asks the server to restart");
+		return 0;
+	default: return "Only the server's admins can restart.";
+	}
+}
+
+/* The dedicated server's console: admin <player> / unadmin <player> */
+const char *net_server_admin(int l, int on)
+{
+	static char out[96];
+	if (g_mode != NET_HOST || l < 1 || l >= NPL || !g_link[l].used || gone(l)) return "No such player.";
+	if (!on) {
+		if (!g_link[l].admin) {
+			fmt(out, "%s isn't an admin.", mp_name(l));
+			return out;
+		}
+		g_link[l].admin = 0;
+		log_msg("net: the console: %s (player %d) is no longer an admin", mp_name(l), l + 1);
+		if (chat_link(l)) {
+			chat_queue(l, CHAT_SERVER, CHAT_ADMIN, "off");
+			chat_queue(l, CHAT_SERVER, CHAT_ALL, "You're no longer an admin on this server.");
+		}
+		fmt(out, "%s is no longer an admin.", mp_name(l));
+		return out;
+	}
+	if (g_link[l].admin) {
+		fmt(out, "%s is an admin already.", mp_name(l));
+		return out;
+	}
+	g_link[l].admin = 1;
+	g_link[l].adm_pend = 0;
+	log_msg("net: the console: %s (player %d) is an admin", mp_name(l), l + 1);
+	admin_state_send(l);
+	if (chat_link(l)) chat_queue(l, CHAT_SERVER, CHAT_ALL, "You're an admin on this server: F1, Admin changes it.");
+	fmt(out, "%s is an admin now (F1, Admin), until they leave.", mp_name(l));
+	return out;
 }
 
 /* The dedicated server's console: map <name>, at once (an open vote is called off) */
@@ -12484,6 +12764,7 @@ static int net_open(void)
 		g_link[0].used = 1;
 		link_reset(&g_link[0]);
 		own_delay_reset();
+		admin_reset();
 		const u8 *ip = (const u8 *)&g_link[0].addr.addr;
 		log_msg("net: joining %d.%d.%d.%d:%d", ip[0], ip[1], ip[2], ip[3], ntohs(g_link[0].addr.port));
 	} else {

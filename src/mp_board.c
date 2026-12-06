@@ -57,7 +57,8 @@
  * gray). Under them "Match" (Restart and Resync: /callvote restart, resync) and "Game Options" (Score
  * limit and Time limit, each a field and its Vote: /callvote scorelimit, timelimit).
  *
- * Admin (the hosting PC's player only, net.c "The admin's settings"): Server name, MOTD, Max players,
+ * Admin (the hosting PC's player, or a player a dedicated server's console made an admin: net.c "Admins on a
+ * dedicated server", whose Apply and Restart go to the server and its answer shows under them): Server name, MOTD, Max players,
  * Time limit, Score limit and the mutators (the Host page's Mutators popup), applied by Apply; mutators
  * that wait for a restart ask whether to restart now. Restart reloads everyone into a warm-up (asked
  * first). A field holds what fits its width (Oni's fields don't scroll): a name or MOTD longer than that
@@ -728,9 +729,10 @@ static void admin_apply(WMtWindow *dialog)
 	char t[NET_MOTD_MAX];
 	int v[3], edited[3], restart = 0;
 	const char *err;
+	int remote;
 
-	if (!net_admin_get(&a)) {
-		admin_msg("Only the hosting PC's player can change the server.", RED);
+	if (!(remote = net_admin_get(&a))) {
+		admin_msg("Only an admin can change the server.", RED);
 		return;
 	}
 	for (u32 k = 0; k < 3; k++) {   /* every number checked before anything changes */
@@ -751,6 +753,10 @@ static void admin_apply(WMtWindow *dialog)
 		return;
 	}
 	admin_put_all(dialog);
+	if (remote == 2) {   /* (the server's answer comes in draw_admin_page) */
+		admin_msg("Sent to the server.", WHITE);
+		return;
+	}
 	if (!restart) {
 		admin_msg("Applied.", WHITE);
 		return;
@@ -766,17 +772,21 @@ static void admin_apply(WMtWindow *dialog)
 static void admin_restart(void)
 {
 	const char *err;
+	NetAdmin a;
 	if (mp_menu_confirm_live("Restart", "Everyone goes back to a warm-up.", "Restart", "Cancel") != 1) return;
 	if ((err = net_admin_restart())) admin_msg(err, RED);
-	else admin_msg("Restarting.", WHITE);
+	else admin_msg(net_admin_get(&a) == 2 ? "Sent to the server." : "Restarting.", WHITE);
 }
 
 static void draw_admin_page(void)
 {
 	static const char *const labels[ADM_FIELDS] = { "Server name:", "MOTD:", "Max players:", "Time limit:", "Score limit:" };
 	static const char *const after[ADM_FIELDS] = { 0, 0, "2 to 8", "minutes", "points" };
-	char t[32];
-	int n = mp_menu_mutators_count(g_adm_rules);
+	char t[32], re[CHAT_MAX];
+	int n = mp_menu_mutators_count(g_adm_rules), code;
+
+	if ((code = net_admin_reply(re, sizeof re)) >= 0)   /* an admin of a dedicated server: the server's answer */
+		admin_msg(re, code == 0 ? RED : code == 2 ? UI_YELLOW : WHITE);
 
 	for (int k = 0; k < ADM_FIELDS; k++) {
 		int y = ADM_Y - AREA_Y + 2 + k * ADM_STEP;
@@ -1192,26 +1202,53 @@ static void votes_init(WMtWindow *dialog, WMtWindow *objective, WMtWindow *prev,
 	g_maps_key = 0;
 }
 
+/* The Admin page's fields from the server's settings: as the screen opens, and when the host makes this PC's player an admin */
+static void admin_fill(WMtWindow *dialog, const NetAdmin *a)
+{
+	char t[3][16];
+	const char *v[ADM_FIELDS] = { a->name, a->motd, t[0], t[1], t[2] };
+	WMtWindow *e;
+
+	fmt(t[0], "%u", a->max_players);
+	fmt(t[1], "%u", a->time_limit);
+	fmt(t[2], "%d", a->score_limit);
+	for (u32 k = 0; k < ADM_FIELDS; k++)
+		if ((e = WMrDialog_GetItemByID(dialog, ID_A_NAME + k))) ui_field_set_text(e, v[k]);
+	g_adm_rules = a->rules;
+	admin_put_all(dialog);
+	admin_msg("", WHITE);
+}
+
+/* Built in every network game: the host can make this PC's player an admin while the screen is up (admin_paint) */
 static void admin_init(WMtWindow *dialog, WMtWindow *objective, WMtWindow *prev, WMtWindow *font, const NetAdmin *a)
 {
-	char t[16];
 	int w = AREA_X + AREA_W - ADM_FIELD_X;
 
-	ui_field_text(dialog, objective, font, ID_A_NAME, ADM_FIELD_X, ADM_Y, w, NET_SERVER_NAME_MAX - 1, a->name);
-	ui_field_text(dialog, objective, font, ID_A_MOTD, ADM_FIELD_X, ADM_Y + ADM_STEP, w, NET_MOTD_MAX - 1, a->motd);
-	fmt(t, "%u", a->max_players);
-	ui_field_integer(dialog, objective, font, ID_A_PLAYERS, ADM_FIELD_X, ADM_Y + 2 * ADM_STEP, 40, 1, t, 2, NET_PLAYERS_MAX);
-	fmt(t, "%u", a->time_limit);
-	ui_field_integer(dialog, objective, font, ID_A_TIME, ADM_FIELD_X, ADM_Y + 3 * ADM_STEP, 40, 3, t, 0, NET_TIME_LIMIT_MAX);
-	fmt(t, "%d", a->score_limit);
-	ui_field_integer(dialog, objective, font, ID_A_SCORE, ADM_FIELD_X, ADM_Y + 4 * ADM_STEP, 40, 4, t, -NET_SCORE_LIMIT_MAX,
+	ui_field_text(dialog, objective, font, ID_A_NAME, ADM_FIELD_X, ADM_Y, w, NET_SERVER_NAME_MAX - 1, "");
+	ui_field_text(dialog, objective, font, ID_A_MOTD, ADM_FIELD_X, ADM_Y + ADM_STEP, w, NET_MOTD_MAX - 1, "");
+	ui_field_integer(dialog, objective, font, ID_A_PLAYERS, ADM_FIELD_X, ADM_Y + 2 * ADM_STEP, 40, 1, "", 2, NET_PLAYERS_MAX);
+	ui_field_integer(dialog, objective, font, ID_A_TIME, ADM_FIELD_X, ADM_Y + 3 * ADM_STEP, 40, 3, "", 0, NET_TIME_LIMIT_MAX);
+	ui_field_integer(dialog, objective, font, ID_A_SCORE, ADM_FIELD_X, ADM_Y + 4 * ADM_STEP, 40, 4, "", -NET_SCORE_LIMIT_MAX,
 	                 NET_SCORE_LIMIT_MAX);
 	ui_add(dialog, objective, prev, 0, ~0u, "Mutators", ID_A_MUTATORS, AREA_X, ADM_MUT_Y, TAB_W, TAB_H);
 	ui_add(dialog, objective, prev, 0, ~0u, "Apply", ID_A_APPLY, AREA_X, ADM_BUTTON_Y, TAB_W, TAB_H);
 	ui_add(dialog, objective, prev, 0, ~0u, "Restart", ID_A_RESTART, AREA_X + AREA_W - TAB_W, ADM_BUTTON_Y, TAB_W, TAB_H);
-	g_adm_rules = a->rules;
-	admin_put_all(dialog);
-	admin_msg("", WHITE);
+	admin_fill(dialog, a);
+}
+
+/* Every paint: the Admin tab follows this PC's admin rights, given or taken while the screen is up */
+static void admin_paint(WMtWindow *dialog)
+{
+	WMtWindow *tab = WMrDialog_GetItemByID(dialog, ID_ADMIN);
+	NetAdmin a;
+	int admin = net_admin_get(&a) != 0;
+
+	if (!tab || admin == !g_tab_off[PAGE_ADMIN]) return;
+	log_msg("F1 screen: the Admin tab %s (this PC's player %s an admin)", admin ? "on" : "off", admin ? "is now" : "is no longer");
+	g_tab_off[PAGE_ADMIN] = !admin;
+	WMrWindow_SetEnabled(tab, admin);
+	if (admin) admin_fill(dialog, &a);
+	else if (g_page == PAGE_ADMIN) show_page(dialog, PAGE_BOARD);
 }
 
 static void mp_init(WMtWindow *dialog)
@@ -1261,7 +1298,7 @@ static void mp_init(WMtWindow *dialog)
 		ui_small_buttons_end();
 		ui_fields_begin(dialog, WMrMessage_Send(dialog, WMcMessage_GetDefaultID, 0, 0));
 		if (font) votes_init(dialog, objective, prev, font);
-		if (font && admin) admin_init(dialog, objective, prev, font, &a);
+		if (font) admin_init(dialog, objective, prev, font, &a);
 		ui_info_list(dialog, objective, objective, ID_INFO_LIST, AREA_X, AREA_Y, AREA_W, AREA_H);
 		net_vote_maps_refresh();
 		map_preview_forget();
@@ -1364,6 +1401,7 @@ static u8 ONI_FC help_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 		if (g_dialog != dialog) return r;
 		if (g_sec == SEC_MP && g_page == PAGE_VOTES) votes_fill(dialog);
 		if (g_sec == SEC_MP && g_page == PAGE_INFO) info_paint();
+		admin_paint(dialog);
 		tabs_paint(dialog);
 		join_paint(dialog);
 		pages_apply(dialog);
