@@ -1299,6 +1299,11 @@ void music_prepare(void);               /* hud_textures_prepare: its texture, be
 void music_level_spawns(void);          /* players.c: a level's characters spawn, before its main() */
 void music_level_track(const char *name);   /* volume.c: a level started that music (listed from now on) */
 void music_scripts_folder(const char *folder, int changed);   /* custom_game.c: CustomLevels\<folder> mounted (its scripts' music listed) */
+int  music_names_count(void);           /* net.c host: its scripts' music names (PKT_MUSIC) */
+u32  music_names_pack(int *from, char *out, u32 size);
+void music_host_names(const char *buf, u32 len);   /* net.c joiner: the host's names, listed while it plays there */
+void music_host_names_clear(void);      /* net.c: left the host */
+int  music_host_names_count(void);
 int  music_play_owned(u32 id);          /* an SS2 play the player started (rollback never takes it) */
 /* volume.c: the player's plays and the level's music */
 u32  volume_music_start(void *ambient); /* our play of that ambient (Music): its id, 0xffffffff if none */

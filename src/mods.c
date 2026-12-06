@@ -360,17 +360,178 @@ static void queue_pickup_event(u8 *c, const char *item, const float *position)
 	for (int h = 0; h < g_pickup_handler_count; h++) queue_call(CALL_PICKUP, h, c, 0, item, position);
 }
 
+/* A script function the engine runs keeps its context: SLrSchedule_Function_Script (0x47d25f on)
+ * makes one (SLrContext_New 0x4784b0: 0xdcc bytes of BSL's heap, +0xdc8 the caller's reference to
+ * it), runs the function and returns, its delete left out (OniFoxed: "// SLrContext_Delete(context);").
+ * Oni itself calls few functions so; a mod's handlers run at every kick and pickup. Test 2026-12-06
+ * (single player, a forward kick every 2 s at Condemned's vending machine): each kick's two calls
+ * left 50304 bytes in use, a new 1 MB subheap about every 20 kicks; in the hotspot test of
+ * 2026-12-05 those subheaps grew Oni's heap inside ticks, past what a rollback can take back.
+ * So the call keeps a reference to its context and deletes it (SLrContext_Delete 0x4784f0) once
+ * the function is done: unless a task of BSL's scheduler (32 of 0x70 bytes at 0x6574c0, +0 the
+ * type, 0 unused) holds it, a function that sleeps or waits; then only the reference goes. */
+#define SLrContext_Delete        ((void (ONI_FC *)(void *))0x4784f0)
+#define SLgScheduleTasks         ((const u32 *)0x6574c0)
+#define SL_TASKS                 32
+#define SL_TASK_WORDS            (0x70 / 4)
+#define SL_CONTEXT_REFERENCE(c)  (*(void **)((u8 *)(c) + 0xdc8))
+
+static int bsl_context_scheduled(const void *context)
+{
+	for (int t = 0; t < SL_TASKS; t++) {
+		const u32 *task = SLgScheduleTasks + t * SL_TASK_WORDS;
+		if (!task[0]) continue;
+		for (int w = 1; w < SL_TASK_WORDS; w++)
+			if (task[w] == (u32)context) return 1;
+	}
+	return 0;
+}
+
+static u32 g_bsl_freed, g_bsl_waiting;
+
+/* A function's parameters, too, stay in BSL's heap: SLrParse_FuncStack_Push (inlined at 0x47b2bc) puts each in a
+ * symbol of 0x10e0 bytes at the new function state's scope level 1, and nothing leaves that level: the body's
+ * braces leave only their own (SLrScript_Database_Scope_Leave 0x4796e0), the pop (inlined at 0x47b660, 0x47cb57)
+ * just lowers funcTOS, and a return from inside braces skips their leave too. Test 2026-12-06 (the kick rig above,
+ * three handlers of five parameters): with the contexts deleted, a kick still left 68352 bytes in use, 15 symbols
+ * and a sleeping handler's context, to the byte. So the symbols a function state still holds go when its slot is
+ * used again (the push's clear, three inlined copies, hooked) and when its context is deleted (0x4784f0, all six
+ * slots). A context's function state: 0x248 bytes from +4; its symbols by scope level at +0x15c (8 levels), a
+ * symbol's next at +0x10dc; UUrMemory_Heap_Block_Delete 0x425270 (ECX the heap, EDX the block). The database heap
+ * is reset only with the scheduler, at a level's start (SLrScript_LevelBegin), so no older context is deleted
+ * after a reset. */
+#define SL_FUNC_STATE_SIZE    0x248
+#define SL_FUNC_STATES        6
+#define SL_SYMBOL_LISTS       0x15c
+#define SL_SCOPE_LEVELS       8
+#define SL_SYMBOL_NEXT        0x10dc
+#define SL_CONTEXT_DELETE_FN  0x4784f0
+#define UUrMemory_Heap_Block_Delete ((void (ONI_FC *)(void *, void *))0x425270)
+#define SLgDatabaseHeapPtr    (*(void *const *)0x5ea4d8)
+
+static u32 g_bsl_symbols_freed;
+
+__attribute__((used)) static void __cdecl bsl_free_symbols(u8 *state)
+{
+	void **lists = (void **)(state + SL_SYMBOL_LISTS);
+	for (int l = 0; l < SL_SCOPE_LEVELS; l++) {
+		u8 *s = lists[l];
+		lists[l] = 0;
+		while (s) {
+			u8 *next = *(u8 **)(s + SL_SYMBOL_NEXT);
+			UUrMemory_Heap_Block_Delete(SLgDatabaseHeapPtr, s);
+			g_bsl_symbols_freed++;
+			s = next;
+		}
+	}
+}
+
+static void ONI_FC bsl_context_delete(u8 *context)
+{
+	void **reference = SL_CONTEXT_REFERENCE(context);
+	for (int i = 0; i < SL_FUNC_STATES; i++) bsl_free_symbols(context + 4 + i * SL_FUNC_STATE_SIZE);
+	if (reference) *reference = 0;
+	UUrMemory_Heap_Block_Delete(SLgDatabaseHeapPtr, context);
+}
+
+/* The push's 12 bytes (xor eax, eax; mov edi, <state>; mov [<context> + 0xdb4], <state>; rep stosd) become a call
+ * here: free what the slot holds, then do them */
+#define BSL_PUSH_STUB(name, state, context) \
+	__attribute__((naked)) static void name(void) \
+	{ \
+		__asm__ volatile( \
+			"pushal\n\t" \
+			"pushl %%" state "\n\t" \
+			"call %c0\n\t" \
+			"addl $4, %%esp\n\t" \
+			"popal\n\t" \
+			"xorl %%eax, %%eax\n\t" \
+			"movl %%" state ", %%edi\n\t" \
+			"movl %%" state ", 0xdb4(%%" context ")\n\t" \
+			"rep stosl\n\t" \
+			"ret\n" :: "i"(bsl_free_symbols)); \
+	}
+BSL_PUSH_STUB(bsl_push_console, "edx", "esi")
+BSL_PUSH_STUB(bsl_push_function, "ebp", "ebx")
+BSL_PUSH_STUB(bsl_push_command, "edx", "ebx")
+
+static int bsl_symbols_install(void)
+{
+	static const struct { u32 at; u8 stock[12]; void (*stub)(void); } pushes[] = {
+		{ 0x47b1d1, { 0x33, 0xc0, 0x8b, 0xfa, 0x89, 0x96, 0xb4, 0x0d, 0x00, 0x00, 0xf3, 0xab }, bsl_push_console },
+		{ 0x47b2d9, { 0x33, 0xc0, 0x8b, 0xfd, 0x89, 0xab, 0xb4, 0x0d, 0x00, 0x00, 0xf3, 0xab }, bsl_push_function },
+		{ 0x47b50e, { 0x33, 0xc0, 0x8b, 0xfa, 0x89, 0x93, 0xb4, 0x0d, 0x00, 0x00, 0xf3, 0xab }, bsl_push_command },
+	};
+	static const u8 delete_start[] = { 0x8b, 0x81, 0xc8, 0x0d, 0x00, 0x00 };
+	for (u32 i = 0; i < sizeof pushes / sizeof pushes[0]; i++)
+		if (!code_matches(pushes[i].at, pushes[i].stock, sizeof pushes[i].stock)) {
+			log_msg("mods: 0x%x changed: BSL's function parameters stay in its heap", pushes[i].at);
+			return 0;
+		}
+	if (!code_matches(SL_CONTEXT_DELETE_FN, delete_start, sizeof delete_start)) {
+		log_msg("mods: 0x%x changed: BSL's function parameters stay in its heap", SL_CONTEXT_DELETE_FN);
+		return 0;
+	}
+	for (u32 i = 0; i < sizeof pushes / sizeof pushes[0]; i++) {
+		u8 b[12];
+		u32 rel = (u32)pushes[i].stub - (pushes[i].at + 5);
+		memset(b, 0x90, sizeof b);
+		b[0] = 0xe8;
+		memcpy(b + 1, &rel, 4);
+		patch_write(pushes[i].at, b, sizeof b);
+	}
+	{
+		u8 b[5] = { 0xe9 };
+		u32 rel = (u32)bsl_context_delete - (SL_CONTEXT_DELETE_FN + 5);
+		memcpy(b + 1, &rel, 4);
+		patch_write(SL_CONTEXT_DELETE_FN, b, sizeof b);
+	}
+	return 1;
+}
+
 static u16 call_script(const char *function, BslValue *args, u32 count)
 {
-	u16 r = SLrScriptCall(function, count, args, 0, 0);
+	void *context = 0;
+	u16 r = SLrScriptCall(function, count, args, 0, (u32)&context);
 	if (r) log_msg("mods: %s failed (error %u)", function, r);
+	if (context) {
+		if (bsl_context_scheduled(context)) {
+			SL_CONTEXT_REFERENCE(context) = 0;
+			g_bsl_waiting++;
+		} else {
+			SLrContext_Delete(context);
+			g_bsl_freed++;
+		}
+	}
 	return r;
 }
+
+/* BSL's own heap (SLgDatabaseHeap, *0x5ea4d8, made at 0x478131): 1 MB subheaps (+8 the list; a subheap: +8 blocks
+ * left, +0xc next) of cache-line blocks (+4 chunk bytes, +0xc blocks a subheap). A call's context and its parameters'
+ * symbols come from it (BFW_ScriptLang_Context.c, _Database.c). Hotspot test 2026-12-05, Condemned: Oni's heap grew
+ * by 1 MB at vending-machine kicks (drop_soda_can), past what rollback can take back. Counted around the handlers'
+ * calls, to show whether a call leaves memory in use. */
+#define SLgDatabaseHeap  (*(u8 *const *)0x5ea4d8)
+
+static u32 bsl_heap_used(u32 *subheaps)
+{
+	const u8 *h = SLgDatabaseHeap;
+	u32 used = 0, n = 0;
+	if (!h) return 0;
+	u32 chunk = *(const u32 *)(h + 4), per = *(const u32 *)(h + 0xc);
+	for (const u8 *s = *(const u8 *const *)(h + 8); s && n < 256; s = *(const u8 *const *)(s + 0xc), n++)
+		used += per - *(const u32 *)(s + 8);
+	if (subheaps) *subheaps = n;
+	return per ? used * (chunk / per) : 0;
+}
+
+static u32 g_bsl_calls, g_bsl_kept, g_bsl_kept_logs, g_bsl_high;   /* (the most in use: a growth past it by 64 KB is logged) */
 
 static void run_pending_calls(void)
 {
 	Pending run[PENDING_MAX];
 	int n = g_pending_count;
+	u32 before = bsl_heap_used(0);
 	memcpy(run, g_pending, n * sizeof *run);
 	g_pending_count = 0;
 	for (int i = 0; i < n; i++) {
@@ -390,6 +551,15 @@ static void run_pending_calls(void)
 			memcpy(&args[at++].val, &p->position[k], 4);
 		}
 		call_script(p->kind == CALL_PICKUP ? g_pickup_handlers[p->handler] : g_furniture_handlers[p->handler].function, args, at);
+	}
+	u32 subheaps, after = bsl_heap_used(&subheaps);
+	g_bsl_calls += n;
+	if (after > before) {
+		g_bsl_kept += after - before;
+		if (g_bsl_kept_logs++ < 4 || after >= g_bsl_high + 65536)
+			log_msg("mods: tick %u: %d script call(s) left %u more bytes of BSL's heap in use (%u now, %u subheaps of 1 MB)",
+			        GS_TICK(ONgGameState), n, after - before, after, subheaps);
+		if (after > g_bsl_high) g_bsl_high = after;
 	}
 }
 
@@ -1289,6 +1459,13 @@ static u16 ONI_FC run_level_main(const char *name, u32 count, BslValue *args, u3
 
 void mods_level_begin(void)
 {
+	if (g_bsl_calls) {
+		u32 subheaps, used = bsl_heap_used(&subheaps);
+		log_msg("mods: the last level's %u script calls left %u bytes of BSL's heap in use (%u contexts freed, %u waiting in "
+		        "BSL's scheduler, %u parameter and local symbols freed); now %u bytes in %u subheaps of 1 MB", g_bsl_calls,
+		        g_bsl_kept, g_bsl_freed, g_bsl_waiting, g_bsl_symbols_freed, used, subheaps);
+	}
+	g_bsl_calls = g_bsl_kept = g_bsl_kept_logs = g_bsl_freed = g_bsl_waiting = g_bsl_high = g_bsl_symbols_freed = 0;
 	g_item_count = 0;
 	g_pickup_handler_count = 0;
 	g_furniture_handler_count = 0;
@@ -1375,6 +1552,9 @@ void mods_install(void)
 	ok &= patch_call(CALL_CLOAK_UPDATE, (u32)ONrCloakUpdate, (u32)update_cloak_unless_extra);
 	ok &= patch_call(CALL_LEVEL_MAIN, (u32)SLrScriptCall, (u32)run_level_main);
 	ok &= patch_call(CALL_GAME_DISPLAY, (u32)ONrGameState_Display, (u32)draw_game_with_shakes);
+	if (bsl_symbols_install())
+		log_msg("mods: BSL frees a script function's parameters and locals when its slot is used again or its context goes");
+	else ok = 0;
 	log_msg(ok ? "mods: items, pickups, blows on furniture, shakes and speed boosts for global scripts installed"
 	           : "mods: some patches failed (see above): global scripts' items may misbehave");
 }

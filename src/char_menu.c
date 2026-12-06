@@ -418,10 +418,30 @@ static void roster_load(void)
 	}
 }
 
-static int biped(u8 *oncc)
+/* The animations its collection and the ones it builds on hold. A class made to stand in a scene
+ * has a handful: Oni 2 Tour's statue (TRACstatue_animations: an idle), airship and tank
+ * (TRACvehicle_animations: idle, walk, run) and Buco (idle, walk), none built on another. Picked
+ * in F2 (hotspot test 2026-12-05), such a player died on its own soon after; a character that
+ * fights has hundreds (Konoko's with its parents over 700). */
+#define FIGHTER_ANIMATIONS  32
+
+static u32 animation_count(u8 *oncc)
+{
+	u32 n = 0, depth = 0;
+	for (u8 *t = ONCC_ANIMATIONS(oncc); t && depth < 16; t = TRAC_PARENT(t), depth++) n += TRAC_COUNT(t);
+	return n;
+}
+
+static int biped_body(u8 *oncc)
 {
 	u8 *body = ONCC_BODY(oncc) ? ((u8 **)ONCC_BODY(oncc))[4] : 0;
 	return body && TRCM_PARTS(body) == PARTS && ONCC_TEXTURES(oncc);
+}
+
+/* A character the menu offers: the 19-part body, and the moves to play it */
+static int biped(u8 *oncc)
+{
+	return biped_body(oncc) && animation_count(oncc) >= FIGHTER_ANIMATIONS;
 }
 
 /* The class's number among the loaded ONCCs, or 0xffffffff */
@@ -1047,8 +1067,13 @@ static void roster_every(void)
 	for (u32 k = 0; k < total && k < MAX_CLASSES && g_count < MAX_ROSTER; k++) {
 		u8 *p = 0;
 		const char *name;
-		if (taken[k] || TMrInstance_GetDataPtr_ByNumber(TAG_ONCC, k, (void **)&p) || !p || !biped(p) ||
+		if (taken[k] || TMrInstance_GetDataPtr_ByNumber(TAG_ONCC, k, (void **)&p) || !p ||
 		    !(name = TMrInstance_GetInstanceName(p)) || family_of(name) >= 0) continue;
+		if (!biped(p)) {
+			if (biped_body(p))
+				log_msg("char menu: %s left out: %u animations, not a character to play", name, animation_count(p));
+			continue;
+		}
 		Entry *e = &g_roster[g_count];
 		memset(e, 0, sizeof *e);
 		str_cpy(e->cls, sizeof e->cls, name);

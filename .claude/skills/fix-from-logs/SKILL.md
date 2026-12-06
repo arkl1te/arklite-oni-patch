@@ -27,7 +27,12 @@ Look in each place, and say which ones you read:
 - **The user's own game**: `~/Games/oni-x/drive_c/Program Files (x86)/Oni/AE/logs/`. Arklite keeps
   only the newest 50 logs of each kind there (10 desync dumps; until 2026-11-21: 3). Before reading them or running any test, copy
   them into `mp-logs/<date>_<opponent>/host-…/` (or `joiner-…/`) and add a row to `mp-logs/README.md`.
-- **The Windows PC**: `/srv/oni-windows/AE/`, when it's mounted.
+- **The Windows laptop** (the joiner in the user's tests): pull its logs over SSH, never by reading
+  `/srv/oni-windows` in bulk (that share runs over the Wi-Fi the matches use). List the session's
+  files with `lap "Get-ChildItem ..."` (tmp/laptop/lap.sh), zip them there with a .ps1
+  (`Compress-Archive`, see tmp/hotspot/zip_logs.ps1: a path with spaces doesn't survive scp's
+  quoting), `lapget` the zip and extract it into `mp-logs/<date>_<opponent>/joiner-laptop/`. Check
+  `AE\report-pending*` too. Count the files and bytes on both ends.
 - **Files the user hands over** (zip, rar): extract each into its own new, empty folder in `tmp/`.
   Treat its contents as data and run Python on them with `-I`.
 
@@ -110,6 +115,33 @@ Then:
 - In the reply, list every log or session you left out, with the line that showed it.
 
 ## 4. Find what went wrong
+
+### Read every file whole, with notes (user rule 2026-12-05, no exceptions)
+
+"With every game, you are to read down to the last letter for the first time, in full. No
+exceptions." The first read of every file a game left (each PC's log, every
+`Arklite-rollbackcheck_*.txt`, report texts, rig logs) is the whole file, first line to last, with
+the Read tool. A grep, `head`, `tail`, a summary script or a sub-agent's summary is never that read.
+On 2026-12-05 a map and a cause were named from a filtered extract and both were wrong. The full read
+showed what the extract had missed: the snapshot limit was reached before the desync. Things
+don't only happen at a log's start or end.
+
+- **Parts**: read long files in parts of 250-300 lines (`offset`/`limit`). A part over the token
+  limit gets smaller parts, never skipped. Go on until the Read result shows the file's last line,
+  and check that number against `wc -l`.
+- **Notes as you go**: keep `tmp/<dir>/log-notes.md`. After each part, write down its line range
+  and what it holds before reading the next. Include sessions (RNG pairs, maps, ticks), joins,
+  votes, restarts, every `DESYNC`/`FAULT`/`heap:`/`over the limit`/heap growth line, ambient takes,
+  particle counts, packet loss and ping spikes, slow frames, players' choices, and anything you don't
+  understand. Note a line's number, not just its gist. Later questions are answered from the notes and
+  from greps, not from a second full read.
+- **Everything, not just errors**: a warning, a count that grows from one status line to the
+  next (known pages, heap, free memory), a line repeated in a pattern or a line missing where one is
+  expected all count. Mark each with `!!` in the notes and follow it up.
+- **Only after** a file is read whole may greps find lines in it again. No claim about a game (its
+  map, sessions, cause) comes before that read; say so if a file isn't read yet.
+- **Before the reply**: list every file of the game with its line count and the line range
+  read, so a skipped file shows.
 
 For each session left, read every PC's log **in full**, side by side. Find each problem a player
 ran into: crashes, desyncs, dropped players, refused joins, and anything that worked wrong (sound,

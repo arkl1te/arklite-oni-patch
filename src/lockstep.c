@@ -1283,6 +1283,19 @@ static u32 g_quality_mask;   /* network games: definition flags2 bits this PC's 
 
 static u32 g_ref_made, g_ref_high, g_ref_fixed;   /* this level's particles: all, of classes past 1023, references put right */
 
+/* Particle memory (hotspot test 2026-12-05, PowerPlant: every particle of the map went away while Rising Fury's and
+ * Devil Spin's trails were made, and came back after). Oni keeps all particles in at most 100 blocks of 50000 bytes
+ * (P3gMemory at 0x659b00: +0 blocks made, +0xc the blocks; P3rNewParticleStorage's limit test at 0x455d3e). Once
+ * they're all made and a size class has no freed slot, P3rNewParticle (0x455c2d) gives a particle that isn't
+ * decorative the slot of that size class's oldest decorative one (its list's head at 0x659ca4 + 16 * size class),
+ * and a decorative one isn't made. Counted here, per level, to show how often. */
+#define P3gMemoryNumBlocks    (*(volatile u16 *)0x659b00)
+#define P3cMemoryMaxBlocks    100
+#define P3gDecorativeHead(sc) (*(u8 *volatile *)(0x659ca4 + (sc) * 16))
+#define P3_CLASS_SIZE_CLASS(c) (*(const u16 *)((c) + 0x7e))
+static u32 g_pmem_peak, g_pmem_full_tick, g_pmem_lost, g_pmem_took;
+static int g_pmem_full_seen;
+
 static void particle_ref_fix(u8 *p)
 {
 	u32 ref, at, right;
@@ -1303,10 +1316,27 @@ static u8 *ONI_FC decor_create_particle(u8 *cls, u32 time)
 	/* what Oni's own test at P3rCreateParticle's top did for this PC's quality, now only for classes
 	 * whose particles only look (Oni's quality is High in network games: "Particle quality" below) */
 	if (g_quality_mask && decor_looks_only(cls, 0) && (P3_DEF_FLAGS2(P3_DEF(cls)) & g_quality_mask)) return 0;
+	u32 blocks = P3gMemoryNumBlocks, sc = cls ? P3_CLASS_SIZE_CLASS(cls) : 4;
+	u8 *oldest = blocks >= P3cMemoryMaxBlocks && sc < 4 ? P3gDecorativeHead(sc) : 0;
 	DECOR_CALL(cls, r = ((u8 *(ONI_FC *)(u8 *, u32))P3rCreateParticle_)(cls, time));
 	if (r) {
 		g_ref_made++;
 		if (decor_class_index(cls) >= 1024) g_ref_high++;
+	}
+	if ((blocks = P3gMemoryNumBlocks) > g_pmem_peak) {
+		if (blocks / 10 > g_pmem_peak / 10 && blocks < P3cMemoryMaxBlocks)
+			log_msg("particles: Oni's particle memory has %u of %u blocks (tick %u)", blocks, P3cMemoryMaxBlocks,
+			        ONgGameState ? GS_TICK(ONgGameState) : 0);
+		g_pmem_peak = blocks;
+	}
+	if (blocks >= P3cMemoryMaxBlocks) {   /* ("Particle memory") */
+		if (!g_pmem_full_seen++) {
+			g_pmem_full_tick = ONgGameState ? GS_TICK(ONgGameState) : 0;
+			log_msg("particles: Oni's particle memory is full (%u blocks of 50000 bytes) at tick %u, making %.32s",
+			        blocks, g_pmem_full_tick, cls ? (const char *)cls : "?");
+		}
+		if (!r) g_pmem_lost++;
+		else if (oldest && r == oldest) g_pmem_took++;
 	}
 	particle_ref_fix(r);
 	return r;
@@ -2259,6 +2289,13 @@ void lockstep_decor_level_log(void)
 		log_msg("particles: %u particles made in this level, %u of classes past the 1024 a reference can name; %u references put right",
 		        g_ref_made, g_ref_high, g_ref_fixed);
 	g_ref_made = g_ref_high = g_ref_fixed = 0;
+	if (g_pmem_full_seen)
+		log_msg("particles: Oni's particle memory was full (%u of %u blocks of 50000 bytes) from tick %u: %u particles not made, "
+		        "%u made in a decorative particle's place", g_pmem_peak, P3cMemoryMaxBlocks, g_pmem_full_tick, g_pmem_lost, g_pmem_took);
+	else if (g_pmem_peak)
+		log_msg("particles: Oni's particle memory: at most %u of %u blocks of 50000 bytes", g_pmem_peak, P3cMemoryMaxBlocks);
+	g_pmem_peak = g_pmem_full_tick = g_pmem_lost = g_pmem_took = 0;
+	g_pmem_full_seen = 0;
 }
 
 static void local_rng_install(void)

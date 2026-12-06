@@ -67,6 +67,7 @@
 #include "arklite.h"
 
 void *memset(void *, int, unsigned);
+void *memcpy(void *, const void *, unsigned);
 
 typedef struct { int x, y; } POINT;
 typedef struct { int left, top, right, bottom; } RECT;
@@ -258,6 +259,8 @@ static int g_n = 1, g_dirty = 1;
 static char g_levelTracks[MAX_LEVEL_TRACKS][32];   /* sound_music_start's names this session */
 static int g_nlevelTracks;
 static char g_scriptTracks[MAX_SCRIPT_TRACKS][32];   /* the scripts' music names (read once, at startup) */
+static char g_hostTracks[MAX_SCRIPT_TRACKS][32];     /* joiner: the host's scripts' music names (net.c PKT_MUSIC) */
+static int g_nhostTracks;
 static int g_nscriptTracks;
 static char g_musicVars[MAX_MUSIC_VARS][32];
 static int g_nmusicVars;
@@ -463,6 +466,8 @@ static int listed(const char *name)
 		if (str_ieq_n(name, g_levelTracks[i], 32)) return 1;
 	for (int i = 0; i < g_nscriptTracks; i++)
 		if (str_ieq_n(name, g_scriptTracks[i], 32)) return 1;
+	for (int i = 0; i < g_nhostTracks; i++)
+		if (str_ieq_n(name, g_hostTracks[i], 32)) return 1;
 	return 0;
 }
 
@@ -662,6 +667,62 @@ void music_level_track(const char *name)
 	str_cpy(g_levelTracks[g_nlevelTracks++], 32, name);
 	g_dirty = 1;
 }
+
+/* ---- The host's music names ------------------------------------------------------------------ *
+ * A joiner plays on the host's level0 (downloaded, "level0 swap"), and a mod's music in it is named
+ * only by the host's scripts: those of an AE package's level folder aren't downloaded (the level0
+ * swap takes level0's files, the mods' scripts download IGMD\global). 2026-12-05 (a joiner over a
+ * phone's hotspot, Omega Tournament on the host): the host's player listed 83 tracks, the joiner's
+ * 63, the ~20 the package's IGMD\omega_tournament scripts play missing. So the host sends its
+ * scripts' names (net.c PKT_MUSIC) and the joiner lists them too while it plays there; a name that
+ * isn't a loaded ambient costs nothing, as with the scripts' own (playlist_build). */
+
+/* host: the names from index *from on, "name\0name\0..." into out (at most size bytes, whole names);
+ * the bytes written. *from moves past them; it reaches music_names_count() at the end. */
+int music_names_count(void) { return g_nscriptTracks; }
+
+u32 music_names_pack(int *from, char *out, u32 size)
+{
+	u32 n = 0;
+	while (*from < g_nscriptTracks) {
+		u32 len = str_len(g_scriptTracks[*from]) + 1;
+		if (n + len > size) break;
+		memcpy(out + n, g_scriptTracks[*from], len);
+		n += len;
+		(*from)++;
+	}
+	return n;
+}
+
+/* joiner: names from the host (len bytes of "name\0..."): listed from now on, until it leaves */
+void music_host_names(const char *buf, u32 len)
+{
+	u32 i = 0;
+	while (i < len) {
+		char name[32];
+		u32 k = 0;
+		while (i < len && buf[i]) {
+			unsigned char c = (unsigned char)buf[i++];
+			if (k < sizeof name - 1 && c > ' ' && c < 0x7f) name[k++] = (char)c;   /* (names are plain ASCII: anything else dropped) */
+		}
+		i++;   /* (its NUL) */
+		name[k] = 0;
+		if (!name[0] || listed(name) || g_nhostTracks == MAX_SCRIPT_TRACKS) continue;
+		str_cpy(g_hostTracks[g_nhostTracks++], 32, name);
+		g_dirty = 1;
+	}
+}
+
+/* net.c: this PC left the host (its own level0 and scripts again) */
+void music_host_names_clear(void)
+{
+	if (!g_nhostTracks) return;
+	log_msg("music: %d names the host's scripts play as music dropped (left the host)", g_nhostTracks);
+	g_nhostTracks = 0;
+	g_dirty = 1;
+}
+
+int music_host_names_count(void) { return g_nhostTracks; }
 
 static void playlist_build(void)
 {

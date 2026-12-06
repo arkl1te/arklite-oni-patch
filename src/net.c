@@ -311,7 +311,7 @@ __declspec(dllimport) u32  WINAPI GetCurrentThreadId(void);
 enum { PKT_HELLO = 1, PKT_START, PKT_INPUT, PKT_BYE, PKT_LOBBY, PKT_NAME,
        PKT_MAP_LIST_REQ, PKT_MAP_LIST, PKT_MAP_REQ, PKT_MAP_DATA, PKT_INFO_REQ, PKT_INFO,
        PKT_CHAT, PKT_CHAT_ACK, PKT_END, PKT_NAMES, PKT_HIST_REQ, PKT_HIST, PKT_COOKIE,
-       PKT_L0_REQ, PKT_L0_DATA, PKT_VOTE, PKT_STATUS, PKT_VMAPS_REQ, PKT_VMAPS };
+       PKT_L0_REQ, PKT_L0_DATA, PKT_VOTE, PKT_STATUS, PKT_VMAPS_REQ, PKT_VMAPS, PKT_MUSIC };
 
 #define NPL             NET_SLOTS
 #define PLS             NET_PLAYER_SLOTS   /* the players' places 0..PLS-1; PLS..NPL-1: spectators' (see "Spectators") */
@@ -436,6 +436,16 @@ typedef struct {
 	u8 queue_open;         /* host: a player's place can be taken now (the queue's first asks only then) */
 	u8 pad[2];
 } PktStatus;
+/* host: the names its scripts play as music (music.c "The host's music names"), "name\0name\0...";
+ * a few times to each PC that comes in, only shown in the music player, never game state. A new type,
+ * not a new protocol: a PC without it ignores it (as PKT_STATUS). */
+#define MUSIC_MS        2000         /* the names go to a new PC this often, MUSIC_ROUNDS times */
+#define MUSIC_ROUNDS    4
+typedef struct {
+	PktHead h;
+	u16 len, pad;          /* the bytes of names */
+	char names[1100];      /* (whole names: a packet stays under a link's MTU) */
+} PktMusic;
 /* Chat (chat.c): only shown, never game state. Each link (host and one joiner) numbers its
  * messages in a stream (random per link); the receiver shows them in order and acknowledges the
  * last one it showed, and the sender sends every unacknowledged one again every CHAT_RESEND_MS. A
@@ -601,6 +611,7 @@ typedef struct {
 	u32 ping_sum, ping_n, ping_max;   /* round trips since the last 30 s log line */
 	u32 last_lobby, last_end;
 	u32 last_names, names_at;   /* host: g_names_serial last sent, and when */
+	u32 music_count, music_rounds, music_at;   /* host: send_music's names it was sent: how many, rounds of them, when */
 	u8 status_sent[NPL];        /* host: the statuses last sent it (send_status), and when */
 	u8 queue_sent[NPL];         /* host: the queue it was last sent (send_status) */
 	u8 open_sent;               /* host: and whether a player's place could be taken (place_open) */
@@ -3073,6 +3084,34 @@ static void queue_heard(const u8 *queue, int open)
  * to every joiner; at once on a change, else every STATUS_MS (a lost one is put right then). With
  * them the queue to play (above) */
 #define STATUS_MS 500
+/* host: its scripts' music names to every PC (PKT_MUSIC) */
+static void send_music(u32 now)
+{
+	u32 total = (u32)music_names_count();
+	if (g_mode != NET_HOST || !total) return;
+	for (int l = 1; l < NPL; l++) {
+		Link *k = &g_link[l];
+		if (!live(l)) continue;
+		if (k->music_count != total) {   /* (new to it, or the host read more: a CustomLevels folder mounted) */
+			k->music_count = total;
+			k->music_rounds = 0;
+			k->music_at = now - MUSIC_MS;
+		}
+		if (k->music_rounds >= MUSIC_ROUNDS || now - k->music_at < MUSIC_MS) continue;
+		for (int from = 0; from < (int)total;) {
+			PktMusic p;
+			int before = from;
+			head(&p.h, PKT_MUSIC);
+			p.pad = 0;
+			p.len = (u16)music_names_pack(&from, p.names, sizeof p.names);
+			if (from == before) break;
+			send_link(l, &p, (u32)__builtin_offsetof(PktMusic, names) + p.len);
+		}
+		k->music_rounds++;
+		k->music_at = now;
+	}
+}
+
 static void send_status(u32 now)
 {
 	static int sent = -1;
@@ -7861,6 +7900,14 @@ static void receive(void)
 				mp_name_set(q, name);
 				if (spect_place(q) && name[0]) g_spect_names |= 1u << q;
 			}
+		} else if (h->type == PKT_MUSIC && g_mode == NET_JOIN && (u32)n >= __builtin_offsetof(PktMusic, names)) {
+			const PktMusic *p = (const PktMusic *)buf;
+			u32 len = p->len, room = (u32)n - (u32)__builtin_offsetof(PktMusic, names);
+			int before = music_host_names_count();
+			music_host_names(p->names, len < room ? len : room);
+			if (music_host_names_count() != before)
+				log_msg("net: the host's scripts name %d more tracks as music (the music player lists them while playing there)",
+				        music_host_names_count() - before);
 		} else if (h->type == PKT_STATUS && (u32)n >= sizeof(PktStatus)) {
 			const PktStatus *p = (const PktStatus *)buf;
 			if (g_mode == NET_HOST) {
@@ -10266,6 +10313,7 @@ static u32 net_update_frame(u32 count, void *actions, u32 *ticks_run)
 	vote_keys();
 	vote_frame(now);   /* (a passed map vote reloads the level: S_IDLE below) */
 	send_names(now);
+	send_music(now);
 	send_status(now);
 	queue_frame(now);
 	chat_resend_due(now);
@@ -12485,6 +12533,7 @@ static void net_leave(void)
 	g_ded_host = 0;
 	g_kick_note[0] = 0;
 	players_set_dedicated(g_dedicated && g_mode == NET_HOST);   /* (a dedicated server never leaves: quit closes Oni) */
+	music_host_names_clear();
 	g_mode = NET_OFF;
 }
 
