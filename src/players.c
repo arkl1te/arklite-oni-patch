@@ -1443,24 +1443,41 @@ u32  players_spectators(void) { return g_spect; }
 int players_hidden(u8 *c) { return ((g_spect & 1) && c && c == player_char(0)) || mutators_body_gone(c); }
 
 /* No Weapons (mutators.c): the spawn placements' weapons (CHAR OSD weapon_class_name, object
- * +0x90) blanked for the level, so no player spawns with one, and put back at its end */
+ * +0x90) blanked for the level, so no player spawns with one, and put back at its end. With them
+ * the inventory's ammo, energy cells and force field (OSD inventory[6][2] u16 at object +0x1d4:
+ * per type {carried, dropped at death}; types 0 ammo, 1 cell, 2 hypo, 3 force field, 4 phase
+ * cloak: OniFoxed OBJtOSD_Character and ONrCharacter_New), so none is carried and a body drops
+ * none; hypos and the phase cloak stay. Returns how many of those counts weren't 0 */
 #define OBJ_WEAPON(o)           ((char *)(o) + 0x90)
-static struct { u8 *obj; char name[64]; } g_weapon_saved[MAX_SPAWN];
+#define OBJ_INVENTORY(o)        ((u16 *)((o) + 0x1d4))
+#define INV_SLOTS               12
+static struct { u8 *obj; char name[64]; u16 inv[INV_SLOTS]; } g_weapon_saved[MAX_SPAWN];
 static int g_nweapon_saved;
 
-void players_spawn_weapons(int blank)
+int players_spawn_weapons(int blank)
 {
+	int had = 0;
 	if (!blank) {
-		for (int i = 0; i < g_nweapon_saved; i++) memcpy(OBJ_WEAPON(g_weapon_saved[i].obj), g_weapon_saved[i].name, 64);
+		for (int i = 0; i < g_nweapon_saved; i++) {
+			memcpy(OBJ_WEAPON(g_weapon_saved[i].obj), g_weapon_saved[i].name, 64);
+			memcpy(OBJ_INVENTORY(g_weapon_saved[i].obj), g_weapon_saved[i].inv, sizeof g_weapon_saved[i].inv);
+		}
 		g_nweapon_saved = 0;
-		return;
+		return 0;
 	}
 	for (int i = 0; i < g_nspawn && g_nweapon_saved < MAX_SPAWN; i++) {
 		g_weapon_saved[g_nweapon_saved].obj = g_spawn[i];
 		memcpy(g_weapon_saved[g_nweapon_saved].name, OBJ_WEAPON(g_spawn[i]), 64);
+		memcpy(g_weapon_saved[g_nweapon_saved].inv, OBJ_INVENTORY(g_spawn[i]), sizeof g_weapon_saved[0].inv);
 		g_nweapon_saved++;
 		OBJ_WEAPON(g_spawn[i])[0] = 0;
+		for (int type = 0; type < 4; type++)
+			if (type != 2) {
+				had += (OBJ_INVENTORY(g_spawn[i])[type * 2] != 0) + (OBJ_INVENTORY(g_spawn[i])[type * 2 + 1] != 0);
+				OBJ_INVENTORY(g_spawn[i])[type * 2] = OBJ_INVENTORY(g_spawn[i])[type * 2 + 1] = 0;
+			}
 	}
+	return had;
 }
 
 static void forget_player(int who)

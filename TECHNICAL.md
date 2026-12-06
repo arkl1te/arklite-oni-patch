@@ -113,7 +113,7 @@ Display tab; **Reset All** puts every default back. The rest is only in the file
 | | `shinatama_hasegawa` | 0 | The same for Shinatama and Hasegawa |
 | | `mini_striker` | 0 | The same for Mini Striker (striker_dream_lab, the half-size Striker variation) |
 | | `daodan` | 0 | The Daodan for All mutator: every character, overhealed, gets Konoko's Daodan power (stronger blows) and no immunity, the same rules as Konoko's for every character, shown as Daodan particles (Konoko's on women, Muro's on men) |
-| | `no_weapons` | 0 | The No Weapons mutator: the map's weapons and the players' spawn weapons are left out (power-ups stay) |
+| | `no_weapons` | 0 | The No Weapons mutator: the map's weapons, ammo, energy cells and force fields and the players' spawn weapons are left out, and players spawn carrying none of them (hypos and phase cloaks stay) |
 | | `fast_screamer` | 0 | The Fast Screamer mutator: the Screaming Cannon's cell flies twice as fast |
 | | `fast_plasma` | 0 | The Fast Plasma mutator: the Plasma Rifle fires twice as fast |
 | | `bombs` | 0 | The Bombs For Days mutator: everyone dies as the Mad Bomber does, a blast three seconds later. With or without it, a bomb's body vanishes when it goes off and leaves a black scorch |
@@ -691,8 +691,10 @@ usual (`oni/common/level0_Final/`).
 
 In a network game every PC runs the same scripts at the same tick, so:
 
-- **Every PC must have the same global scripts.** Arklite compares them (`GameDataFolder\IGMD\global`)
-  as it compares level0, and a joiner whose differ is kept out and told why.
+- **A joiner plays with the host's global scripts.** When its `GameDataFolder\IGMD\global` differs
+  from the host's, it downloads the host's into `AE\cache\scripts-<hash>\` (kept for next time) and
+  runs those while it plays there; its own folder is never touched, and hosting or playing alone
+  uses it again. The host's level0, with the mod's models and textures, comes first, the same way.
 - The functions Arklite calls run in the game's tick, after the characters move; `ark_random` gives
   every PC the same numbers. Don't use anything that differs between PCs (the console, the time).
 - The host's mutators reach every PC with the lobby; a mod's mutator is saved in the host's

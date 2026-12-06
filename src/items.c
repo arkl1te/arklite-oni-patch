@@ -67,6 +67,8 @@ typedef u8 (ONI_FC *ObjectCallback)(u8 *obj, u32 param);
 
 #define MAX_ITEMS   256
 #define OBJ_PWRU_TYPE(o)    (*(u32 *)((o) + 0x2c))
+#define PWRU_AMMO           0      /* ballistic ammo clip */
+#define PWRU_CELL           1      /* energy cell */
 #define PWRU_SHIELD         3      /* force field */
 #define PWRU_INVISIBILITY   4      /* phase cloak */
 #define SPECIAL_RESPAWN_S   60     /* their respawn time (user, 2026-11-12) */
@@ -103,9 +105,14 @@ static Item *item_for(u8 *obj, u32 type)
 	return it;
 }
 
+static int g_left_weapons, g_left_powerups;   /* what No Weapons left out of this level: weapons; ammo, cells and force fields */
+
 static u8 ONI_FC weapon_from_object(u8 *obj, u32 param)
 {
-	if (net_mutator(NET_MUT_NO_WEAPONS)) return 1;   /* the No Weapons mutator: none made, none respawned (the item never "is there") */
+	if (net_mutator(NET_MUT_NO_WEAPONS)) {   /* the No Weapons mutator: none made, none respawned (the item never "is there") */
+		g_left_weapons++;
+		return 1;
+	}
 	u32 born[WP_WEAPON_SLOTS];
 	u8 used[WP_WEAPON_SLOTS];
 	Item *it = item_for(obj, OBJcType_WEAP);
@@ -134,6 +141,14 @@ static u8 ONI_FC weapon_from_object(u8 *obj, u32 param)
 
 static u8 ONI_FC powerup_from_object(u8 *obj, u32 param)
 {
+	/* No Weapons: no ammo, energy cells or force fields either (they're for guns); hypos and phase
+	 * cloaks stay. None made, none respawned, as for weapons */
+	if (net_mutator(NET_MUT_NO_WEAPONS) &&
+	    (OBJ_PWRU_TYPE(obj) == PWRU_AMMO || OBJ_PWRU_TYPE(obj) == PWRU_CELL || OBJ_PWRU_TYPE(obj) == PWRU_SHIELD)) {
+		OBJ_POWERUP(obj) = 0;
+		g_left_powerups++;
+		return 1;
+	}
 	Item *it = item_for(obj, OBJcType_PWRU);
 
 	OBJ_POWERUP(obj) = 0;
@@ -148,6 +163,7 @@ static u8 ONI_FC powerup_from_object(u8 *obj, u32 param)
 static u32 ONI_FC level_begin(void)
 {
 	g_nitems = 0;
+	g_left_weapons = g_left_powerups = 0;
 	g_delays_read = 0;
 	memset(g_player_fx, 0, sizeof g_player_fx);
 	g_zap = 0;
@@ -211,6 +227,8 @@ static void read_delays(void)
 		}
 	log_msg("items: %d placed items, %d with their own respawn time, the others %u s; %d force fields and cloaks %d s",
 	        g_nitems, listed, g_default_ticks / 60, specials, SPECIAL_RESPAWN_S);
+	if (g_left_weapons || g_left_powerups)
+		log_msg("items: No Weapons left out the map's %d weapons and %d ammo clips, energy cells and force fields", g_left_weapons, g_left_powerups);
 }
 
 /* ---- What a respawn looks and sounds like ------------------------------------------------ */

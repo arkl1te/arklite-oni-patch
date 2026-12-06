@@ -280,7 +280,7 @@ static void ONI_FC modal_update(void)
 {
 	int notches;
 
-	wm_timers_check();   /* timers of windows that are gone (live_menu.c) */
+	wm_check();   /* windows that are gone, and their timers (live_menu.c) */
 	WMrUpdate();
 	if (!g_old_proc) install_proc();
 	notches = g_wheel / WHEEL_DELTA;

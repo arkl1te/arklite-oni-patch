@@ -388,30 +388,101 @@ static TMtLevelFileEntry *mount_entry(int f, const int *reuse, int nreuse)
 	return e;
 }
 
+/* What keeps the map in CustomLevels\<folder> from being mounted here ("" when nothing does), and the
+ * game levels whose textures it names (level.ini [textures] levels). Nothing is changed. */
+static int mount_plan(const char *folder, u32 *levels, int *nlevels, char *why, u32 why_size)
+{
+	char path[MAX_PATH], list[128];
+
+	*nlevels = 0;
+	if (why_size) why[0] = 0;
+	fmt(path, "%sCustomLevels\\%s\\level.ini", g_dataDir, folder);
+	GetPrivateProfileStringA("textures", "levels", "", list, sizeof list, path);
+	for (const char *p = list; *p; ) {
+		u32 n = 0;
+
+		while (*p >= '0' && *p <= '9') n = n * 10 + (u32)(*p++ - '0');
+		while (*p && (*p < '0' || *p > '9')) p++;
+		if (!n || n > 126) continue;
+		if (*nlevels == MAX_TEXTURE_LEVELS) {
+			str_cpy(why, why_size, "it takes textures from too many of the game's levels");
+			return 0;
+		}
+		fmt(path, "%slevel%d_Final.dat", g_dataDir, n);
+		if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+			/* a quad with no texture crashes the game while loading */
+			char text[160];
+			fmt(text, "it needs level%d_Final.dat, which isn't in GameDataFolder", n);   /* (one popup line) */
+			str_cpy(why, why_size, text);
+			return 0;
+		}
+		levels[(*nlevels)++] = n;
+	}
+	return 1;
+}
+
+/* dir: a map's folder (ends with '\\'), as custom_game_folder_dir gives it. 1 when it can be mounted
+ * here; else why says what's missing (the Host page shows it) */
+int custom_game_map_problem(const char *dir, char *why, u32 why_size)
+{
+	u32 levels[MAX_TEXTURE_LEVELS], n = str_len(dir), from;
+	char folder[64];
+	int nlevels;
+
+	if (why_size) why[0] = 0;
+	if (n < 2) return 1;
+	for (from = n - 1; from > 0 && dir[from - 1] != '\\'; from--) ;
+	if (n - 1 - from >= sizeof folder) return 1;
+	for (u32 i = from; i < n - 1; i++) folder[i - from] = dir[i];
+	folder[n - 1 - from] = 0;
+	return mount_plan(folder, levels, &nlevels, why, why_size);
+}
+
+/* All or nothing: everything that can stop a mount is checked before the slot's files change. A
+ * mount that stopped halfway (2026-12-05: Versus naming level 31, which only one install had) left
+ * the map before's files in the slot behind the new ones, and the next load of the slot opened
+ * them all and crashed (0x44047e). */
 static int mount_custom_level(const CustomLevel *cl)
 {
-	int reuse[MAX_MOUNT_FILES], nreuse = 0, mounted;
-	u32 s = choose_slot();
-	char path[MAX_PATH], levels[128];
+	int reuse[MAX_MOUNT_FILES], nreuse = 0, mounted, nlevels, needed;
+	u32 levels[MAX_TEXTURE_LEVELS];
+	char path[MAX_PATH], why[200];
+	u32 s;
 
-	if ((int)s < 0) {
-		log_msg("mount: no free level slot");
+	if (!mount_plan(cl->folder, levels, &nlevels, why, sizeof why)) {
+		log_msg("mount: CustomLevels\\%s can't be mounted (level.ini's [textures]): %s", cl->folder, why);
 		return 0;
 	}
-
-	/* Entries left by a previous mount in this slot are reused. */
-	for (u32 i = 0; i < TMgLevelFileCount && nreuse < MAX_MOUNT_FILES; i++)
-		if ((TMgLevelFiles[i].file_index >> 25) == s) reuse[nreuse++] = i;
-
 	for (int f = 0; f < cl->nfiles; f++) {
-		TMtLevelFileEntry *e;
-
 		fmt(path, "%sCustomLevels\\%s\\%s", g_dataDir, cl->folder, cl->files[f]);
 		if (str_len(path) >= 0xff) {
 			log_msg("mount: path too long: %s", path);
 			return 0;
 		}
-		if (!(e = mount_entry(f, reuse, nreuse))) return 0;
+	}
+	s = choose_slot();
+	if ((int)s < 0) {
+		log_msg("mount: no free level slot");
+		return 0;
+	}
+
+	/* Entries left by a previous mount in this slot are reused; the ones still missing are made
+	 * now, parked on slot 127 (never loaded) until they're filled in below. */
+	for (u32 i = 0; i < TMgLevelFileCount && nreuse < MAX_MOUNT_FILES; i++)
+		if ((TMgLevelFiles[i].file_index >> 25) == s) reuse[nreuse++] = i;
+	needed = cl->nfiles + nlevels;
+	while (nreuse < needed) {
+		TMtLevelFileEntry *e = mount_entry(nreuse, reuse, nreuse);
+		if (!e) return 0;   /* (the entries made so far stay parked) */
+		e->ref[0] = 0;
+		e->file_index = (127u << 25) | 1;
+		reuse[nreuse++] = (int)(e - TMgLevelFiles);
+	}
+
+	for (int f = 0; f < cl->nfiles; f++) {
+		TMtLevelFileEntry *e = &TMgLevelFiles[reuse[f]];
+
+		fmt(path, "%sCustomLevels\\%s\\%s", g_dataDir, cl->folder, cl->files[f]);
 		str_cpy(e->ref, 0x100, path);
 		e->file_index = (((cl->hash[f] & 0xffffff) | (s << 24)) << 1) | 1;
 		log_msg("mount: slot %d <- %s (index 0x%08x)", s, path, e->file_index);
@@ -421,26 +492,11 @@ static int mount_custom_level(const CustomLevel *cl)
 	/* The game levels whose textures the map names. Each gets an index of its own: a file's
 	 * index says which file an instance is in, and these would all have the same suffix hash. */
 	g_ntextureRefs = 0;
-	fmt(path, "%sCustomLevels\\%s\\level.ini", g_dataDir, cl->folder);
-	GetPrivateProfileStringA("textures", "levels", "", levels, sizeof levels, path);
-	for (const char *p = levels; *p; ) {
-		u32 n = 0;
-		TMtLevelFileEntry *e;
+	for (int t = 0; t < nlevels; t++) {
+		TMtLevelFileEntry *e = &TMgLevelFiles[reuse[mounted]];
+		u32 n = levels[t];
 
-		while (*p >= '0' && *p <= '9') n = n * 10 + (u32)(*p++ - '0');
-		while (*p && (*p < '0' || *p > '9')) p++;
-		if (!n || n > 126) continue;
-		if (g_ntextureRefs == MAX_TEXTURE_LEVELS) {
-			log_msg("mount: too many texture levels");
-			return 0;
-		}
 		fmt(path, "%slevel%d_Final.dat", g_dataDir, n);
-		if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
-			/* a quad with no texture crashes the game while loading */
-			log_msg("mount: the map needs textures from %s, which isn't there", path);
-			return 0;
-		}
-		if (!(e = mount_entry(mounted, reuse, nreuse))) return 0;
 		str_cpy(e->ref, 0x100, path);
 		e->file_index = ((((0xa70000u + n) & 0xffffff) | (s << 24)) << 1) | 1;
 		g_textureRefs[g_ntextureRefs++] = e->ref;
@@ -1290,7 +1346,11 @@ static void start_selection(WMtWindow *main_menu, u32 selection)
 		if (index >= (u32)g_ncustom) return;
 		const CustomLevel *cl = &g_custom[index];
 		if (!mount_custom_level(cl)) {
+			/* (the Host page asks custom_game_map_problem first; whatever else stops a mount ends
+			 * here: no network game goes on over the level that was running) */
 			g_startSavePoint = -1;
+			if (selection & (SEL_HOST | SEL_JOIN)) net_menu_local();
+			mp_menu_confirm("Custom Game", "This map can't be loaded here (see Arklite's log).", "OK", 0);
 			return;
 		}
 		level = g_slot;

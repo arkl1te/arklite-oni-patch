@@ -1370,8 +1370,9 @@ int mp_menu_notice(int (*state)(const char **text, const char **button))
 }
 
 /* ---- A question with OK and Cancel (oni_4gb.c's switch) --------------------------------------- *
- * The same popup as the notice: a title, one line of text, the two buttons side by side. Returns 1
- * for the first (OK), 0 for the second (Cancel) or Esc, -1 when the popup couldn't be shown. */
+ * The same popup as the notice: a title, one line of text, the two buttons side by side (cancel 0:
+ * the first alone, in the middle, for a message). Returns 1 for the first (OK), 0 for the second
+ * (Cancel) or Esc, -1 when the popup couldn't be shown. */
 static const char *g_askTitle, *g_askText, *g_askOk, *g_askCancel;
 #define ASK_DIM_ALPHA 128   /* the dark layer over the page behind it: 50% (the popup itself has no fill: the Join
                              * page's lists and buttons showed through it, laptop 2026-11-30) */
@@ -1415,10 +1416,15 @@ static u8 ONI_FC ask_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 		WIN_STYLE(label) = (WIN_STYLE(label) & ~0x60000u) | 0x20000;   /* centered */
 		ui_set_frame(label, 20, 48, POPUP_W - 40, 20);
 		ui_set_text_fit(label, g_askText);
-		ui_set_frame(ok, x, 92, BUTTON_W, BUTTON_H);
-		ui_set_frame(cancel, x + BUTTON_W + gap, 92, BUTTON_W, BUTTON_H);
+		if (g_askCancel) {
+			ui_set_frame(ok, x, 92, BUTTON_W, BUTTON_H);
+			ui_set_frame(cancel, x + BUTTON_W + gap, 92, BUTTON_W, BUTTON_H);
+			ui_set_text(cancel, g_askCancel);
+		} else {
+			ui_set_frame(ok, (POPUP_W - BUTTON_W) / 2, 92, BUTTON_W, BUTTON_H);
+			WMrWindow_SetVisible(cancel, 0);
+		}
 		ui_set_text(ok, g_askOk);
-		ui_set_text(cancel, g_askCancel);
 		WMrWindow_SetFocus(ok);
 		return 1;
 	}
@@ -2072,7 +2078,7 @@ static const Mutator g_mutatorList[] = {
 	{ NET_CHARS_SHINATAMA, "Shinatama and Hasegawa", "Players may pick Shinatama and Hasegawa in the character menu (F2)." },
 	{ NET_CHARS_MINI_STRIKER, "Mini Striker", "Players may pick the half-size Mini Striker in the character menu (F2)." },
 	{ NET_MUT_DAODAN, "Daodan for All", "Overhealed, everyone gets Konoko's Daodan power." },
-	{ NET_MUT_NO_WEAPONS, "No Weapons", "No weapons in the map, and players spawn without one." },
+	{ NET_MUT_NO_WEAPONS, "No Weapons", "No weapons, ammo or force fields in the map; players spawn without them." },
 	{ NET_MUT_FAST_SCREAMER, "Fast Screamer", "The Screaming Cannon's Screaming Cell flies twice as fast." },
 	{ NET_MUT_FAST_PLASMA, "Fast Plasma", "The Plasma Rifle fires twice as fast." },
 	{ NET_MUT_FAST_BALL, "Fast Ball", "The Super Ball Gun's ball flies twice as fast." },
@@ -2555,6 +2561,16 @@ static u8 ONI_FC host_proc(WMtWindow *dialog, u32 msg, u32 p1, u32 p2)
 	if (msg == LBcMessage_DrawRow && id == ID_HOST_MODS) return (u8)mods_draw_row(p2);
 	if (msg != WMcMessage_Command) return 0;
 	if (code != WMcNotify_Click) return 1;
+	if (id == ID_HOST_GO || id == ID_HOST_DEDICATE) {   /* a map this Oni can't load isn't hosted (custom_game.c mount_plan) */
+		char dir[MAX_PATH], why[200], text[240];
+		if (g_hostMapDir && g_hostMapDir(g_hostSel, dir, sizeof dir) && !custom_game_map_problem(dir, why, sizeof why)) {
+			fmt(text, "%s.", why);
+			if (text[0] >= 'a' && text[0] <= 'z') text[0] -= 'a' - 'A';
+			log_msg("host: %s can't be hosted here: %s", dir, why);
+			mp_menu_confirm("This map can't be hosted here", text, "OK", 0);
+			return 1;
+		}
+	}
 	if (id == ID_HOST_GO) {
 		if (!host_read(dialog, name, &port, &players, &minutes, &score, &rules)) return 1;
 		/* Oni.exe (2 GB) with Oni-4GB.exe beside it: the hosting goes on there (oni_4gb.c) */

@@ -821,15 +821,18 @@ static long rb_probe_fault(EXCEPTION_POINTERS *ep)
 	return -1;   /* EXCEPTION_CONTINUE_EXECUTION, at rb_probe_fail */
 }
 
+static long rb_late_fault(EXCEPTION_POINTERS *ep);
+
 static long WINAPI rb_fault(EXCEPTION_POINTERS *ep)
 {
 	Engine *e = g_e;
 	u32 tid = GetCurrentThreadId();
 	long r;
 	/* the match's snapshots are off (rb_reset opened every page): any fault now is someone
-	 * else's. Handled, a real crash during the next level's load looped here forever (the Windows
-	 * joiner froze going back to the lobby after a match) */
-	if (!e || !e->active) return rb_probe_fault(ep);
+	 * else's, but on a candidate page still shut (rb_late_fault). Handled, a real crash during the
+	 * next level's load looped here forever (the Windows joiner froze going back to the lobby after
+	 * a match) */
+	if (!e || !e->active) return (r = rb_late_fault(ep)) ? r : rb_probe_fault(ep);
 	if (tid != e->main_tid) {
 		r = rb_fault_main(ep, tid);
 	} else {
@@ -1006,12 +1009,78 @@ static void rb_start(void)
 	        "other threads at the start (hashed in %u ms)", e->noni, e->nregs, pages * 4, e->nforeign_pages, hash_t0);
 }
 
+/* A candidate page the system says is shut (no access, read-only, execute or execute-read), or 0 */
+static int rb_page_shut(u32 p)
+{
+	MEMORY_BASIC_INFORMATION m;
+	if (VirtualQuery((const void *)(p << PAGE_SHIFT), &m, sizeof m) != sizeof m || m.State != MEM_COMMIT || (m.Protect & PAGE_GUARD))
+		return 0;
+	u32 k = m.Protect & 0xff;
+	return k == 0x01 || k == 0x02 || k == 0x10 || k == 0x20;
+}
+
+/* ---- Pages left shut after the match ------------------------------------------------------- *
+ * Test build a0f93a6 (2026-12-05): a Windows joiner faulted writing 0x...a000 (Arklite+16df,
+ * memset) as the level reloaded for the warm-up after a match, right after "snapshots off":
+ * mods_level_begin clearing g_blow_watch (.tstate) ran into the section's next page, still shut
+ * by the match's protection or watch (a fault after the reset is no one's: a crash). Which of
+ * them left it shut isn't known. So the reset asks the system for every candidate page's
+ * protection after opening what it knows of, opens any page still shut (logged, with the flags
+ * the engine had for it), and a fault on a candidate page after the reset opens it the same way
+ * (once a page: a fault on a page that is open goes on to the other handlers). */
+static u32 g_late_logs;
+
+static void rb_open_rest(void)
+{
+	Engine *e = g_e;
+	MEMORY_BASIC_INFORMATION m;
+	u32 opened = 0, first = 0, flags = 0, old;
+	for (u32 i = 0; i < e->nregs; i++) {
+		const Region *r = &e->regs[i];
+		u32 a = r->base, end = r->base + r->size;
+		while (a < end && VirtualQuery((const void *)a, &m, sizeof m) == sizeof m && m.RegionSize) {
+			u32 next = (u32)m.BaseAddress + m.RegionSize, k = m.Protect & 0xff;
+			if (next > end) next = end;
+			if (m.State == MEM_COMMIT && !(m.Protect & PAGE_GUARD) && (k == 0x01 || k == 0x02 || k == 0x10 || k == 0x20))
+				for (u32 p = a >> PAGE_SHIFT; p < next >> PAGE_SHIFT; p++) {
+					if (!(e->flag[p] & PF_CAND)) continue;
+					if (!VirtualProtect((void *)(p << PAGE_SHIFT), 0x1000, e->flag[p] & PF_EXEC ? 0x40 : 0x04, &old)) continue;
+					if (!opened++) first = p << PAGE_SHIFT;
+					flags |= e->flag[p];
+					e->flag[p] &= ~(PF_WATCH | PF_PROT);
+				}
+			a = next;
+		}
+	}
+	if (opened)
+		log_msg("rollback: %u candidate page(s) were still shut after the match's protection came off (the first %08x, engine flags "
+		        "%02x, gap %u, %u runs last): opened", opened, first, flags, e->gap, e->last_runs);
+}
+
+/* rb_fault after the reset: a candidate page still shut is opened (see above) */
+static long rb_late_fault(EXCEPTION_POINTERS *ep)
+{
+	Engine *e = g_e;
+	EXCEPTION_RECORD *r = ep->record;
+	u32 p, old;
+	if (!e || r->code != 0xc0000005u || r->nparams < 2) return 0;
+	p = r->info[1] >> PAGE_SHIFT;
+	if (p >= PAGES || !(e->flag[p] & PF_CAND) || !rb_page_shut(p)) return 0;
+	if (!VirtualProtect((void *)(p << PAGE_SHIFT), 0x1000, e->flag[p] & PF_EXEC ? 0x40 : 0x04, &old)) return 0;
+	if (g_late_logs++ < 8)
+		log_msg("rollback: page %08x was shut after the match (protection %02x, engine flags %02x, %s at %08x on thread %u): opened",
+		        p << PAGE_SHIFT, old, e->flag[p], r->info[0] == 1 ? "write" : "read", r->info[1], GetCurrentThreadId());
+	e->flag[p] &= ~(PF_WATCH | PF_PROT);
+	return -1;   /* EXCEPTION_CONTINUE_EXECUTION */
+}
+
 static void rb_reset(const char *why)
 {
 	if (!g_e->active) return;
 	rb_amb_flush();
 	rb_unwatch();
 	if (g_e->nruns) rb_unprotect();
+	rb_open_rest();
 	g_e->gap = g_e->nreprot = g_e->reprot_over = 0;
 	log_msg("rollback: snapshots off (%s); %d pages were known, %d KB taken during the match followed, %d KB given back "
 	        "dropped, %d broken particle lists cut, ACM memory in known pages %d times, %d freed addresses taken again, %d KB of "

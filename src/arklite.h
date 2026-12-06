@@ -150,6 +150,7 @@ u32  custom_game_debug_spawn(void);              /* ARKLITE_SPAWN's object id wh
 const char *custom_game_level_name(u32 level);   /* the custom level's name (level.ini), or 0 */
 int  custom_game_has_folder(const char *folder);  /* CustomLevels\<folder> holds a level */
 int  custom_game_folder_dir(const char *folder, char *out, u32 size);   /* its folder (ends with '\\'), 1 if it holds a level */
+int  custom_game_map_problem(const char *dir, char *why, u32 why_size);   /* 1: the map in dir can be mounted here; else why */
 /* The map a /callvote names (folder or level.ini name, whole, else a unique start): 1 found, 0 none,
  * -1 more than one (name and name2: two of them) */
 int  custom_game_find_map(const char *what, char *folder, u32 fsize, char *name, u32 nsize, char *name2, u32 n2size,
@@ -1058,6 +1059,8 @@ int  bsl_tick_change_ok(void);       /* a tick-state variable may change now (no
 void mods_install(void);
 void mods_bsl_register(void);
 void mods_level_begin(void);
+void mods_global_dir(const char *dir);   /* the global scripts' folder below AE (ends with '\\'); 0: this PC's own (net.c) */
+int  mods_global_dir_ok(void);            /* Oni can be pointed at another folder */
 void mods_tick(void);
 int  mods_mutator_count(void);
 const char *mods_mutator_id(int i);
@@ -1138,12 +1141,12 @@ int  mutators_jammed(const u8 *c, int *drops, int *reloads);   /* c's gun in han
 u8 *ONI_FC lockstep_p3_create_particle(u8 *cls, u32 time);
 u8 *ONI_FC lockstep_p3_create_effect(void *spec, void *data);
 u8 ONI_FC lockstep_p3_send_event(u8 *cls, u8 *particle, u32 event, float time);
-void wm_timers_check(void);                         /* live_menu.c: before every WMrUpdate */
+void wm_check(void);   /* live_menu.c: before every WMrUpdate: gone windows still in the desktop list, active, focused or timed */
 u32  lockstep_sounds_moved(void);                     /* net.c: one-shot sounds a late input moved, not played twice */
 void lockstep_glass_rewound(void);                    /* rollback.c: after every restore (lockstep.c "Broken glass") */
 void lockstep_decor_level_log(void);                  /* every tick (lockstep.c), after the game's */
 int  mutators_body_gone(const u8 *c);      /* a player whose bomb went off: not drawn */
-void players_spawn_weapons(int blank);     /* players.c: the spawn placements' weapons blanked (1) or back (0) */
+int  players_spawn_weapons(int blank);     /* players.c: the spawn placements' weapons, ammo and force fields blanked (1: how many counts weren't 0) or back (0) */
 
 /* ---- regen.c ----------------------------------------------------------------------------- */
 

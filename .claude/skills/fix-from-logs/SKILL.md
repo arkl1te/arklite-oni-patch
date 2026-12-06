@@ -85,10 +85,14 @@ so you can check a log by hand:
   2026-11-14: 11 more FPS Daodan logs (0.5.0) and 38 more AE runs. All 11 had both `patch 0x40d018`
   lines or the `character limits` line; the `e80001b8` ones had no `flare depth` line and no
   `net: Arklite source` line (never in a network game), so don't wait for either.
+  2026-12-05: a new FPS Daodan build (`Daodan 02abc7f8`, 3 logs of 0.7.0 and 0.8.0 test builds, among
+  48 checked, 45 AE) logs the line at another site, `character limits: Daodan site 0x7c0f654a changed
+  (03b80a75), skipped`, and none of the other three lines; its settings value is AE's `811c9dc4`. The
+  site's address isn't fixed: the checker takes any.
 - **Backing evidence**, never enough on its own, from `net: Arklite source …, Daodan <x>, its
   settings <y>, …`:
   - `<x>` is the Daodan fingerprint. AE's is `c68fc0f5`. FPS Daodan builds seen so far: `7d353bac`,
-    `a2998938`, `b107fdc7`. Every FPS Daodan build has its own.
+    `a2998938`, `b107fdc7`, `02abc7f8` (2026-12-05). Every FPS Daodan build has its own.
   - `<y>` is `bd36f39b` in FPS Daodan logs (one had `ede5cf83`, 2026-11-14) and `811c9dc4` in every
     AE log seen. But editing daodan.ini changes it on AE too.
 - **AE** when the AE character-limits line is there, no FPS Daodan line is, and any Daodan

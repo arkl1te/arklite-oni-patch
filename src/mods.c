@@ -152,6 +152,8 @@ typedef u8 (ONI_FC *ObjectVisitor)(u8 *, u32);
 #define GLOBAL_FAILURE_RETURN    0x50ff55
 
 #define GLOBAL_DIR               "GameDataFolder\\IGMD\\global\\"
+#define GLOBAL_REF_MOV           0x50fe94   /* mov edx, "IGMD\\global" (0x55737c): the folder Oni loads the global scripts from */
+#define GLOBAL_REF_STOCK         0x55737c
 #define NAME_MAX                 32
 #define FUNCTION_MAX             64
 #define ITEMS_MAX                16
@@ -1139,6 +1141,30 @@ void mods_bsl_register(void)
 	log_msg("mods: script commands registered (ark_item_*, ark_on_*, ark_random, ark_mutator_*, ark_chr_*, ark_furniture_shake)");
 }
 
+/* The global scripts in use: this PC's own (GLOBAL_DIR), or a host's while playing there (net.c
+ * "Mods' scripts download": AE\\cache\\scripts-<hash>\\). g_global_dir is below AE and ends with '\\';
+ * g_global_ref is the same folder below GameDataFolder, where Oni looks (GLOBAL_REF_MOV). */
+static int g_global_ref_ok;             /* Oni reads g_global_ref (patch_global_ref) */
+static char g_global_dir[96] = GLOBAL_DIR;
+static char g_global_ref[96] = "IGMD\\global";
+
+/* dir: a folder below AE that ends with '\\' (0: this PC's own again). The next level load reads
+ * the scripts there (Oni's and read_mod_files). */
+void mods_global_dir(const char *dir)
+{
+	u32 n;
+	if (!dir || !dir[0] || str_len(dir) + 4 >= sizeof g_global_ref) {
+		str_cpy(g_global_dir, sizeof g_global_dir, GLOBAL_DIR);
+		str_cpy(g_global_ref, sizeof g_global_ref, "IGMD\\global");
+	} else {
+		str_cpy(g_global_dir, sizeof g_global_dir, dir);
+		fmt(g_global_ref, "..\\%s", dir);
+		n = str_len(g_global_ref);
+		if (n && g_global_ref[n - 1] == '\\') g_global_ref[n - 1] = 0;
+	}
+	log_msg("mods: global scripts from %s", g_global_dir);
+}
+
 static int read_text(const char *path)
 {
 	HANDLE f = CreateFileA(path, 0x80000000u, 1, 0, 3, 0, 0);
@@ -1206,7 +1232,7 @@ static void read_mod_file(const char *file)
 		n++;
 	}
 	f->stem[n] = 0;
-	fmt(path, GLOBAL_DIR "%s", file);
+	fmt(path, "%s%s", g_global_dir, file);
 	if (!read_text(path)) return;
 	fmt(f->main, "%s_main", f->stem);
 	f->has_main = find_text(g_text, f->main) != 0;
@@ -1231,7 +1257,10 @@ static void read_mod_files(void)
 	WIN32_FIND_DATAA fd;
 	int n = 0;
 	g_mod_file_count = g_mod_mutator_count = 0;
-	HANDLE h = FindFirstFileA(GLOBAL_DIR "*.bsl", &fd);
+	char pattern[MAX_PATH];
+	HANDLE h;
+	fmt(pattern, "%s*.bsl", g_global_dir);
+	h = FindFirstFileA(pattern, &fd);
 	if (h == INVALID_HANDLE_VALUE) return;
 	do
 		if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && n < MOD_FILES_MAX) str_cpy(names[n++], MAX_PATH, fd.cFileName);
@@ -1293,6 +1322,21 @@ static int patch_jump(u32 at, const u8 *expected, u32 n, void *to)
 	return 1;
 }
 
+static int patch_global_ref(void)
+{
+	u8 stock[5] = { 0xba };
+	u32 stock_ref = GLOBAL_REF_STOCK, ref = (u32)g_global_ref;
+	memcpy(stock + 1, &stock_ref, 4);
+	if (!code_matches(GLOBAL_REF_MOV, stock, sizeof stock)) {
+		log_msg("mods: 0x%x changed, not patched: a host's global scripts can't be used here", GLOBAL_REF_MOV);
+		return 0;
+	}
+	patch_write(GLOBAL_REF_MOV + 1, &ref, 4);
+	return 1;
+}
+
+int mods_global_dir_ok(void) { return g_global_ref_ok; }
+
 static int patch_table_read(void)
 {
 	static const u8 stock[] = { 0x8b, 0x0c, 0x8d, 0xf8, 0x88, 0x55, 0x00 };
@@ -1311,6 +1355,8 @@ void mods_install(void)
 	int ok = 1;
 	refresh_prompt_names();
 	read_mod_files();
+	g_global_ref_ok = patch_global_ref();
+	ok &= g_global_ref_ok;
 	ok &= patch_table_read();
 	ok &= patch_byte(RECEIVABLE_TYPE_JUMP + 1, 0x6d, 0x68);
 	ok &= patch_byte(GLOBAL_FAILURE_RETURN, 0x74, 0xeb);

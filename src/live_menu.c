@@ -597,7 +597,7 @@ static float __stdcall help_volume_down(float volume)
 #define WMrUpdate_              0x477070
 static const u32 g_wm_update_calls[] = { 0x4d4688, 0x4d2dff, 0x4d2ee1 };   /* (0x468ad4: menu_wheel.c's modal_update) */
 
-void wm_timers_check(void)
+static void wm_timers_check(void)
 {
 	static u32 logs;
 	u32 *t = WMgTimers;
@@ -615,10 +615,104 @@ void wm_timers_check(void)
 	}
 }
 
+/* ---- Windows still named after their delete ---------------------------------------------- *
+ * WMrWindow_Delete (0x474950) only marks a window gone in the window table; its memory is freed
+ * when its number is taken again (0x4751e7) or by the level unload's sweep (0x476ad0, from
+ * 0x505571). Before marking it, the delete activates the top-level window beside it, and that
+ * activation can bring the closing window (or its dialog) back into the desktop's list, the
+ * active window (0x5ea4c8) still: photo.c drop_menus has the case, a crash at 0x474859. The test
+ * build a0f93a6 (2026-12-05) crashed three Windows joiners at the reload after a match or warm-up:
+ * the loading popup's WMrWindow_New walked the desktop's list into freed memory (0x4753ba, reading
+ * 3d64b004 and 20937164) or activated past a freed active window (0x474722, reading 00b4e580 +0x24).
+ * Before each WMrUpdate (every frame, menus' modal loops too) and before the unload's sweep, a
+ * window in the desktop's list, the active one, the focus (0x5e999c) or 0x5e9978 that isn't in the
+ * window table any more is taken out: the list joined around it, the others set to 0, then the
+ * first shown window (the one in front) activated; logged with its number and id. The table is
+ * searched for the address, so a gone window's memory is read only for its links, which the delete
+ * left as they were. */
+#define WMgActive               (*(WMtWindow **)0x5ea4c8)
+#define WMgFocus                (*(WMtWindow **)0x5e999c)
+#define WMgMouseWindow          (*(WMtWindow **)0x5e9978)   /* (the delete sends it 0x30 and clears it) */
+#define WMgDesktopWindow        (*(WMtWindow **)0x5e9970)
+#define WMcTableWindows         255                          /* 0x5e99b0..0x5ea1a8 */
+#define WMrWindow_Activate      ((WMtWindow *(ONI_FC *)(WMtWindow *))0x4746d0)
+#define WIN_PREV_(w)            (*(WMtWindow **)((u8 *)(w) + 0))
+#define WIN_NUMBER_(w)          (*(u32 *)((u8 *)(w) + 0x24))
+
+static int wm_live(const WMtWindow *w)
+{
+	for (u32 k = 0; k < WMcTableWindows; k++)
+		if ((WMgWindowTable[k * 2] & 1) && WMgWindowTable[k * 2 + 1] == (u32)w) return 1;
+	return 0;
+}
+
+static u32 g_wm_gone_logs;
+
+static void wm_gone_log(const char *what, WMtWindow *w, int read)
+{
+	if (g_wm_gone_logs++ >= 8) return;
+	if (read)
+		log_msg("live menu: %s %08x (number %u, id %u), a window that's gone%s: taken out", what, (u32)w, WIN_NUMBER_(w), WIN_ID(w),
+		        net_active() ? " (in a network game)" : "");
+	else
+		log_msg("live menu: %s %08x, a window that's gone%s: set to none", what, (u32)w, net_active() ? " (in a network game)" : "");
+}
+
+static void wm_windows_check(void)
+{
+	WMtWindow *desktop = WMgDesktopWindow, *prev = 0, *front = 0, *w;
+	int n = 0;
+
+	if (!desktop) return;
+	for (w = WIN_FIRSTCHILD(desktop); w && n < 256; n++) {
+		WMtWindow *next = WIN_NEXT(w);
+		if (wm_live(w)) {
+			prev = w;
+			if (WIN_VISIBLE(w) && !front) front = w;
+			w = next;
+			continue;
+		}
+		wm_gone_log("the desktop's list held", w, 1);
+		if (prev) WIN_NEXT(prev) = next;
+		else WIN_FIRSTCHILD(desktop) = next;
+		if (next) WIN_PREV_(next) = prev;
+		w = next;
+	}
+	if (WMgFocus && !wm_live(WMgFocus)) {
+		wm_gone_log("the focus was", WMgFocus, 0);
+		WMgFocus = 0;
+	}
+	if (WMgMouseWindow && !wm_live(WMgMouseWindow)) {
+		wm_gone_log("0x5e9978 was", WMgMouseWindow, 0);
+		WMgMouseWindow = 0;
+	}
+	if (WMgActive && !wm_live(WMgActive)) {
+		wm_gone_log("the active window was", WMgActive, 0);
+		WMgActive = 0;
+		if (front) WMrWindow_Activate(front);
+	}
+}
+
+void wm_check(void)
+{
+	wm_windows_check();
+	wm_timers_check();
+}
+
 static void ONI_FC wm_update_checked(void)
 {
-	wm_timers_check();
+	wm_check();
 	((void (ONI_FC *)(void))WMrUpdate_)();
+}
+
+/* The level unload's sweep of gone windows (0x476ad0 from 0x505571): checked first, so nothing
+ * names a window whose memory it frees (a reload can follow a delete within one frame) */
+#define WMrWindow_SweepGone     0x476ad0
+#define ONcUnload_SweepCall     0x505571
+static void ONI_FC wm_sweep_checked(void)
+{
+	wm_check();
+	((void (ONI_FC *)(void))WMrWindow_SweepGone)();
 }
 
 void live_menu_install(void)
@@ -677,8 +771,10 @@ void live_menu_install(void)
 	{
 		u32 i, n = sizeof g_wm_update_calls / sizeof *g_wm_update_calls;
 		for (i = 0; i < n && call_target(g_wm_update_calls[i]) == WMrUpdate_; i++) {}
-		if (i < n) log_msg("live menu: UI update call 0x%x changed: timers of gone windows aren't checked", g_wm_update_calls[i]);
+		if (i < n) log_msg("live menu: UI update call 0x%x changed: gone windows and their timers aren't checked", g_wm_update_calls[i]);
 		else for (i = 0; i < n; i++) patch_call(g_wm_update_calls[i], WMrUpdate_, (u32)wm_update_checked);
+		if (!patch_call(ONcUnload_SweepCall, WMrWindow_SweepGone, (u32)wm_sweep_checked))
+			log_msg("live menu: the level unload's window sweep 0x%x changed: gone windows aren't checked before it", ONcUnload_SweepCall);
 	}
 	log_msg("live menu: in multiplayer games the game keeps running behind the pause menu");
 }

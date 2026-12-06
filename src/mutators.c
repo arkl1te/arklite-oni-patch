@@ -6,8 +6,11 @@
  * in the tick (mutators_tick, lockstep.c), so every PC, replay and rollback does the same.
  *
  * No Weapons (NET_MUT_NO_WEAPONS): items.c makes none of the map's WEAP items (nor respawns
- * them), and the player spawn placements' weapon (CHAR OSD weapon_class_name, object +0x90, after
- * flags +0x2c, class +0x30, name +0x70) is blanked for the level (players.c players_spawn_weapons).
+ * them), nor its ammo clips, energy cells or force fields (PWRU types 0, 1, 3: they're for guns;
+ * hypos and phase cloaks stay); the player spawn placements' weapon (CHAR OSD weapon_class_name,
+ * object +0x90, after flags +0x2c, class +0x30, name +0x70) is blanked for the level, and their
+ * inventory's ammo, cells and force field, carried and dropped at death (players.c
+ * players_spawn_weapons). Until 2026-12-05 the ammo and force fields stayed in the map.
  *
  * Fast Screamer (NET_MUT_FAST_SCREAMER): the Screaming Cell (w9_scr_p01) flies twice as fast. Its
  * Update event sets its speed every tick with SetVelocity (action type 52, Speed 20 in its own
@@ -690,8 +693,9 @@ void mutators_level(void)
 	g_scorch = P3rGetParticleClass(SCORCH_DECAL);
 	if (!multiplayer_map()) return;
 	if (net_mutator(NET_MUT_NO_WEAPONS)) {
-		players_spawn_weapons(1);
-		log_msg("mutators: No Weapons: none in the map, players spawn without one");
+		int had = players_spawn_weapons(1);
+		log_msg("mutators: No Weapons: no weapons, ammo or force fields in the map, players spawn without them "
+		        "(%d ammo, cell or force field counts at the spawns set to 0)", had);
 	}
 	if (net_mutator(NET_MUT_FAST_SCREAMER) && (g_cell_speed = cell_speed())) {
 		g_cell_stock = *g_cell_speed;

@@ -175,7 +175,7 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           38   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+#define PROTO           39   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
                                  28: and a sequence number with the receiver's counts ("Lost input packets");
                                  29: their inputs as changes ("Inputs as changes"); 30: packed ("Compact input packets");
                                  31: the Short Grabs mutator (NET_MUT_SHORT_GRABS); 32: One Moveset, the Female
@@ -185,7 +185,8 @@ typedef unsigned long long u64;
                                  (NET_PLAYER_SLOTS 9: two bytes of players a tick in PKT_HIST) and word 11's new layout
                                  (arklite.h), roadmap step 1 B; 36: the host's map list for the F1 screen's Call Vote
                                  page (PKT_VMAPS, "Map list for votes"); 38: the host's deadline for late inputs
-                                 (WIRE_OWN, "A slow player pays") */
+                                 (WIRE_OWN, "A slow player pays");
+                                 39: LOBBY says the host's mods' scripts (mods), which a joiner downloads ("Mods' scripts download") */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -374,6 +375,7 @@ typedef struct {
 	char note[64];         /* with refused NETBAD_KICKED: why, and for how long */
 	u32 spectators;        /* the spectators' places taken (protocol 24; /spectate asks only when one is free) */
 	u32 places;            /* the players' places taken (a spectator's /join asks only when one is free) */
+	u32 mods;              /* with refused NETBAD_MODS: the host's global scripts' hash (protocol 39) */
 	u32 move_done;         /* the receiver's last move (PktHello.move) the host did or refused */
 	u32 next_level;        /* the level slot every PC reloads into next (protocol 25, "Level slots"; 0: this one) */
 } PktLobby;
@@ -1333,7 +1335,8 @@ static const char *const g_file_names[NFILES] = {
 	"GameDataFolder\\level0_Final.dat", "GameDataFolder\\level0_Final.raw",
 };
 static u32 g_files[NFILES];
-static u32 g_mods_hash;
+static u32 g_mods_hash;             /* the global scripts in use: this PC's own, or a host's ("Mods' scripts download") */
+static u32 g_mods_own;              /* GameDataFolder\IGMD\global's */
 static u32 hash_tree(const char *dir, const char *rel, int depth);
 static u32 g_dll_hash, g_map_hash;
 
@@ -1374,7 +1377,7 @@ static void hash_files(void)
 	g_files[1] = hash_words(g_files[1] ^ 1, (const u8 *)section, n);
 	g_files[2] = hash_file("GameDataFolder\\level0_Final.dat");
 	g_files[3] = hash_file("GameDataFolder\\level0_Final.raw");
-	g_mods_hash = hash_tree("GameDataFolder\\IGMD\\global\\", "", 0);
+	g_mods_hash = g_mods_own = hash_tree("GameDataFolder\\IGMD\\global\\", "", 0);
 	g_dll_hash = ARKLITE_GAME_HASH;
 	log_msg("net: Arklite source %08x (game code %08x, client side %08x), Daodan %08x, its settings %08x, level0 %08x %08x, "
 	        "mods' scripts %08x", (u32)ARKLITE_SRC_HASH, g_dll_hash, (u32)ARKLITE_CLIENT_HASH, g_files[0], g_files[1], g_files[2],
@@ -2574,6 +2577,7 @@ static void send_lobby_addr(const SOCKADDR_IN *to, int slot, int go, u32 refused
 	p.capacity = capacity();
 	p.level0[0] = g_files[2];
 	p.level0[1] = g_files[3];
+	p.mods = g_mods_hash;
 	p.session = g_go_session;
 	p.warm = g_warm;
 	p.in_match = g_state != S_LOBBY && !g_warm;
@@ -3774,6 +3778,7 @@ static void on_input(int l, const u8 *b, u32 size)
 #define L0_SET          0x10000u     /* MAP_LIST_REQ / MAP_REQ "level" for the host's level0 pair (see "level0 download") */
 #define L0_SIG          0x10001u     /* ...for the pair's block lists (see "level0 sync") */
 #define L0_BASES        0x10002u     /* ...for the pairs the host can make a level0 patch from (see "level0 patches") */
+#define MODS_SET        0x10003u     /* ...for the host's global scripts (see "Mods' scripts download") */
 #define L0_PATCH        0x10010u     /* ...+ one's index in that list: the patches from it */
 #define L0P_ASK_MS      3000         /* a joiner's wait for the L0_BASES list (an older host never answers) */
 #define L0P_WAIT_MS     120000       /* ...and for the host to make the patches */
@@ -4147,6 +4152,80 @@ static void zs_serve_ranges(const PktL0Req *q, const SOCKADDR_IN *to)
 	}
 }
 
+/* ---- Mods' scripts download ----------------------------------------------------------------- *
+ * The global scripts (GameDataFolder\IGMD\global, TECHNICAL.md "Mods: global scripts") run in the
+ * game's tick, so every PC needs the same ones, as with level0 and the map; and as with those, a
+ * joiner that has others gets the host's (2026-12-05: a server with Soda Cans installed turned
+ * every player without it away, and the map download behind that refusal never started). The
+ * host's LOBBY refusal carries its scripts' hash (mods); the joiner reloads the level, and that
+ * load (level_load) uses AE\cache\scripts-<hash>\ when it holds exactly those files, or first
+ * downloads them there the way a map comes (map_download_to, the "level" MODS_SET: every file
+ * of the host's folder). Oni and mods.c then read the scripts from that folder (mods_global_dir)
+ * while this PC plays on that host; hosting or playing alone is on this PC's own again, which
+ * were never touched. A host without global scripts has the hash 0: an empty folder. The models
+ * and textures a mod's script names are in the host's level0, which came before. */
+static char g_mods_dir[40];            /* the cache folder of the scripts this PC switched to ("": its own); ends with '\\' */
+static u32 g_mods_want, g_mods_tried, g_mods_tried_set, g_mods_pending, g_mods_fetch;
+
+/* The folder the scripts in use are in (ends with '\\') */
+static const char *mods_dir_now(void) { return g_mods_dir[0] ? g_mods_dir : "GameDataFolder\\IGMD\\global\\"; }
+
+static void mods_serve(const u8 *buf, u32 n, const SOCKADDR_IN *to)
+{
+	static MapFile *files;
+	static u32 nfiles, listed_for, index = 0xffffffffu;
+	static int listed, ok;
+	static HANDLE file = INVALID_HANDLE_VALUE;
+	const PktHead *h = (const PktHead *)buf;
+	char path[1024];
+
+	if (!g_hashed) return;
+	if (!files) files = VirtualAlloc(0, MAP_MAX_FILES * sizeof(MapFile), 0x3000, 4);
+	if (!files) return;
+	if (!listed || listed_for != g_mods_hash) {
+		if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+		file = INVALID_HANDLE_VALUE;
+		index = 0xffffffffu;
+		nfiles = 0;
+		ok = list_tree(mods_dir_now(), "", 0, files, &nfiles);
+		listed = 1;
+		listed_for = g_mods_hash;
+		log_msg("net: mods' scripts download: %d files in %s%s", nfiles, mods_dir_now(),
+		        ok ? "" : " (too many files or a path too long: joiners can't download them)");
+	}
+	if (!ok) return;
+	if (h->type == PKT_MAP_LIST_REQ && n >= sizeof(PktMapListReq)) {
+		const PktMapListReq *q = (const PktMapListReq *)buf;
+		static u32 last_log;
+		PktMapList p;
+		if (!q->first && GetTickCount() - last_log > LOST_MS) {
+			const u8 *ip = (const u8 *)&to->addr;
+			log_msg("net: %d.%d.%d.%d:%d is downloading this PC's mods' scripts", ip[0], ip[1], ip[2], ip[3], ntohs(to->port));
+			last_log = GetTickCount();
+		}
+		memset(&p, 0, sizeof p);
+		head(&p.h, PKT_MAP_LIST);
+		p.level = MODS_SET;
+		p.map = g_mods_hash;
+		p.total = nfiles;
+		p.first = q->first;
+		for (u32 i = q->first; i < nfiles && p.count < MAP_LIST_PAGE; i++) p.f[p.count++] = files[i];
+		send_to(&p, sizeof p, to);
+	} else if (h->type == PKT_MAP_REQ && n >= sizeof(PktMapReq)) {
+		const PktMapReq *q = (const PktMapReq *)buf;
+		if (q->file >= nfiles || !q->count || q->count > MAP_REQ_MAX) return;
+		if (file == INVALID_HANDLE_VALUE || index != q->file) {
+			if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+			fmt(path, "%s%s", mods_dir_now(), files[q->file].path);
+			file = CreateFileA(path, 0x80000000 /* GENERIC_READ */, 3, 0, 3 /* OPEN_EXISTING */, 0x80, 0);
+			index = q->file;
+			if (file == INVALID_HANDLE_VALUE) log_msg("net: mods' scripts download: can't open %s", path);
+		}
+		if (file == INVALID_HANDLE_VALUE) return;
+		send_chunks(file, files[q->file].size, q, to);
+	}
+}
+
 static void l0p_serve(const u8 *buf, u32 n, const SOCKADDR_IN *to, u32 level);   /* ("level0 patches") */
 
 static void map_serve(const u8 *buf, u32 n, const SOCKADDR_IN *to)
@@ -4165,6 +4244,10 @@ static void map_serve(const u8 *buf, u32 n, const SOCKADDR_IN *to)
 	if (n >= sizeof *h + 4 && (*(const u32 *)(buf + sizeof *h) == L0_BASES ||
 	                           *(const u32 *)(buf + sizeof *h) - L0_PATCH < L0P_BASES)) {   /* (level0 patches) */
 		l0p_serve(buf, n, to, *(const u32 *)(buf + sizeof *h));
+		return;
+	}
+	if (n >= sizeof *h + 4 && *(const u32 *)(buf + sizeof *h) == MODS_SET) {   /* ("Mods' scripts download") */
+		mods_serve(buf, n, to);
 		return;
 	}
 	if (!map_can_serve()) return;
@@ -4370,6 +4453,81 @@ static int level0_swap_start(const u32 *want)
 	g_load_step = "Getting the host's level0";
 	reload_level(level, 0);
 	return 1;
+}
+
+static int map_download_to(u32 level, const char *dir, const char *folder);
+static const char *g_dl_why;
+
+/* From the host's LOBBY refusal for the mods' scripts ("Mods' scripts download"): reload the
+ * level, whose load switches to the host's (downloading them first when they aren't in AE\cache).
+ * Tried once per host's scripts, until this PC leaves from the menu. */
+static int mods_swap_start(u32 want)
+{
+	u32 level = g_level;
+	char dir[40];
+
+	if (g_mods_tried_set && g_mods_tried == want) return 0;
+	g_mods_tried_set = 1;
+	g_mods_tried = want;
+	if (!mods_global_dir_ok()) {
+		log_msg("net: the host's mods' scripts (%08x) can't be used by this Oni (see \"mods:\" above)", want);
+		return 0;
+	}
+	g_mods_want = want;
+	fmt(dir, "cache\\scripts-%08x\\", want);
+	if (want == g_mods_own) {
+		log_msg("net: the host has this PC's own mods' scripts: reloading level %d with them", level);
+		g_mods_pending = 1;
+	} else if ((want || GetFileAttributesA(dir) != INVALID_FILE_ATTRIBUTES) && hash_tree(dir, "", 0) == want) {
+		log_msg("net: the host's mods' scripts are in %s: reloading level %d with them", dir, level);
+		g_mods_pending = 1;
+	} else {
+		log_msg("net: the host's mods' scripts (%08x) aren't in %s: reloading level %d to download them", want, dir, level);
+		g_mods_fetch = 1;
+	}
+	session_end("switching to the host's mods' scripts");
+	g_load_step = "Getting the host's mods";
+	reload_level(level, 0);
+	return 1;
+}
+
+/* level_load's part: the scripts the next level runs. Before Oni opens the level's files: its
+ * scripts load after them, and mods.c reads the folder when the level begins. */
+static void mods_swap_load(void)
+{
+	char dir[40], abs[MAX_PATH], folder[40];
+
+	if (g_mods_fetch) {
+		g_mods_fetch = 0;
+		fmt(dir, "cache\\scripts-%08x\\", g_mods_want);
+		fmt(folder, "scripts-%08x", g_mods_want);
+		CreateDirectoryA("cache", 0);
+		CreateDirectoryA(dir, 0);   /* (a host without scripts: the empty folder is all of it) */
+		if (GetFullPathNameA(dir, sizeof abs, abs, 0) && map_download_to(MODS_SET, abs, folder) && hash_tree(dir, "", 0) == g_mods_want)
+			g_mods_pending = 1;
+		else
+			log_msg("net: no mods' scripts from the host (%s): this PC can't join it", g_dl_why ? g_dl_why : "?");
+	}
+	if (!g_mods_pending && g_mods_dir[0] && g_mode != NET_JOIN) {
+		/* a host's scripts are only for playing on that host */
+		g_mods_want = g_mods_own;
+		g_mods_pending = 1;
+		log_msg("net: not joining any more: back to this PC's own mods' scripts");
+	}
+	if (!g_mods_pending) return;
+	g_mods_pending = 0;
+	if (g_mods_want == g_mods_own) {
+		g_mods_dir[0] = 0;
+		g_mods_tried_set = 0;   /* a host with other scripts may be switched to again */
+		mods_global_dir(0);
+		g_mods_hash = g_mods_own;
+		log_msg("net: on this PC's own mods' scripts %08x", g_mods_hash);
+	} else {
+		fmt(g_mods_dir, "cache\\scripts-%08x\\", g_mods_want);
+		mods_global_dir(g_mods_dir);
+		g_mods_hash = g_mods_want;
+		log_msg("net: now on the host's mods' scripts %08x (from %s) while playing there", g_mods_hash, g_mods_dir);
+	}
 }
 
 /* Join's Play: the Join list says which level0 the host runs (l0). When this PC has it whole in
@@ -4655,7 +4813,8 @@ static int map_download_to(u32 level, const char *dir, const char *folder)
 	u32 now, last_heard, last_req = 0, last_draw = 0, bytes_all = 0, began;
 	HANDLE out = INVALID_HANDLE_VALUE;
 	int patch = level - L0_PATCH < L0P_BASES;   /* (a level0 patch: the host may take seconds to make it) */
-	const char *why = 0, *what = level == L0_SET ? "level0" : level == L0_SIG ? "level0 block list" : patch ? "level0 patch" : "map";
+	const char *why = 0, *what = level == L0_SET ? "level0" : level == L0_SIG ? "level0 block list" : level == MODS_SET ? "mods' scripts" :
+	                             patch ? "level0 patch" : "map";
 	int ok = 0, cur = -1;
 
 	if (!g_link[0].used) return 0;
@@ -6115,6 +6274,7 @@ static u16 ONI_FC level_load(u32 level, u32 edx)
 			}
 		}
 	}
+	mods_swap_load();
 	if (l && (level & 0xff) == l) {
 		g_dl_level = 0;
 		if (!map_download(l)) g_dl_declined = l;
@@ -7224,7 +7384,7 @@ static void host_hello(int l, const PktHello *p, const SOCKADDR_IN *from)
 		if (bad) {   /* not the same game: it stays out of the lobby, and hears why */
 			u32 now = GetTickCount();
 			refuse("joiner", bad, &p->c);
-			if (!(bad & ~(NETBAD_LEVEL0 | NETBAD_MAP))) {   /* things the joiner may fix by itself */
+			if (!(bad & ~(NETBAD_LEVEL0 | NETBAD_MAP | NETBAD_MODS))) {   /* things the joiner may fix by itself */
 				if (!g_fixing_since || now - g_fixing_last > FIXING_MS) g_fixing_since = now;
 				g_fixing_last = now;
 				g_problem_hidden = now - g_fixing_since < FIXING_MS;
@@ -7422,7 +7582,9 @@ static void joiner_lobby(const PktLobby *p)
 		/* only the map differs and the host can send it: reload, downloading it first */
 		/* level0 first: the map's refusal comes again after that reload. While a fix is under way
 		 * the refusal is only logged: the reload checks again. */
+		/* then the mods' scripts (the map's refusal comes once more after that reload too) */
 		if (p->refused & NETBAD_LEVEL0) g_problem_hidden = level0_swap_start(p->level0);
+		else if (p->refused & NETBAD_MODS) g_problem_hidden = mods_swap_start(p->mods);
 		else if (p->refused == NETBAD_MAP && p->map_offer) g_problem_hidden = map_download_start();
 		return;
 	}
@@ -12298,6 +12460,8 @@ static void net_leave(void)
 {
 	g_cover_pending = 0;
 	g_l0_pending = g_l0_fetch = 0;   /* (a switch Join's Play set up for a load that never came) */
+	g_mods_pending = g_mods_fetch = 0;
+	if (!g_mods_dir[0]) g_mods_tried_set = 0;   /* (a download that failed: the next join tries again) */
 	cover_end("this PC left from the menu");
 	lobby_goodbye();
 	session_end("left from the menu");

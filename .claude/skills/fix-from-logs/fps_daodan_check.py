@@ -10,13 +10,14 @@ FPS Daodan when any of these start-up lines is there: Arklite found the code it 
 changed by FPS Daodan and skipped it. Each was in every FPS Daodan log seen (9 of 9: Arklite 0.4.0,
 0.4.1 and 0.5.0, four Daodan builds, three PCs) and in none of the 44 AE logs (checked 2026-11-13):
   character limits: Daodan site 0x6428654a changed (...), skipped
-      (AE: "character limits: 255 characters, all active (...)")
+      (AE: "character limits: 255 characters, all active (...)"; 2026-12-05: site 0x7c0f654a (03b80a75)
+      in 3 logs of FPS Daodan 02abc7f8, the only one of these lines there; any site is taken)
   patch 0x40d018: unexpected bytes (...), skipped       (and 0x40d058: the sky clamp)
   mp rules: 0x4e65f0 changed, damage not scaled
   flare depth: unexpected code at 0x405ad0, left alone  (Arklite 0.4.1 on; AE: "flare depth: lens flares read ...")
 Backing evidence only, never enough alone:
   "net: Arklite source ..., Daodan <x>, its settings <y>, ...": x is c68fc0f5 on AE (every AE log
-  seen); FPS Daodan builds seen: 7d353bac, a2998938, b107fdc7. y is bd36f39b in every FPS Daodan log (its
+  seen); FPS Daodan builds seen: 7d353bac, a2998938, b107fdc7, 02abc7f8. y is bd36f39b in every FPS Daodan log (its
   daodan.ini) and 811c9dc4 in every AE log seen, but editing daodan.ini changes y on AE too.
 AE when the AE character-limits line is there, no FPS Daodan line is, and any Daodan fingerprint is AE's.
 UNCLEAR otherwise: a cut log, an older Arklite, a new AE Daodan or another mod. Ask the user."""
