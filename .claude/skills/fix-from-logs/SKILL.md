@@ -1,6 +1,6 @@
 ---
 name: fix-from-logs
-description: Fix Arklite from players' logs - find every bug the players of each match ran into (desyncs, crashes, dropped players, wrong behavior), reading the logs of all the players of the same match together, skipping logs from FPS Daodan, and fix them all in the source. Use when asked to fix Arklite from logs, from problem reports, from a match's logs, or "look at the logs and fix what went wrong", e.g. "fix arklite from logs".
+description: Fix Arklite from players' logs - find every bug the players of each match ran into (desyncs, crashes, dropped players, wrong behavior), reading the logs of all the players of the same match together, skipping logs from FPS Daodan, and fix them all in the source. Use when asked to fix Arklite from logs, from problem reports, from a match's logs, or "look at the logs and fix what went wrong", e.g. "fix arklite from logs". Not when the user says "in full" or "exhaustive" (that is fix-from-logs-in-full).
 ---
 
 # Fix Arklite from logs
@@ -116,34 +116,9 @@ Then:
 
 ## 4. Find what went wrong
 
-### Read every file whole, with notes (user rule 2026-12-05, no exceptions)
-
-"With every game, you are to read down to the last letter for the first time, in full. No
-exceptions." The first read of every file a game left (each PC's log, every
-`Arklite-rollbackcheck_*.txt`, report texts, rig logs) is the whole file, first line to last, with
-the Read tool. A grep, `head`, `tail`, a summary script or a sub-agent's summary is never that read.
-On 2026-12-05 a map and a cause were named from a filtered extract and both were wrong. The full read
-showed what the extract had missed: the snapshot limit was reached before the desync. Things
-don't only happen at a log's start or end.
-
-- **Parts**: read long files in parts of 250-300 lines (`offset`/`limit`). A part over the token
-  limit gets smaller parts, never skipped. Go on until the Read result shows the file's last line,
-  and check that number against `wc -l`.
-- **Notes as you go**: keep `tmp/<dir>/log-notes.md`. After each part, write down its line range
-  and what it holds before reading the next. Include sessions (RNG pairs, maps, ticks), joins,
-  votes, restarts, every `DESYNC`/`FAULT`/`heap:`/`over the limit`/heap growth line, ambient takes,
-  particle counts, packet loss and ping spikes, slow frames, players' choices, and anything you don't
-  understand. Note a line's number, not just its gist. Later questions are answered from the notes and
-  from greps, not from a second full read.
-- **Everything, not just errors**: a warning, a count that grows from one status line to the
-  next (known pages, heap, free memory), a line repeated in a pattern or a line missing where one is
-  expected all count. Mark each with `!!` in the notes and follow it up.
-- **Only after** a file is read whole may greps find lines in it again. No claim about a game (its
-  map, sessions, cause) comes before that read; say so if a file isn't read yet.
-- **Before the reply**: list every file of the game with its line count and the line range
-  read, so a skipped file shows.
-
-For each session left, read every PC's log **in full**, side by side. Find each problem a player
+For each session left, go through every PC's log side by side: grep them for the lines below, and read
+the stretch around each hit and each session's start and end. (Every file read whole is the exhaustive
+version: the fix-from-logs-in-full skill, when the user says "in full" or "exhaustive".) Find each problem a player
 ran into: crashes, desyncs, dropped players, refused joins, and anything that worked wrong (sound,
 HUD, scores, respawns, menus, joining). Count one problem once even when every PC logged it.
 

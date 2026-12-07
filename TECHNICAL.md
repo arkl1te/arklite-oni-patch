@@ -793,7 +793,10 @@ too long for the 10 ticks has their own controls delayed, just enough for their 
 Alone with the host, a player up to about 230 ms has none and one at 500 ms about 270 ms; with another player near
 150 ms, 500 ms gets about 430 ms, and two players at 150 ms about 80 ms each. A slow player (past 150 ms) is told in
 yellow in their chat ("Your ping (500 ms) is high: your controls lag 433 ms so others don't wait"), and again when it's
-over. A player whose game stopped for a moment runs a little faster until it's back in step (the stop doesn't count as
+over. A spike (the ping past 150 ms and at least twice the player's usual one, back within 3 seconds) delays the
+controls at once too, but the delay is gone about a second after the ping is back (a longer high ping comes down over
+about 10 seconds); a lone spike says nothing, three in two minutes say "Your connection is unstable: your ping jumps to
+500 ms (Wi-Fi?)". A player whose game stopped for a moment runs a little faster until it's back in step (the stop doesn't count as
 ping); one more than about 8 seconds behind is out of the game.
 Every PC needs the same Arklite, the same AE and the same map, and must start it the same way.
 The host checks this when someone joins: if a joiner's Arklite, Daodan, `daodan.ini`

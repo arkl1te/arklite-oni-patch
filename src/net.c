@@ -662,9 +662,28 @@ static u32 g_ticks;                    /* ticks run this session */
 static u32 g_gen;                      /* our inputs are made for ticks < g_gen */
 static u32 g_own_delay;                /* joiner: ticks its inputs are made ahead of the ticks it runs ("A slow player pays") */
 static u32 g_own_delay_low_at;         /* ...since when less is wanted (0: it isn't) */
+static u8  g_own_delay_fast;           /* ...a spike is over: it shrinks a tick every LAG_FAST_STEP_MS (see "Spikes") */
 static u32 g_own_delay_said, g_own_delay_said_at, g_own_delay_logged, g_own_delay_log_at;
-static u16 g_ping_hi[4];               /* joiner: its longest round trip to the host in each of the last 4 seconds */
+#define PING_SECS       16           /* joiner: seconds of round trips kept: the last 4 for the delay, all for the usual one */
+static u16 g_ping_hi[PING_SECS];       /* joiner: its longest round trip to the host in each of the last PING_SECS seconds */
+static u8  g_ping_seen[PING_SECS];     /* ...and whether that second had one (a LAN's round trip can be 0 ms) */
 static u32 g_ping_hi_sec;              /* ...the newest one's second (GetTickCount / 1000) */
+/* Spikes (2026-12-06, the user's definitions): a round trip past the pass mark and at least twice the usual one (the
+ * shortest of the last PING_SECS seconds' longest) starts a high ping. Over within SPIKE_MS, it was a spike: its round
+ * trips raise the delay at once as any do, but stay out of g_ping_hi, so once the round trip is back (SPIKE_BACK_MS) the
+ * delay comes down in about a second rather than after the 4 s window, LAG_DOWN_MS and LAG_STEP_MS a tick (~13 s from
+ * 500 ms; the user's laptop on Wi-Fi: three 466 ms spikes in two minutes, each ~13 s of lag). Longer, it's lag: as
+ * before. UNSTABLE_N spikes in UNSTABLE_MS: "Your connection is unstable". A lone spike says nothing (over in ~1 s). */
+#define SPIKE_MS        3000
+#define SPIKE_BACK_MS   500
+#define LAG_FAST_STEP_MS 33          /* ...a tick of delay less this often after a spike (two frames at 60 fps: a frame without
+                                        an input at most every other one) */
+#define UNSTABLE_N      3
+#define UNSTABLE_MS     120000       /* ...and said at most this often */
+static u8  g_spike;                    /* joiner: 0 no high ping, 1 one SPIKE_MS long at most so far, 2 longer: lag */
+static u32 g_spike_from, g_spike_last, g_spike_low_at;   /* ...its first and last high round trip; the last normal one */
+static int g_spike_peak, g_spike_usual;                  /* ...its longest; the usual round trip when it began */
+static u32 g_spike_at[UNSTABLE_N], g_spike_i, g_unstable_said_at;   /* the last spikes' ends (| 1); the warning's time */
 static u32 g_stall_at;                 /* GetTickCount when this PC last came back from a stall (STALL_MS), 0 none */
 #define STALL_MS        250          /* this long without receiving: this PC's game stopped (a hitch, a load) */
 static int g_ping_hi_last = -1;        /* ...the last longest one known (kept while no packets come: a level load) */
@@ -1129,21 +1148,105 @@ static u32 late_deadline(u32 lag)
 static void own_delay_reset(void)
 {
 	memset(g_ping_hi, 0, sizeof g_ping_hi);
+	memset(g_ping_seen, 0, sizeof g_ping_seen);
+	memset(g_spike_at, 0, sizeof g_spike_at);
 	g_ping_hi_sec = 0;
 	g_ping_hi_last = -1;
 	g_own_delay = g_own_delay_low_at = g_own_delay_said = g_own_delay_said_at = g_own_delay_logged = g_own_delay_log_at = 0;
+	g_own_delay_fast = g_spike = 0;
+	g_spike_from = g_spike_last = g_spike_low_at = g_spike_i = g_unstable_said_at = 0;
+	g_spike_peak = g_spike_usual = 0;
 }
 
-/* joiner: a round trip to the host, measured */
-static void ping_hi_note(u32 rtt, u32 now)
+/* joiner: a round trip into its second's longest */
+static void ping_second(u32 rtt, u32 now)
 {
 	u32 sec = now / 1000;
 	if (sec != g_ping_hi_sec) {
-		for (u32 s = 1; s <= 4 && s <= sec - g_ping_hi_sec; s++) g_ping_hi[(g_ping_hi_sec + s) % 4] = 0;
+		for (u32 s = 1; s <= PING_SECS && s <= sec - g_ping_hi_sec; s++) {
+			g_ping_hi[(g_ping_hi_sec + s) % PING_SECS] = 0;
+			g_ping_seen[(g_ping_hi_sec + s) % PING_SECS] = 0;
+		}
 		g_ping_hi_sec = sec;
 	}
 	if (rtt > 0xffff) rtt = 0xffff;
-	if (rtt > g_ping_hi[sec % 4]) g_ping_hi[sec % 4] = (u16)rtt;
+	if (rtt > g_ping_hi[sec % PING_SECS]) g_ping_hi[sec % PING_SECS] = (u16)rtt;
+	g_ping_seen[sec % PING_SECS] = 1;
+}
+
+/* joiner: its usual round trip (see "Spikes"), -1 not known yet (4 seconds with one at least) */
+static int ping_usual(u32 now)
+{
+	u32 age = now / 1000 - g_ping_hi_sec, n = 0;
+	int best = -1;
+	if (!g_ping_hi_sec || age >= PING_SECS) return -1;
+	for (u32 s = 0; s < PING_SECS - age; s++) {
+		u32 i = (g_ping_hi_sec - s) % PING_SECS;
+		if (!g_ping_seen[i]) continue;
+		n++;
+		if (best < 0 || g_ping_hi[i] < best) best = g_ping_hi[i];
+	}
+	return n >= 4 ? best : -1;
+}
+
+/* joiner: a round trip to the host, measured */
+static void spike_frame(u32 now);
+static void ping_hi_note(u32 rtt, u32 now)
+{
+	int usual;
+	spike_frame(now);   /* (also between games: a spike in the lobby ends there) */
+	usual = g_spike ? g_spike_usual : ping_usual(now);
+	if (usual >= 0 && rtt > NET_PING_PASS_MS && rtt >= 2 * (u32)usual) {
+		if (!g_spike) {
+			g_spike = 1;
+			g_spike_from = now;
+			g_spike_peak = 0;
+			g_spike_usual = usual;
+		}
+		g_spike_last = now;
+		if (g_spike == 1) {   /* (kept out of g_ping_hi: see "Spikes") */
+			if ((int)rtt > g_spike_peak) g_spike_peak = (int)rtt;
+			return;
+		}
+	} else {
+		g_spike_low_at = now;
+	}
+	ping_second(rtt, now);
+}
+
+/* joiner, each frame of a game: a high ping's end, or its turn from a spike to lag (see "Spikes") */
+static void spike_frame(u32 now)
+{
+	if (g_spike == 1 && now - g_spike_from > SPIKE_MS) {
+		g_spike = 2;
+		ping_second((u32)g_spike_peak, now);   /* (lag: the delay keeps it as before) */
+		log_msg("net: round trip over %d ms (usual %d ms) for more than %d s: high ping, not a spike (tick %d)",
+		        g_spike_usual * 2 > NET_PING_PASS_MS ? g_spike_usual * 2 : NET_PING_PASS_MS, g_spike_usual, SPIKE_MS / 1000, g_ticks);
+	}
+	if (g_spike == 2 && now - g_spike_from >= PING_SECS * 1000u) {
+		g_spike = 0;   /* (a ping that stays high is the usual one now) */
+		return;
+	}
+	if (!g_spike || (int)(g_spike_low_at - g_spike_last) <= 0 || now - g_spike_last < SPIKE_BACK_MS) return;
+	if (g_spike == 1) {
+		u32 n = 0;
+		g_spike_at[g_spike_i++ % UNSTABLE_N] = now | 1;
+		for (int i = 0; i < UNSTABLE_N; i++)
+			if (g_spike_at[i] && (int)(now - g_spike_at[i]) < UNSTABLE_MS) n++;   /* (signed: | 1 can be a ms ahead of now) */
+		g_own_delay_fast = 1;
+		log_msg("net: ping spike: round trip up to %d ms for %u ms (usual %d ms); the delay comes back down at once; %u "
+		        "spike(s) in the last %d s (tick %d)", g_spike_peak, g_spike_last - g_spike_from, g_spike_usual, n,
+		        UNSTABLE_MS / 1000, g_ticks);
+		if (n >= UNSTABLE_N && !spect_place(g_slot) && (!g_unstable_said_at || (int)(now - g_unstable_said_at) >= UNSTABLE_MS)) {
+			char t[CHAT_MAX];
+			fmt(t, "Your connection is unstable: your ping jumps to %d ms (Wi-Fi?)", g_spike_peak);
+			chat_warning(t);
+			g_unstable_said_at = now | 1;
+		}
+	} else {
+		log_msg("net: the high ping is over (tick %d)", g_ticks);
+	}
+	g_spike = 0;
 }
 
 /* joiner: its longest round trip to the host over the last 4 seconds (jitter counts: a late input makes the others
@@ -1154,15 +1257,17 @@ static int ping_hi(u32 now)
 	if (!g_ping_hi_sec || age >= 4) return g_ping_hi_last;
 	g_ping_hi_last = 0;
 	for (u32 s = 0; s < 4 - age; s++)
-		if (g_ping_hi[(g_ping_hi_sec - s) % 4] > g_ping_hi_last) g_ping_hi_last = g_ping_hi[(g_ping_hi_sec - s) % 4];
+		if (g_ping_hi[(g_ping_hi_sec - s) % PING_SECS] > g_ping_hi_last) g_ping_hi_last = g_ping_hi[(g_ping_hi_sec - s) % PING_SECS];
 	return g_ping_hi_last;
 }
 
 /* joiner: the ticks its inputs should be made ahead, for them to reach the host before its deadline (LATE_SLOP) */
 static u32 delay_wanted(u32 now, int *own_ms, int *other_ms)
 {
-	int own = *own_ms = ping_hi(now), other = -1, ticks;
+	int own = ping_hi(now), other = -1, ticks;
 	u32 lag = 0;
+	if (g_spike == 1 && g_spike_peak > own) own = g_spike_peak;   /* (a spike's round trips: see "Spikes") */
+	*own_ms = own;
 	*other_ms = -1;
 	if (g_mode != NET_JOIN || !ROLLING || spect_place(g_slot) || own < 0) return 0;
 	for (int q = 1; q < (int)g_nplayers; q++)   /* (the host's own players: no round trip; as late_decide counts them) */
@@ -1180,21 +1285,26 @@ static u32 delay_wanted(u32 now, int *own_ms, int *other_ms)
 static void own_delay_frame(u32 now)
 {
 	int own, other;
-	u32 want = delay_wanted(now, &own, &other);
+	u32 want;
 	char t[CHAT_MAX];
+	spike_frame(now);
+	want = delay_wanted(now, &own, &other);
 	if (spect_place(g_slot)) g_own_delay = 0;   /* (at once: a spectator's inputs tell the host how far it runs) */
 	if (want > g_own_delay) {
 		g_own_delay = want;
 		g_own_delay_low_at = 0;
+		g_own_delay_fast = 0;
 	} else if ((want ? want + 1 : 0) < g_own_delay) {   /* (a tick to spare: a ping on a tick's edge didn't flip it) */
+		u32 wait = g_own_delay_fast ? LAG_FAST_STEP_MS : LAG_DOWN_MS, step = g_own_delay_fast ? LAG_FAST_STEP_MS : LAG_STEP_MS;
 		if (!g_own_delay_low_at) {
 			g_own_delay_low_at = now;
-		} else if (now - g_own_delay_low_at >= LAG_DOWN_MS) {
+		} else if (now - g_own_delay_low_at >= wait) {
 			g_own_delay--;
-			g_own_delay_low_at = now - (LAG_DOWN_MS - LAG_STEP_MS);
+			g_own_delay_low_at = now - (wait - step);
 		}
 	} else {
 		g_own_delay_low_at = 0;
+		g_own_delay_fast = 0;
 	}
 	if (g_own_delay != g_own_delay_logged && (now - g_own_delay_log_at >= 2000 || !g_own_delay || !g_own_delay_logged)) {
 		log_msg("net: this PC's inputs are made %d ticks ahead (%d ms): its round trip to the host is up to %d ms, the "
@@ -1204,7 +1314,7 @@ static void own_delay_frame(u32 now)
 	}
 	/* (said only past the pass mark, as F1's yellow: under it the delay is the others' part, as at a match's start, the
 	 * other joiners' pings not known yet and counted at the pass mark: "Your ping (104 ms) is high"; 2026-12-04 lab) */
-	if (own > NET_PING_PASS_MS && g_own_delay >= LAG_SAY_MIN && g_own_delay >= g_own_delay_said + LAG_SAY_MIN &&
+	if (own > NET_PING_PASS_MS && g_spike != 1 && g_own_delay >= LAG_SAY_MIN && g_own_delay >= g_own_delay_said + LAG_SAY_MIN &&
 	    (!g_own_delay_said_at || now - g_own_delay_said_at >= LAG_SAY_MS)) {
 		fmt(t, "Your ping (%d ms) is high: your controls lag %d ms so others don't wait", own, g_own_delay * 1000 / 60);
 		chat_warning(t);
