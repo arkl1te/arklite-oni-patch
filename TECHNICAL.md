@@ -692,7 +692,7 @@ usual (`oni/common/level0_Final/`).
 | `ark_mutator_on id` | `true` when the network game's host turned that mutator on (never in a game alone) |
 | `ark_chr_heal character amount` | Heals that many hit points, overhealing up to what a hypo allows |
 | `ark_chr_give character item amount` | Gives a power-up: `shield` in points (100 is a full force field), `invis` in ticks (60 a second), `ammo`, `cell`, `hypo`, `lsi` |
-| `ark_chr_speed character part percent seconds` | Makes a character's `move`, `attack`, `reload` or `holster` (holstering and drawing) faster by that percent (0-100) for that long. Firing isn't affected. A move or attack goes faster by running some of its frames twice in a tick, only on the ground, never a frame where a hit lands or the animation ends, and not during throws, jumps or blends between animations; the reload and draw animations stay on the body through those frames. `reload` also shortens the gun's wait after the reload before it fires again |
+| `ark_chr_speed character part percent seconds` | Makes a character's `move`, `attack`, `reload`, `holster` (holstering and drawing), `getup` (rising from the floor after a knockdown or a slide) or `pickup` faster by that percent (0-100) for that long; `getup` and `pickup` fall back to `move` or `attack` when not given. `slide` makes a slide cover that percent more ground in the same time (faster and further; its frames aren't sped up). `jump` makes a jump started meanwhile that percent higher and further under the same gravity: the launch and the held-jump lift are scaled so a tapped and a held jump each peak that much higher, and the forward speed so the jump lands that much further on flat ground. Firing isn't affected. A move or attack goes faster by running some of its frames twice in a tick, only on the ground, never a frame where a hit lands or the animation ends, and not during throws, jumps or blends between animations; the reload and draw animations stay on the body through those frames. `reload` also shortens the gun's wait after the reload before it fires again |
 
 In a network game every PC runs the same scripts at the same tick, so:
 
@@ -715,7 +715,8 @@ above:
 
 - `ark_item_add` adds four cans; drinking one runs `ark_chr_heal` (orange, 15 health),
   `ark_chr_give` (indigo, 8 force field points; white, 3 seconds of invisibility) or `ark_chr_speed`
-  (yellow, 6 seconds of +25% moves, attacks and reloads and +50% holstering).
+  (yellow, 6 seconds of +25% moves, attacks, reloads, getting up, slides and jumps and +50%
+  holstering and pickups).
 - `ark_on_kick vending_machine` drops a can with `ark_item_drop` in front of the machine, and
   `ark_on_hit vending_machine` shakes it with `ark_furniture_shake`.
 - `ark_mutator_add` declares the Soda Surprise mutator; when `ark_mutator_on` says it's on,
@@ -796,7 +797,16 @@ yellow in their chat ("Your ping (500 ms) is high: your controls lag 433 ms so o
 over. A spike (the ping past 150 ms and at least twice the player's usual one, back within 3 seconds) delays the
 controls at once too, but the delay is gone about a second after the ping is back (a longer high ping comes down over
 about 10 seconds); a lone spike says nothing, three in two minutes say "Your connection is unstable: your ping jumps to
-500 ms (Wi-Fi?)". A player whose game stopped for a moment runs a little faster until it's back in step (the stop doesn't count as
+500 ms (Wi-Fi?)". **The host's own connection:** when it hiccups, every player waits for it (nothing comes from
+the host to run on), while the host itself never waits. The host follows each other PC's round trip the same way:
+when all of them jump at once, and they're at two internet addresses or more, it was the host's connection (players
+behind one router hiccup together, so they count as one). When the other PCs are all at one address (one PC, or one
+house's), that can't be told from their round trips, so the host asks the Master Server: while it's so, it sends it a
+12-byte packet 5 times a second (about 1.4 MB an hour), and those coming back late too mean the host's connection. The host is told
+"Your connection is unstable: the players wait for you (Wi-Fi?)" (three in two minutes, or one of 3 seconds or more),
+and the players hear it was the host's: their jump isn't counted as their own connection's, and three in two minutes
+say "The host's connection is unstable: everyone waits for it". Without a Master Server, a game of two can't tell and
+says nothing new. A player whose game stopped for a moment runs a little faster until it's back in step (the stop doesn't count as
 ping); one more than about 8 seconds behind is out of the game.
 Every PC needs the same Arklite, the same AE and the same map, and must start it the same way.
 The host checks this when someone joins: if a joiner's Arklite, Daodan, `daodan.ini`

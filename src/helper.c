@@ -65,6 +65,10 @@ __declspec(dllimport) u16  WINAPI ntohs(u16);
 __declspec(dllimport) HOSTENT * WINAPI gethostbyname(const char *);
 __declspec(dllimport) u32  WINAPI GetTickCount(void);
 __declspec(dllimport) HANDLE WINAPI CreateThread(void *, u32, u32 (WINAPI *)(void *), void *, u32, u32 *);
+__declspec(dllimport) u32  WINAPI socket(int, int, int);
+__declspec(dllimport) int  WINAPI recvfrom(u32, void *, int, int, void *, int *);
+__declspec(dllimport) int  WINAPI ioctlsocket(u32, u32, u32 *);
+__declspec(dllimport) int  WINAPI closesocket(u32);
 
 void *memcpy(void *, const void *, unsigned);
 void *memset(void *, int, unsigned);
@@ -824,6 +828,138 @@ int helper_packet(u32 sock, const u8 *p, u32 n, const void *from_)
 		}
 	}
 	return 1;
+}
+
+/* ---- Probes: the master server as a third witness (2026-12-09) ---------------------------------
+ * A host whose remote PCs are all at one address (one PC, or one house's) can't tell from their round trips alone whose
+ * connection hiccuped (net.c "The host's own
+ * connection"; the user's pick, 2026-12-09: "Master server"). The master server is a third PC both reach: while net.c
+ * asks for it, a socket of its own sends it a 12-byte packet with no key every PROBE_MS, and the master server answers
+ * each at once with its COOKIE (any of them does: the released 0.7.0 one too), which carries the packet's protocol field
+ * back as it came: the probe's number. A probe sent while this PC's own connection stalled comes back that much late.
+ * 12 + 28 bytes each way, 5 a second: 400 bytes a second, ~1.4 MB an hour of the master server's traffic, only then. */
+#define PROBE_MS        200
+#define PROBE_N         128          /* probes remembered (25.6 s) */
+#define PROBE_SECS      16           /* seconds of round trips for the usual one (as net.c's PING_SECS) */
+#define PROBE_LOST_MS   3000         /* a probe not back is late by its age, up to this */
+
+static u32 g_psock = 0xffffffffu;
+static u16 g_pseq;
+static u32 g_psent[PROBE_N];           /* when each probe went (0: none), by its number % PROBE_N */
+static u16 g_pnum[PROBE_N];            /* ...its number */
+static int g_prtt[PROBE_N];            /* ...its round trip (-1: not back) */
+static u32 g_pnext;
+static u16 g_phi[PROBE_SECS];          /* the longest round trip of each of the last PROBE_SECS seconds */
+static u8  g_pseen[PROBE_SECS];
+static u32 g_psec;
+static u32 g_ppoll;                    /* the frame before's read: an answer read now came after it */
+
+static void probe_second(u32 rtt, u32 now)
+{
+	u32 sec = now / 1000;
+	if (sec != g_psec) {
+		for (u32 s = 1; s <= PROBE_SECS && s <= sec - g_psec; s++) {
+			g_phi[(g_psec + s) % PROBE_SECS] = 0;
+			g_pseen[(g_psec + s) % PROBE_SECS] = 0;
+		}
+		g_psec = sec;
+	}
+	if (rtt > 0xffff) rtt = 0xffff;
+	if (rtt > g_phi[sec % PROBE_SECS]) g_phi[sec % PROBE_SECS] = (u16)rtt;
+	g_pseen[sec % PROBE_SECS] = 1;
+}
+
+/* the usual round trip to the master server: the shortest of the last seconds' longest (4 seconds at least), -1 not known */
+int helper_probe_usual(u32 now)
+{
+	u32 age = now / 1000 - g_psec, n = 0;
+	int best = -1;
+	if (g_psock == 0xffffffffu || !g_psec || age >= PROBE_SECS) return -1;
+	for (u32 s = 0; s < PROBE_SECS - age; s++) {
+		u32 i = (g_psec - s) % PROBE_SECS;
+		if (!g_pseen[i]) continue;
+		n++;
+		if (best < 0 || g_phi[i] < best) best = g_phi[i];
+	}
+	return n >= 4 ? best : -1;
+}
+
+/* Each frame: on, probes go (the socket opened at the first); off, the socket closes */
+void helper_probe_frame(u32 now, int on)
+{
+	u8 buf[64];
+	SOCKADDR_IN from;
+	int len, n;
+	if (!on || !ready()) {
+		if (g_psock != 0xffffffffu) {
+			closesocket(g_psock);
+			g_psock = 0xffffffffu;
+			log_msg("helper: probes to the master server stop");
+		}
+		return;
+	}
+	u32 prev = g_ppoll;
+	g_ppoll = now;
+	if (g_psock == 0xffffffffu) {
+		u32 nb = 1;
+		g_psock = socket(2 /* AF_INET */, 2 /* SOCK_DGRAM */, 17 /* IPPROTO_UDP */);
+		if (g_psock == 0xffffffffu) return;
+		ioctlsocket(g_psock, 0x8004667e /* FIONBIO */, &nb);
+		memset(g_psent, 0, sizeof g_psent);
+		memset(g_phi, 0, sizeof g_phi);
+		memset(g_pseen, 0, sizeof g_pseen);
+		g_psec = 0;
+		g_pnext = now;
+		log_msg("helper: probes to the master server start (the remote PCs at one address: a witness of whose connection hiccups)");
+	}
+	for (;;) {
+		const HHead *h = (const HHead *)buf;
+		u32 i;
+		len = sizeof from;
+		n = recvfrom(g_psock, buf, sizeof buf, 0, &from, &len);
+		if (n < 0) break;
+		if (n < (int)sizeof *h || h->magic != HMAGIC || h->type != H_COOKIE || from.addr != g_helper.addr ||
+		    from.port != g_helper.port)
+			continue;
+		i = h->proto % PROBE_N;
+		if (!g_psent[i] || g_pnum[i] != h->proto || g_prtt[i] >= 0) continue;
+		/* (it came after the frame before's read, or after it went: a long frame of this PC's own isn't its connection,
+		 * 2026-12-10 W5: the laptop host's 235 ms frame of a rollback's re-run ticks read as late probes) */
+		g_prtt[i] = (int)(prev - g_psent[i]) > 0 ? (int)(prev - g_psent[i]) : 0;
+		probe_second((u32)g_prtt[i], now);
+	}
+	if ((int)(now - g_pnext) >= 0) {
+		HHead q;
+		u32 i = (u16)(g_pseq + 1) % PROBE_N;
+		g_pseq++;
+		memset(&q, 0, sizeof q);   /* (key 0: never one the master server gives, so it answers with a COOKIE) */
+		q.magic = HMAGIC;
+		q.version = HVERSION;
+		q.type = H_COOKIE;
+		q.proto = g_pseq;
+		g_psent[i] = now ? now : 1;
+		g_pnum[i] = g_pseq;
+		g_prtt[i] = -1;
+		sendto(g_psock, &q, sizeof q, 0, &g_helper, sizeof g_helper);
+		g_pnext = (int)(now - g_pnext) > PROBE_MS ? now + PROBE_MS : g_pnext + PROBE_MS;
+	}
+}
+
+/* How late this PC's own connection made the probes sent from..to (ms past the usual round trip; one not back yet
+ * by its age), the latest of them; -1: not known (no probes, no usual round trip yet, or none sent then) */
+int helper_probe_late(u32 from, u32 to, u32 now)
+{
+	int usual = helper_probe_usual(now), late = -1;
+	if (usual < 0) return -1;
+	for (u32 i = 0; i < PROBE_N; i++) {
+		int rtt, l;
+		if (!g_psent[i] || (int)(g_psent[i] - from) < 0 || (int)(to - g_psent[i]) < 0) continue;
+		rtt = g_prtt[i] >= 0 ? g_prtt[i] : (int)(now - g_psent[i]);
+		if (rtt > PROBE_LOST_MS) rtt = PROBE_LOST_MS;
+		l = rtt > usual ? rtt - usual : 0;
+		if (l > late) late = l;
+	}
+	return late;
 }
 
 /* the socket closed: its key and state go */

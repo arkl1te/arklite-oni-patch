@@ -688,6 +688,9 @@ int  helper_list_next(NetServerInfo *out);   /* a game on it (from_addr/from_por
 void helper_intro(u32 sock, u32 addr, u16 port);   /* introduce this socket to that host */
 int  helper_intro_ack(u32 sock, u32 *asked_addr, u16 *asked_port, int *known, u32 *addr, u16 *port);
 void helper_closed(u32 sock);
+void helper_probe_frame(u32 now, int on);   /* host with its remote PCs at one address: probes to the master server, a witness */
+int  helper_probe_usual(u32 now);           /* ...the usual round trip to it (ms), -1 not known */
+int  helper_probe_late(u32 from, u32 to, u32 now);   /* ...how late the probes sent from..to were (ms), -1 not known */
 /* Strict NATs (helper.c): guessing the strict side's port, then the helper's relay */
 enum { REACH_NONE, REACH_DIRECT, REACH_GUESS, REACH_RELAY, REACH_FAILED, REACH_OK };
 void helper_reach(u32 sock, u32 addr, u16 port, u32 now);   /* joiner: this socket wants that host, unheard (each frame) */

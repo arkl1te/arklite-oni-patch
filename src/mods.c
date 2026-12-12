@@ -27,6 +27,7 @@ typedef u8 (ONI_FC *ObjectVisitor)(u8 *, u32);
 #define CHR_IN_USE               0x8000
 #define CHR_DEAD                 0x1
 #define CHR_HASTY_ANIM           0x10
+#define CHR_CLASS(c)             (*(u8 **)((c) + 0xc))
 #define CHR_HEALTH(c)            (*(u32 *)((c) + 0x38))
 #define CHR_MAX_HEALTH(c)        (*(u32 *)((c) + 0x3c))
 #define CHR_POSITION(c)          ((float *)((c) + 0x160))
@@ -35,7 +36,12 @@ typedef u8 (ONI_FC *ObjectVisitor)(u8 *, u32);
 
 #define ACT_MOVEMENT(a)          ((float *)((a) + 0xc4))
 #define ACT_OFF_GROUND_FRAMES(a) (*(u16 *)((a) + 0xe0))
+#define ACT_AIR_FLAGS(a)         (*(u16 *)((a) + 0xf4))
 #define ACT_AIR_FRAMES(a)        (*(u16 *)((a) + 0xf6))
+#define ACT_AIR_VELOCITY(a)      ((float *)((a) + 0xf8))
+#define ACT_JUMP_BUILT(a)        (*(u8 *)((a) + 0x110))
+#define ACT_CARRIED_TICKS(a)     (*(u16 *)((a) + 0x112))
+#define AIR_JUMPED               0x1
 #define ACT_ANIMATION(a)         (*(u8 **)((a) + 0x1af8))
 #define ACT_STITCHING(a)         (*(u8 *)((a) + 0x1b08))
 #define ACT_ANIM_FRAME(a)        (*(u16 *)((a) + 0x1c88))
@@ -58,6 +64,8 @@ typedef u8 (ONI_FC *ObjectVisitor)(u8 *, u32);
 #define TRAM_SOUND_NAME(t)       (*(u32 *)((t) + 0x150))
 #define TRAM_SOUND_FRAME(t)      (*(u16 *)((t) + 0x154))
 #define TRAM_TYPE(t)             (*(u16 *)((t) + 0x15a))
+#define TRAM_FROM_STATE(t)       (*(u16 *)((t) + 0x15e))
+#define TRAM_TO_STATE(t)         (*(u16 *)((t) + 0x160))
 #define TRAM_DURATION(t)         (*(u16 *)((t) + 0x166))
 #define TRAM_ACTION_FRAME(t)     (*(u16 *)((t) + 0x174))
 #define TRAM_ATTACK_COUNT(t)     (*(u8 *)((t) + 0x17a))
@@ -70,10 +78,27 @@ typedef u8 (ONI_FC *ObjectVisitor)(u8 *, u32);
 #define TAKE_DAMAGE_FRAME(d)     (*(u16 *)((d) + 2))
 
 #define ANIM_KICK_FORWARD        26
+#define ANIM_PICKUP_OBJECT       0x9d
+#define ANIM_PICKUP_RIFLE        0x9f
+#define ANIM_PICKUP_OBJECT_MID   0xe3
+#define ANIM_PICKUP_RIFLE_MID    0xe5
 #define ANIM_HOLSTER             0xa0
 #define ANIM_DRAW_RIFLE          0xa2
 #define ANIM_RELOAD_FIRST        0xa4
 #define ANIM_RELOAD_LAST         0xab
+
+#define STATE_SLIDING            4
+#define STATE_RUN_SLIDE          12
+#define STATE_FALLEN_BACK        18
+#define STATE_RUN_BACK_SLIDE     30
+#define STATE_FALLEN_FRONT       50
+
+#define AIR_JUMP_GRAVITY(k)      (*(float *)((k) + 4))
+#define AIR_MAX_VELOCITY(k)      (*(float *)((k) + 0xc))
+#define AIR_JUMP_ACCEL(k)        (*(float *)((k) + 0x10))
+#define AIR_JUMP_ACCEL_FRAMES(k) (*(u16 *)((k) + 0x16))
+#define FLIGHT_TICKS_MAX         600
+#define SOLVE_STEPS              30
 
 #define POWERUP_TYPE(p)          (*(u32 *)((p) + 4))
 #define POWERUP_POSITION(p)      ((float *)((p) + 8))
@@ -173,7 +198,7 @@ typedef u8 (ONI_FC *ObjectVisitor)(u8 *, u32);
 #define SHAKE_RADIANS_PER_TICK   1.2566371f
 #define TICKS_PER_SECOND         60.0f
 
-enum { PART_MOVE, PART_ATTACK, PART_RELOAD, PART_HOLSTER, PARTS };
+enum { PART_MOVE, PART_ATTACK, PART_RELOAD, PART_HOLSTER, PART_SLIDE, PART_GETUP, PART_JUMP, PART_PICKUP, PARTS };
 enum { CALL_DRINK, CALL_PICKUP, CALL_FURNITURE };
 
 typedef struct {
@@ -213,6 +238,8 @@ typedef struct {
 	u16 ticks[PARTS];
 	u8 percent[PARTS];
 	u8 body_progress, reload_progress, holster_progress, reload_wait_progress;
+	u8 jumping;
+	float jump_accel_scale, jump_vy;
 } Boost;
 
 typedef struct {
@@ -778,6 +805,43 @@ static int boosted(Boost *b)
 	return 0;
 }
 
+static int slide_state(u16 state)
+{
+	return state == STATE_SLIDING || state == STATE_RUN_SLIDE || state == STATE_RUN_BACK_SLIDE;
+}
+
+static int down_state(u16 state)
+{
+	return slide_state(state) || state == STATE_FALLEN_BACK || state == STATE_FALLEN_FRONT;
+}
+
+static int sliding(u8 *anim)
+{
+	return slide_state(TRAM_TO_STATE(anim)) && !slide_state(TRAM_FROM_STATE(anim));
+}
+
+static int picking_up(u8 *anim)
+{
+	u16 t = TRAM_TYPE(anim);
+	return (t >= ANIM_PICKUP_OBJECT && t <= ANIM_PICKUP_RIFLE) || (t >= ANIM_PICKUP_OBJECT_MID && t <= ANIM_PICKUP_RIFLE_MID);
+}
+
+static int body_part(Boost *b, u8 *anim)
+{
+	int general = anim && TRAM_ATTACK_COUNT(anim) ? PART_ATTACK : PART_MOVE, part = general;
+	if (!anim) return general;
+	if (down_state(TRAM_FROM_STATE(anim)) && !down_state(TRAM_TO_STATE(anim))) part = PART_GETUP;
+	else if (picking_up(anim)) part = PART_PICKUP;
+	return b->ticks[part] ? part : general;
+}
+
+static void slide_further(Boost *b, u8 *a)
+{
+	float scale = 1.0f + (float)b->percent[PART_SLIDE] / 100.0f;
+	ACT_MOVEMENT(a)[0] *= scale;
+	ACT_MOVEMENT(a)[2] *= scale;
+}
+
 static void blow_check(u8 *c, u8 *a);
 
 static void run_speed_boost(u8 *c, u8 *a)
@@ -790,7 +854,11 @@ static void run_speed_boost(u8 *c, u8 *a)
 	speed_up_overlay(b, a);
 	speed_up_reload_wait(b, c);
 	u8 *anim = ACT_ANIMATION(a);
-	int part = anim && TRAM_ATTACK_COUNT(anim) ? PART_ATTACK : PART_MOVE;
+	if (anim && b->ticks[PART_SLIDE] && sliding(anim) && !ACT_AIR_FRAMES(a)) {
+		slide_further(b, a);
+		return;
+	}
+	int part = body_part(b, anim);
 	if (!b->ticks[part]) return;
 	if (b->body_progress < 200) b->body_progress += b->percent[part];
 	if (b->body_progress < 100 || !can_skip_ahead(c, a)) return;
@@ -799,11 +867,109 @@ static void run_speed_boost(u8 *c, u8 *a)
 	blow_check(c, a);
 }
 
+typedef struct {
+	float gravity, floor, accel;
+	u16 accel_until;
+} Air;
+
+static float flight(const Air *air, float first, float v, float accel, int held, float *ticks)
+{
+	float y = first, top = first;
+	*ticks = 0;
+	for (int t = 0; t < FLIGHT_TICKS_MAX; t++) {
+		if (held && t + 2 < air->accel_until) v += accel;
+		float before = y;
+		y += v;
+		v -= air->gravity;
+		if (v < air->floor) v = air->floor;
+		if (y > top) top = y;
+		if (y <= 0.0f && before > 0.0f) {
+			*ticks = (float)(t + 1) + before / (before - y);
+			break;
+		}
+	}
+	return top;
+}
+
+static float solve_launch(const Air *air, float v0, float target)
+{
+	float low = 1.0f, high = 4.0f, ticks;
+	for (int i = 0; i < SOLVE_STEPS; i++) {
+		float mid = (low + high) * 0.5f;
+		if (flight(air, v0, mid * v0 - air->gravity, air->accel, 0, &ticks) < target) low = mid;
+		else high = mid;
+	}
+	return (low + high) * 0.5f;
+}
+
+static float solve_accel(const Air *air, float v0, float launch, float target)
+{
+	float low = 0.0f, high = 8.0f, ticks;
+	for (int i = 0; i < SOLVE_STEPS; i++) {
+		float mid = (low + high) * 0.5f;
+		if (flight(air, v0, launch * v0 - air->gravity, air->accel * mid, 1, &ticks) < target) low = mid;
+		else high = mid;
+	}
+	return (low + high) * 0.5f;
+}
+
+static int jump_starts(Boost *b, u8 *c, u8 *a)
+{
+	return b->ticks[PART_JUMP] && !(CHR_FLAGS(c) & CHR_DEAD) && !ACT_AIR_FRAMES(a) && ACT_JUMP_REQUESTS(a)[0] &&
+	       ACT_JUMP_BUILT(a) && !ACT_CARRIED_TICKS(a);
+}
+
+static void jump_higher(Boost *b, u8 *c, u8 *a)
+{
+	u8 *k = CHR_CLASS(c);
+	float *v = ACT_AIR_VELOCITY(a);
+	if (!k || ACT_AIR_FRAMES(a) != 2 || !(ACT_AIR_FLAGS(a) & AIR_JUMPED)) return;
+	Air air = { AIR_JUMP_GRAVITY(k), AIR_MAX_VELOCITY(k), AIR_JUMP_ACCEL(k), AIR_JUMP_ACCEL_FRAMES(k) };
+	float v0 = v[1] + air.gravity, scale = 1.0f + (float)b->percent[PART_JUMP] / 100.0f, ticks, boosted_ticks;
+	if (v0 <= 0.0f || air.gravity <= 0.0f) return;
+	float tap = flight(&air, v0, v[1], air.accel, 0, &ticks);
+	float held = flight(&air, v0, v[1], air.accel, 1, &ticks);
+	float launch = solve_launch(&air, v0, tap * scale);
+	float accel = air.accel > 0.0f ? solve_accel(&air, v0, launch, held * scale) : 1.0f;
+	flight(&air, v0, launch * v0 - air.gravity, air.accel * accel, 1, &boosted_ticks);
+	float across = boosted_ticks > 0.0f && ticks > 0.0f ? scale * ticks / boosted_ticks : 1.0f;
+	v[0] *= across;
+	v[2] *= across;
+	v[1] += (launch - 1.0f) * v0;
+	b->jumping = 1;
+	b->jump_accel_scale = accel;
+	b->jump_vy = v[1];
+}
+
+static void hold_jump_higher(Boost *b, u8 *c, u8 *a)
+{
+	u8 *k = CHR_CLASS(c);
+	float *v = ACT_AIR_VELOCITY(a);
+	if (!b->jumping || !k || !ACT_AIR_FRAMES(a)) return;
+	float added = v[1] - b->jump_vy, accel = AIR_JUMP_ACCEL(k);
+	if (added > 0.0f && added <= accel * 1.01f) v[1] += (b->jump_accel_scale - 1.0f) * added;
+}
+
+static void follow_jump(Boost *b, u8 *a)
+{
+	if (!b->jumping) return;
+	if (!ACT_AIR_FRAMES(a)) b->jumping = 0;
+	else b->jump_vy = ACT_AIR_VELOCITY(a)[1];
+}
+
 static void ONI_FC run_character_frame(u8 *c)
 {
-	ONrCharacterFrame(c);
+	int i = index_of(c);
 	u8 *a = active_of(c);
-	if (!a || index_of(c) >= CHARACTERS_MAX) return;
+	Boost *b = a && i >= 0 && i < CHARACTERS_MAX ? &g_boosts[i] : 0;
+	int jumps = b && jump_starts(b, c, a);
+	if (b) hold_jump_higher(b, c, a);
+	ONrCharacterFrame(c);
+	a = active_of(c);
+	if (!a || i < 0 || i >= CHARACTERS_MAX) return;
+	b = &g_boosts[i];
+	if (jumps) jump_higher(b, c, a);
+	follow_jump(b, a);
 	blow_check(c, a);
 	run_speed_boost(c, a);
 }
@@ -1269,7 +1435,7 @@ static u16 ONI_FC cmd_chr_give(void *where, u32 n, BslValue *args, u32 *ticks, u
 
 static int part_named(const char *name)
 {
-	static const char *const names[PARTS] = { "move", "attack", "reload", "holster" };
+	static const char *const names[PARTS] = { "move", "attack", "reload", "holster", "slide", "getup", "jump", "pickup" };
 	for (int i = 0; i < PARTS; i++)
 		if (same(name, names[i])) return i;
 	return -1;
@@ -1315,8 +1481,10 @@ void mods_bsl_register(void)
 	reg("ark_chr_heal", "heals a character, overhealing up to what a hypo allows", "character:int amount:int", BSL_VOID, cmd_chr_heal);
 	reg("ark_chr_give", "gives a character a power-up: ammo, cell, hypo, shield (points), invis (ticks), lsi",
 	    "character:int item:string amount:int", BSL_VOID, cmd_chr_give);
-	reg("ark_chr_speed", "speeds a character's moves, attacks, reloads or holstering up by a percent for some seconds",
-	    "character:int part:string{\"move\" | \"attack\" | \"reload\" | \"holster\"} percent:int seconds:float", BSL_VOID,
+	reg("ark_chr_speed", "speeds a character's moves, attacks, reloads, holstering, getting up or pickups up by a percent for some "
+	    "seconds, or makes slides go that much further and faster and jumps that much higher and further",
+	    "character:int part:string{\"move\" | \"attack\" | \"reload\" | \"holster\" | \"slide\" | \"getup\" | \"jump\" | "
+	    "\"pickup\"} percent:int seconds:float", BSL_VOID,
 	    cmd_chr_speed);
 	log_msg("mods: script commands registered (ark_item_*, ark_on_*, ark_random, ark_mutator_*, ark_chr_*, ark_furniture_shake)");
 }

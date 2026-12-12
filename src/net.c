@@ -175,7 +175,7 @@ typedef unsigned long long u64;
 #define IMG_CHARS       64        /* characters kept per state hash for the desync dump */
 
 #define DEFAULT_PORT    NET_DEFAULT_PORT
-#define PROTO           40   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
+#define PROTO           41   /* 26: input packets carry a check sum ("Damaged input packets"); 27: and the resync ("Resync");
                                  28: and a sequence number with the receiver's counts ("Lost input packets");
                                  29: their inputs as changes ("Inputs as changes"); 30: packed ("Compact input packets");
                                  31: the Short Grabs mutator (NET_MUT_SHORT_GRABS); 32: One Moveset, the Female
@@ -187,7 +187,8 @@ typedef unsigned long long u64;
                                  page (PKT_VMAPS, "Map list for votes"); 38: the host's deadline for late inputs
                                  (WIRE_OWN, "A slow player pays");
                                  39: LOBBY says the host's mods' scripts (mods), which a joiner downloads ("Mods' scripts download");
-                                 40: admins a dedicated server's console names (CHAT_ADMIN, "Admins on a dedicated server") */
+                                 40: admins a dedicated server's console names (CHAT_ADMIN, "Admins on a dedicated server");
+                                 41: the host says its own connection hiccuped (CHAT_NET, "The host's own connection") */
 #define MAGIC           0x544e4b41   /* "AKNT" */
 #define RING            512          /* input slots, by tick */
 #define MAX_SEND        24           /* inputs per packet */
@@ -465,6 +466,7 @@ typedef struct {
 #define CHAT_ALL        0xffffffffu
 #define CHAT_VOTE       0xfffffffeu   /* to: a joiner's /callvote call or answer, for the host alone ("Votes") */
 #define CHAT_ADMIN      0xfffffffdu   /* to: an admin's request, or the host's answer to its admin ("Admins on a dedicated server") */
+#define CHAT_NET        0xfffffffcu   /* to: the host's word that its own connection hiccuped ("The host's own connection") */
 /* A vote, as the host has it (see "Votes"): sent to every player's PC every VOTE_SEND_MS while it's
  * on, and for a moment after its end, so a lost one is never missed for long. A joiner's calls and
  * answers go the other way on the chat's stream (CHAT_VOTE), which is resent until acknowledged. */
@@ -684,7 +686,51 @@ static u8  g_spike;                    /* joiner: 0 no high ping, 1 one SPIKE_MS
 static u32 g_spike_from, g_spike_last, g_spike_low_at;   /* ...its first and last high round trip; the last normal one */
 static int g_spike_peak, g_spike_usual;                  /* ...its longest; the usual round trip when it began */
 static u32 g_spike_at[UNSTABLE_N], g_spike_i, g_unstable_said_at;   /* the last spikes' ends (| 1); the warning's time */
+/* The host's own connection (2026-12-09, user: "Tell the host."; "Master server" for one remote PC). A host whose own
+ * link stalls makes every joiner wait (nothing comes from it to run on), and the host itself never waits, so it didn't
+ * know; worse, each joiner's round trip jumped with it, so each was told its own connection was unstable. The host
+ * follows each remote PC's round trip with the joiner's spike rule (players and spectators: any link is a witness):
+ *   - Remote PCs at two addresses or more (hl_ip: PCs behind one router hiccup together, so they're one witness;
+ *     2026-12-10): every one of them jumping within HL_TOGETHER_MS of the others is the host's connection; not every
+ *     one, theirs.
+ *   - All at one address (one remote PC, or a house's): it can't tell whose it was, so the master server is the other
+ *     witness (helper.c "Probes"): the host's probes to it late by three quarters of the jump or more (HL_PROBE_MIN_MS
+ *     at least; asked at the jump's end, when both are known whole) mean the host's connection; on time, theirs; no master server (or no usual round trip to it yet): not
+ *     known, nothing said. Half the jump wasn't enough (2026-12-10 W5A, the master server on AWS): the joiners' planned
+ *     900 ms jump made the laptop host's probes 438 ms late, likely its Wi-Fi dozing while nothing came in; the
+ *     planned host jumps' probes came back 1.11-1.58 times as late as the jump, the joiners' at most 0.51. Asked
+ *     while the jump grew, the dozing Wi-Fi's 400-500 ms passed three quarters of the jump so far (its 519 of the 850
+ *     it came to; the next W5A, 2026-12-10): a host's stall makes its probes later as its round trips grow, another
+ *     PC's doesn't, so the jump's end tells them apart.
+ * The host is told as a joiner is of its own spikes ("Your connection is unstable: the players wait for you
+ * (Wi-Fi?)", at the UNSTABLE_N-th in UNSTABLE_MS, or at once for a jump of SPIKE_MS or more), and every remote PC
+ * hears it (CHAT_NET, protocol 41): a joiner's spike that the host's word covers (from HL_NOTE_BEFORE_MS before it)
+ * is the host's, not counted toward its own "Your connection is unstable", and "Your ping is high" isn't said for it
+ * (its controls still lag: the host still decides the inputs that come late). A spike's end waits HL_NOTE_WAIT_MS for
+ * that word, which comes one way after the host sees the jump. */
+#define HL_TOGETHER_MS   1000
+#define HL_PROBE_MIN_MS  100
+#define HL_NOTE_BEFORE_MS 2000
+#define HL_NOTE_WAIT_MS  2500         /* (the host's word on one address comes at its jump's end: "Probes") */
+#define HL_QUIET_MS      8000         /* joiner: "Your ping is high" not said this long after the host's word (the 4 s the
+                                        delay reads, the SPIKE_MS a jump turns to lag in, a second) */
+typedef struct {
+	u16 hi[PING_SECS];                 /* this remote PC's longest round trip in each of the last seconds (as g_ping_hi) */
+	u8  seen[PING_SECS];
+	u32 sec;
+	u8  spike, told;                   /* a jump going on (the joiner's rule); told: put down to the host or said whose */
+	u32 from, last, low_at;            /* ...its first and last high round trip, the last normal one */
+	int peak, usual;
+} HLink;
+static HLink g_hl[NPL];                /* host: each remote PC's link (see "The host's own connection") */
+static u32 g_hl_at[UNSTABLE_N], g_hl_i, g_hl_said_at;   /* host: its own hiccups (| 1), the warning's time */
+static u32 g_host_note_at;             /* joiner: when the host last said its own connection hiccuped (| 1) */
+static u32 g_hspike_at[UNSTABLE_N], g_hspike_i, g_hspike_said_at;   /* joiner: the host's hiccups it saw, the line's time */
+static u8  g_pend;                     /* joiner: a spike over, waiting HL_NOTE_WAIT_MS for the host's word */
+static u32 g_pend_from, g_pend_at, g_pend_len, g_pend_tick;
+static int g_pend_peak, g_pend_usual;
 static u32 g_stall_at;                 /* GetTickCount when this PC last came back from a stall (STALL_MS), 0 none */
+static u32 g_recv_prev;                /* the receive before this frame's: what it reads came after it ("The host's own connection") */
 #define STALL_MS        250          /* this long without receiving: this PC's game stopped (a hitch, a load) */
 static int g_ping_hi_last = -1;        /* ...the last longest one known (kept while no packets come: a level load) */
 static u32 g_stall_frames, g_stall_ticks, g_last_stall_log;   /* frames held back by others' inputs */
@@ -1156,6 +1202,9 @@ static void own_delay_reset(void)
 	g_own_delay_fast = g_spike = 0;
 	g_spike_from = g_spike_last = g_spike_low_at = g_spike_i = g_unstable_said_at = 0;
 	g_spike_peak = g_spike_usual = 0;
+	memset(g_hspike_at, 0, sizeof g_hspike_at);
+	g_host_note_at = g_hspike_i = g_hspike_said_at = 0;
+	g_pend = 0;
 }
 
 /* joiner: a round trip into its second's longest */
@@ -1214,9 +1263,50 @@ static void ping_hi_note(u32 rtt, u32 now)
 	ping_second(rtt, now);
 }
 
+/* joiner: the host said its own connection hiccuped at or after a jump that began at from ("The host's own connection") */
+static int host_note_covers(u32 from)
+{
+	return g_host_note_at && (int)(g_host_note_at - (from - HL_NOTE_BEFORE_MS)) >= 0;
+}
+
+/* joiner: a spike that's over, put down to the host's connection (its word came) or, after HL_NOTE_WAIT_MS (or at
+ * once, force), to this PC's own */
+static void spike_settle(u32 now, int force)
+{
+	char t[CHAT_MAX];
+	u32 n = 0;
+	int host = host_note_covers(g_pend_from);
+	if (!host && !force && now - g_pend_at < HL_NOTE_WAIT_MS) return;
+	g_pend = 0;
+	if (host) {
+		g_hspike_at[g_hspike_i++ % UNSTABLE_N] = now | 1;
+		for (int i = 0; i < UNSTABLE_N; i++)
+			if (g_hspike_at[i] && (int)(now - g_hspike_at[i]) < UNSTABLE_MS) n++;
+		log_msg("net: ping spike: round trip up to %d ms for %u ms (usual %d ms): the host's own connection, the host "
+		        "says, not this PC's; %u of the host's in the last %d s (tick %d)", g_pend_peak, g_pend_len, g_pend_usual, n,
+		        UNSTABLE_MS / 1000, g_pend_tick);
+		if (n >= UNSTABLE_N && (!g_hspike_said_at || (int)(now - g_hspike_said_at) >= UNSTABLE_MS)) {
+			chat_warning("The host's connection is unstable: everyone waits for it");
+			g_hspike_said_at = now | 1;
+		}
+		return;
+	}
+	g_spike_at[g_spike_i++ % UNSTABLE_N] = now | 1;
+	for (int i = 0; i < UNSTABLE_N; i++)
+		if (g_spike_at[i] && (int)(now - g_spike_at[i]) < UNSTABLE_MS) n++;   /* (signed: | 1 can be a ms ahead of now) */
+	log_msg("net: ping spike: round trip up to %d ms for %u ms (usual %d ms); the delay comes back down at once; %u "
+	        "spike(s) in the last %d s (tick %d)", g_pend_peak, g_pend_len, g_pend_usual, n, UNSTABLE_MS / 1000, g_pend_tick);
+	if (n >= UNSTABLE_N && !spect_place(g_slot) && (!g_unstable_said_at || (int)(now - g_unstable_said_at) >= UNSTABLE_MS)) {
+		fmt(t, "Your connection is unstable: your ping jumps to %d ms (Wi-Fi?)", g_pend_peak);
+		chat_warning(t);
+		g_unstable_said_at = now | 1;
+	}
+}
+
 /* joiner, each frame of a game: a high ping's end, or its turn from a spike to lag (see "Spikes") */
 static void spike_frame(u32 now)
 {
+	if (g_pend) spike_settle(now, 0);
 	if (g_spike == 1 && now - g_spike_from > SPIKE_MS) {
 		g_spike = 2;
 		ping_second((u32)g_spike_peak, now);   /* (lag: the delay keeps it as before) */
@@ -1229,20 +1319,16 @@ static void spike_frame(u32 now)
 	}
 	if (!g_spike || (int)(g_spike_low_at - g_spike_last) <= 0 || now - g_spike_last < SPIKE_BACK_MS) return;
 	if (g_spike == 1) {
-		u32 n = 0;
-		g_spike_at[g_spike_i++ % UNSTABLE_N] = now | 1;
-		for (int i = 0; i < UNSTABLE_N; i++)
-			if (g_spike_at[i] && (int)(now - g_spike_at[i]) < UNSTABLE_MS) n++;   /* (signed: | 1 can be a ms ahead of now) */
 		g_own_delay_fast = 1;
-		log_msg("net: ping spike: round trip up to %d ms for %u ms (usual %d ms); the delay comes back down at once; %u "
-		        "spike(s) in the last %d s (tick %d)", g_spike_peak, g_spike_last - g_spike_from, g_spike_usual, n,
-		        UNSTABLE_MS / 1000, g_ticks);
-		if (n >= UNSTABLE_N && !spect_place(g_slot) && (!g_unstable_said_at || (int)(now - g_unstable_said_at) >= UNSTABLE_MS)) {
-			char t[CHAT_MAX];
-			fmt(t, "Your connection is unstable: your ping jumps to %d ms (Wi-Fi?)", g_spike_peak);
-			chat_warning(t);
-			g_unstable_said_at = now | 1;
-		}
+		if (g_pend) spike_settle(now, 1);
+		g_pend = 1;
+		g_pend_from = g_spike_from;
+		g_pend_at = now;
+		g_pend_len = g_spike_last - g_spike_from;
+		g_pend_tick = g_ticks;
+		g_pend_peak = g_spike_peak;
+		g_pend_usual = g_spike_usual;
+		spike_settle(now, 0);   /* (at once when the host's word is already here) */
 	} else {
 		log_msg("net: the high ping is over (tick %d)", g_ticks);
 	}
@@ -1314,8 +1400,10 @@ static void own_delay_frame(u32 now)
 	}
 	/* (said only past the pass mark, as F1's yellow: under it the delay is the others' part, as at a match's start, the
 	 * other joiners' pings not known yet and counted at the pass mark: "Your ping (104 ms) is high"; 2026-12-04 lab) */
+	/* (nor while the host's word covers it: its own connection, not this PC's ping; "The host's own connection") */
 	if (own > NET_PING_PASS_MS && g_spike != 1 && g_own_delay >= LAG_SAY_MIN && g_own_delay >= g_own_delay_said + LAG_SAY_MIN &&
-	    (!g_own_delay_said_at || now - g_own_delay_said_at >= LAG_SAY_MS)) {
+	    (!g_own_delay_said_at || now - g_own_delay_said_at >= LAG_SAY_MS) &&
+	    !(g_host_note_at && now - g_host_note_at < HL_QUIET_MS) && !(g_spike && host_note_covers(g_spike_from))) {
 		fmt(t, "Your ping (%d ms) is high: your controls lag %d ms so others don't wait", own, g_own_delay * 1000 / 60);
 		chat_warning(t);
 		g_own_delay_said = g_own_delay;
@@ -1327,6 +1415,175 @@ static void own_delay_frame(u32 now)
 		chat_warning("Your ping is fine again: your controls don't lag any more");
 		g_own_delay_said = 0;
 		g_own_delay_said_at = now;
+	}
+}
+
+/* ---- The host's own connection (see g_hl) ---- */
+
+static void chat_queue(int l, u32 from, u32 to, const char *text);
+static int chat_link(int l);
+#define HL_PROBE_EARLY_MS 200        /* one address: probes sent this much before its late round trip's went count too */
+
+/* host: a remote PC's round trip into its second's longest (as ping_second) */
+static void hl_second(HLink *h, u32 rtt, u32 now)
+{
+	u32 sec = now / 1000;
+	if (sec != h->sec) {
+		for (u32 s = 1; s <= PING_SECS && s <= sec - h->sec; s++) {
+			h->hi[(h->sec + s) % PING_SECS] = 0;
+			h->seen[(h->sec + s) % PING_SECS] = 0;
+		}
+		h->sec = sec;
+	}
+	if (rtt > 0xffff) rtt = 0xffff;
+	if (rtt > h->hi[sec % PING_SECS]) h->hi[sec % PING_SECS] = (u16)rtt;
+	h->seen[sec % PING_SECS] = 1;
+}
+
+/* host: a remote PC's usual round trip (as ping_usual), -1 not known yet */
+static int hl_usual(const HLink *h, u32 now)
+{
+	u32 age = now / 1000 - h->sec, n = 0;
+	int best = -1;
+	if (!h->sec || age >= PING_SECS) return -1;
+	for (u32 s = 0; s < PING_SECS - age; s++) {
+		u32 i = (h->sec - s) % PING_SECS;
+		if (!h->seen[i]) continue;
+		n++;
+		if (best < 0 || h->hi[i] < best) best = h->hi[i];
+	}
+	return n >= 4 ? best : -1;
+}
+
+/* host: a round trip to remote PC l, measured (the joiner's spike rule, ping_hi_note) */
+static void hl_note(int l, u32 rtt, u32 now)
+{
+	HLink *h = &g_hl[l];
+	int usual = h->spike ? h->usual : hl_usual(h, now);
+	if (usual >= 0 && rtt > NET_PING_PASS_MS && rtt >= 2 * (u32)usual) {
+		if (!h->spike) {
+			h->spike = 1;
+			h->told = 0;
+			h->from = now;
+			h->peak = 0;
+			h->usual = usual;
+		}
+		h->last = now;
+		if ((int)rtt > h->peak) h->peak = (int)rtt;
+		return;   /* (kept out of the usual one) */
+	}
+	h->low_at = now;
+	hl_second(h, rtt, now);
+}
+
+/* host: its own connection hiccuped: every remote PC hears it, the host is told past UNSTABLE_N (or a long one) */
+static void hl_event(u32 now, int peak, const char *why)
+{
+	u32 n = 0;
+	g_hl_at[g_hl_i++ % UNSTABLE_N] = now | 1;
+	for (int i = 0; i < UNSTABLE_N; i++)
+		if (g_hl_at[i] && (int)(now - g_hl_at[i]) < UNSTABLE_MS) n++;
+	log_msg("net: this PC's own connection hiccuped (%s): the joiners waited for it; %u in the last %d s (tick %d)", why, n,
+	        UNSTABLE_MS / 1000, g_ticks);
+	for (int l = 1; l < NPL; l++)
+		if (live(l) && chat_link(l)) chat_queue(l, CHAT_SERVER, CHAT_NET, "host");
+	if ((n >= UNSTABLE_N || peak >= SPIKE_MS) && (!g_hl_said_at || (int)(now - g_hl_said_at) >= UNSTABLE_MS)) {
+		chat_warning("Your connection is unstable: the players wait for you (Wi-Fi?)");
+		g_hl_said_at = now | 1;
+	}
+}
+
+/* host, remote PCs at one address: l's jump was the host's connection if the probes to the master server were late too */
+static int hl_probed(int l, u32 now, int *late_out)
+{
+	HLink *h = &g_hl[l];
+	int late = helper_probe_late(h->from - (u32)h->peak - HL_PROBE_EARLY_MS, h->last, now), need = (h->peak - h->usual) * 3 / 4;
+	char why[256];
+	*late_out = late;
+	if (need < HL_PROBE_MIN_MS) need = HL_PROBE_MIN_MS;
+	if (late < need) return 0;
+	h->told = 1;
+	fmt(why, "%s's round trip jumped to %d ms (usual %d ms), and the probes to the master server came back %d ms late "
+	    "(usual %d ms)", mp_name(l), h->peak, h->usual, late, helper_probe_usual(now));
+	hl_event(now, h->peak, why);
+	return 1;
+}
+
+/* host: remote PC l's address as a witness: PCs behind one address (one house's router, the same PC) hiccup together,
+ * so they're one witness, never two (2026-12-10 laptop run W4: the two hidden joiners on one PC's Wi-Fi jumped
+ * together and the host took it as its own connection) */
+static u32 hl_ip(int l)
+{
+	return ip_of(&g_link[l].addr);
+}
+
+/* host: how many different addresses the remote PCs with this mask's bits are at */
+static int hl_ips(u32 mask)
+{
+	int n = 0;
+	for (int l = 1; l < NPL; l++) {
+		int seen = 0;
+		if (!(mask >> l & 1)) continue;
+		for (int k = 1; k < l && !seen; k++) seen = (mask >> k & 1) && hl_ip(k) == hl_ip(l);
+		n += !seen;
+	}
+	return n;
+}
+
+/* host, each frame of a game: each remote PC's jumps, and whose connection they were */
+static void hl_frame(u32 now)
+{
+	int n = 0, spiking = 0, told = 0, peak = 0, ips, late;
+	u32 lo = 0, hi = 0, all = 0, known = 0;
+	char why[256];
+	if (g_mode != NET_HOST) {
+		helper_probe_frame(now, 0);
+		return;
+	}
+	for (int l = 1; l < NPL; l++)
+		if (live(l)) all |= 1u << l;
+		else g_hl[l].spike = 0;
+	ips = hl_ips(all);
+	helper_probe_frame(now, ips == 1);   /* (one address: the master server is the second witness) */
+	for (int l = 1; l < NPL; l++) {
+		HLink *h = &g_hl[l];
+		if (!live(l)) continue;
+		if (h->spike && now - h->from >= PING_SECS * 1000u) {
+			h->spike = 0;   /* (a round trip that stays high is the usual one now) */
+		} else if (h->spike && (int)(h->low_at - h->last) > 0 && now - h->last >= SPIKE_BACK_MS) {
+			if (h->told) {
+			} else if (ips > 1) {
+				log_msg("net: %s's round trip jumped to %d ms for %u ms (usual %d ms), not every remote PC's did: %s's "
+				        "connection (tick %d)", mp_name(l), h->peak, h->last - h->from, h->usual, mp_name(l), g_ticks);
+			} else if (hl_probed(l, now, &late)) {
+				for (int k = 1; k < NPL; k++)   /* (one hiccup: the others behind that address jumped with it) */
+					if (live(k) && g_hl[k].spike) g_hl[k].told = 1;
+			} else {
+				if (late < 0)
+					log_msg("net: %s's round trip jumped to %d ms for %u ms (usual %d ms); no probes to the master server "
+					        "to tell whose connection it was (tick %d)", mp_name(l), h->peak, h->last - h->from, h->usual, g_ticks);
+				else
+					log_msg("net: %s's round trip jumped to %d ms for %u ms (usual %d ms), the probes to the master server "
+					        "were on time (%d ms late at most): %s's connection (tick %d)", mp_name(l), h->peak, h->last - h->from,
+					        h->usual, late, mp_name(l), g_ticks);
+			}
+			h->spike = 0;
+		}
+		if (!h->spike && hl_usual(h, now) < 0) continue;   /* (no usual round trip yet: no witness) */
+		n++;
+		known |= 1u << l;
+		if (!h->spike) continue;
+		spiking++;
+		told |= h->told;
+		if (!lo || (int)(h->from - lo) < 0) lo = h->from;
+		if (!hi || (int)(h->from - hi) > 0) hi = h->from;
+		if (h->peak > peak) peak = h->peak;
+	}
+	if (n >= 2 && hl_ips(known) >= 2 && spiking == n && !told && hi - lo <= HL_TOGETHER_MS) {
+		for (int l = 1; l < NPL; l++)
+			if (live(l) && g_hl[l].spike) g_hl[l].told = 1;
+		fmt(why, "the round trips of all %d remote PCs, at %d addresses, jumped together, up to %d ms", n, hl_ips(known), peak);
+		hl_event(now, peak, why);
 	}
 }
 
@@ -1389,6 +1646,7 @@ static void link_reset(Link *k)
 	k->addr = a;
 	k->used = used;
 	k->ping = -1;
+	if (k >= g_link && k < g_link + NPL) memset(&g_hl[k - g_link], 0, sizeof g_hl[0]);   /* ("The host's own connection") */
 	k->chat_stream = (GetTickCount() * 0x9e3779b1u ^ (u32)(unsigned long)k ^ counter()) | 1;
 }
 
@@ -3370,6 +3628,11 @@ static void chat_received(int l, const PktChat *p)
 			else if (p->from == CHAT_SERVER) admin_received(text);
 		} else if (p->to == CHAT_VOTE) {
 			if (g_mode == NET_HOST) vote_message(l, text);
+		} else if (p->to == CHAT_NET) {   /* the host's own connection hiccuped ("The host's own connection") */
+			if (g_mode == NET_JOIN && p->from == CHAT_SERVER) {
+				g_host_note_at = GetTickCount() | 1;
+				log_msg("net: the host says its own connection hiccuped (tick %d)", g_ticks);
+			}
 		} else if (g_mode == NET_JOIN && p->from == CHAT_SERVER) {
 			chat_server(text);
 		} else if (p->to != CHAT_ALL) {   /* a whisper: this PC's player's, or (host) a joiner's to pass on */
@@ -3824,6 +4087,10 @@ static void on_input(int l, const u8 *b, u32 size)
 			/* (one sent before this PC's game stopped counts the stop as ping: a 3 s hitch's 3078 ms made the controls
 			 * lag 500 ms for 13 s after, its chat saying the ping was high; 2026-12-04 lab, FRZ3, WF4) */
 			if (g_mode == NET_JOIN && l == 0 && (!g_stall_at || (int)(p->echo - g_stall_at) >= 0)) ping_hi_note(rtt, now);
+			/* (the host's witness: the round trip up to the receive before this one, which it came after: a long frame of the
+			 * host's own, under STALL_MS (a rollback's re-run ticks on a slow PC), isn't its connection; 2026-12-10 W5) */
+			if (g_mode == NET_HOST && l > 0 && (!g_stall_at || (int)(p->echo - g_stall_at) >= 0))
+				hl_note(l, g_recv_prev && (int)(g_recv_prev - p->echo - p->held) > 0 ? g_recv_prev - p->echo - p->held : 0, now);
 		}
 	}
 	if (g_mode == NET_JOIN) {
@@ -7877,6 +8144,7 @@ static void receive(void)
 	u32 t = GetTickCount();
 
 	if (last && t - last > STALL_MS) g_stall_at = t ? t : 1;
+	g_recv_prev = last;
 	last = t;
 
 	for (;;) {
@@ -10165,6 +10433,7 @@ static u32 rolling_frame(u32 count, void *actions, u32 *ticks_run, u32 wanted, u
 	}
 	if ((count & 0xffff) && actions) take_record((const u32 *)actions);
 	own_delay_frame(now);
+	hl_frame(now);   /* ("The host's own connection") */
 	while (g_gen < g_ticks + n + g_own_delay) make_input();   /* ("A slow player pays") */
 	if (g_mode == NET_HOST) joining_frame();
 	hist_append();   /* every PC: the host's history for joiners, everyone's recording */
@@ -12879,6 +13148,9 @@ static int net_open(void)
 		log_msg("net: joining %d.%d.%d.%d:%d", ip[0], ip[1], ip[2], ip[3], ntohs(g_link[0].addr.port));
 	} else {
 		g_slot = 0;
+		memset(g_hl, 0, sizeof g_hl);
+		memset(g_hl_at, 0, sizeof g_hl_at);
+		g_hl_i = g_hl_said_at = 0;
 		log_msg("net: hosting on UDP port %d", g_port);
 		upnp_start(g_port);   /* players on the internet: the router forwards the port here (upnp.c) */
 	}
@@ -12936,6 +13208,7 @@ static void net_leave(void)
 	lobby_goodbye();
 	session_end("left from the menu");
 	upnp_stop();
+	helper_probe_frame(0, 0);
 	if (g_sock != INVALID_SOCKET) helper_closed(g_sock), closesocket(g_sock);
 	g_sock = INVALID_SOCKET;
 	if (g_adopt != INVALID_SOCKET) closesocket(g_adopt);
@@ -13668,6 +13941,7 @@ void net_exit(void)
 	session_end("game closed");
 	upnp_stop();
 	net_query_close();
+	helper_probe_frame(0, 0);
 	if (g_sock != INVALID_SOCKET) closesocket(g_sock);
 	g_sock = INVALID_SOCKET;
 }
