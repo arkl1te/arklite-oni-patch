@@ -30,6 +30,9 @@ void *memcpy(void *d, const void *s, unsigned n)
 
 typedef struct { u16 year, month, weekday, day, hour, minute, second, ms; } SYSTEMTIME;
 __declspec(dllimport) void WINAPI GetLocalTime(SYSTEMTIME *);
+__declspec(dllimport) int  WINAPI SystemTimeToFileTime(const SYSTEMTIME *, unsigned long long *);
+__declspec(dllimport) int  WINAPI FileTimeToSystemTime(const unsigned long long *, SYSTEMTIME *);
+__declspec(dllimport) u32  WINAPI GetLastError(void);
 __declspec(dllimport) int  WINAPI CreateDirectoryA(const char *, void *);
 __declspec(dllimport) int  WINAPI DeleteFileA(const char *);
 __declspec(dllimport) int  WINAPI CloseHandle(HANDLE);
@@ -90,9 +93,25 @@ HANDLE log_file_create(const char *name, char *path)
 			}
 		}
 	}
+	/* A name another file of this second already has goes to the next second's: two Onis that log to one
+	 * folder made the same name (2026-12-06, f97bbe1: two Onis of one install, the joiner's rollback check
+	 * file of a session's first second couldn't be opened while the host's of that second was, and its
+	 * first checks went nowhere three times). CREATE_NEW: never write over another file. */
 	GetLocalTime(&t);
-	fmt(path, LOG_DIR "\\%s_%04d-%02d-%02d_%02d-%02d-%02d%s", stem, t.year, t.month, t.day, t.hour, t.minute, t.second, ext);
-	return CreateFileA(path, 0x40000000 /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, 0, 2 /* CREATE_ALWAYS */, 0x80, 0);
+	for (u32 k = 0; ; k++) {
+		HANDLE f;
+		unsigned long long ft;
+		u32 e;
+		fmt(path, LOG_DIR "\\%s_%04d-%02d-%02d_%02d-%02d-%02d%s", stem, t.year, t.month, t.day, t.hour, t.minute, t.second, ext);
+		f = CreateFileA(path, 0x40000000 /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, 0, 1 /* CREATE_NEW */, 0x80, 0);
+		if (f != INVALID_HANDLE_VALUE || k == 9) return f;
+		e = GetLastError();
+		if (e != 80 /* ERROR_FILE_EXISTS */ && e != 183 /* ERROR_ALREADY_EXISTS */ && e != 32 /* ERROR_SHARING_VIOLATION */)
+			return f;
+		if (!SystemTimeToFileTime(&t, &ft)) return f;
+		ft += 10000000;   /* (100 ns steps: one second) */
+		if (!FileTimeToSystemTime(&ft, &t)) return f;
+	}
 }
 
 /* ---- Log writes on a thread of their own ------------------------------------------------------ *

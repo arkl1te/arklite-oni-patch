@@ -214,7 +214,9 @@ typedef unsigned long long u64;
 #define WARM_WAIT_MS    1500         /* a new player: this long for anyone coming along, then the reload */
 #define RELOAD_EVERY_MS 60000        /* ...but one PC gets the warm-up reloaded for it once in this long (a PC that keeps
                                        failing to catch up, or a hostile one, would otherwise restart everyone's game) */
-#define HIST_BYTES      (64u << 20)  /* the session's inputs kept for players joining it: 64 MB, about 97 minutes */
+#define HIST_BYTES      (64u << 20)  /* the session's inputs kept for players joining it and the recording: 64 MB, 155344
+                                       ticks, about 43 minutes (HIST_TICK: 432 bytes a tick with 9 players' places; it was
+                                       97 minutes with 4) */
 #define HIST_TICK       (PLS * 12)   /* u32 per tick: every player's input (spectators have none) */
 #define HIST_REQ_TICKS  600          /* a joiner asks for this many ticks at once... */
 #define HIST_REQ_PKTS   64           /* ...which the host sends in at most this many packets */
@@ -626,6 +628,7 @@ typedef struct {
 	struct { u32 seq, at, from, to; char text[CHAT_MAX]; } chat_out[CHAT_QUEUE];
 	u32 chat_out_n, chat_seq, chat_stream, chat_sent_at, chat_in_stream, chat_in_seq;
 	u8 admin;                   /* host: the console made it an admin (until it leaves): its F1 Admin page changes the server */
+	u8 adm_off;                 /* host: that ended as it went (mark_gone): its PC hears "off" once it's back (admin_frame) */
 	u8 adm_pend;                /* host: its admin's name (1) and MOTD (2) came, for its next "apply" */
 	char adm_name[NET_SERVER_NAME_MAX], adm_motd[NET_MOTD_MAX];
 } Link;
@@ -900,6 +903,7 @@ static u8  *g_hist_got;                /* joiner: the ticks that came */
 static u32 g_hist_n;                   /* the ticks kept (joiner: here without a gap) */
 static u32 g_hist_cap, g_hist_committed;
 static int g_hist_ok;                  /* host: the history covers the whole session */
+static int g_hist_cut;                 /* it stopped (hist_append): ticks < g_hist_n are kept, for the recording */
 static u32 g_hist_avail, g_hist_nplayers;   /* joiner: the host's, as its last PKT_HIST said */
 static u32 g_hist_req_at, g_hist_req_to;    /* joiner: the last request, and the tick it asked up to */
 
@@ -1347,17 +1351,20 @@ static int ping_hi(u32 now)
 	return g_ping_hi_last;
 }
 
-/* joiner: the ticks its inputs should be made ahead, for them to reach the host before its deadline (LATE_SLOP) */
-static u32 delay_wanted(u32 now, int *own_ms, int *other_ms)
+/* joiner: the ticks its inputs should be made ahead, for them to reach the host before its deadline (LATE_SLOP);
+ * unknown: the other joiners counted whose round trip isn't known yet (counted at the pass mark) */
+static u32 delay_wanted(u32 now, int *own_ms, int *other_ms, int *unknown)
 {
 	int own = ping_hi(now), other = -1, ticks;
 	u32 lag = 0;
 	if (g_spike == 1 && g_spike_peak > own) own = g_spike_peak;   /* (a spike's round trips: see "Spikes") */
 	*own_ms = own;
 	*other_ms = -1;
+	*unknown = 0;
 	if (g_mode != NET_JOIN || !ROLLING || spect_place(g_slot) || own < 0) return 0;
 	for (int q = 1; q < (int)g_nplayers; q++)   /* (the host's own players: no round trip; as late_decide counts them) */
 		if (q != g_slot && !gone(q) && !absent(q)) {
+			if (g_peer_ping[q] < 0) (*unknown)++;
 			if (g_peer_ping[q] > other) other = g_peer_ping[q];
 			if (late_lag(g_peer_ping[q]) > lag) lag = late_lag(g_peer_ping[q]);
 		}
@@ -1370,11 +1377,11 @@ static u32 delay_wanted(u32 now, int *own_ms, int *other_ms)
  * leaves a frame without an input: its keys go in the next); the player is told when it starts, grows or ends */
 static void own_delay_frame(u32 now)
 {
-	int own, other;
+	int own, other, unknown;
 	u32 want;
 	char t[CHAT_MAX];
 	spike_frame(now);
-	want = delay_wanted(now, &own, &other);
+	want = delay_wanted(now, &own, &other, &unknown);
 	if (spect_place(g_slot)) g_own_delay = 0;   /* (at once: a spectator's inputs tell the host how far it runs) */
 	if (want > g_own_delay) {
 		g_own_delay = want;
@@ -1393,15 +1400,23 @@ static void own_delay_frame(u32 now)
 		g_own_delay_fast = 0;
 	}
 	if (g_own_delay != g_own_delay_logged && (now - g_own_delay_log_at >= 2000 || !g_own_delay || !g_own_delay_logged)) {
-		log_msg("net: this PC's inputs are made %d ticks ahead (%d ms): its round trip to the host is up to %d ms, the "
-		        "other joiners' up to %d ms (tick %d)", g_own_delay, g_own_delay * 1000 / 60, own, other, g_ticks);
+		char oth[48] = "";
+		if (other >= 0) fmt(oth, ", the other joiners' up to %d ms", other);   /* (none, or none heard yet: "-1 ms" was logged) */
+		log_msg("net: this PC's inputs are made %d ticks ahead (%d ms): its round trip to the host is up to %d ms%s (tick %d)",
+		        g_own_delay, g_own_delay * 1000 / 60, own, oth, g_ticks);
 		g_own_delay_logged = g_own_delay;
 		g_own_delay_log_at = now;
 	}
 	/* (said only past the pass mark, as F1's yellow: under it the delay is the others' part, as at a match's start, the
 	 * other joiners' pings not known yet and counted at the pass mark: "Your ping (104 ms) is high"; 2026-12-04 lab) */
 	/* (nor while the host's word covers it: its own connection, not this PC's ping; "The host's own connection") */
-	if (own > NET_PING_PASS_MS && g_spike != 1 && g_own_delay >= LAG_SAY_MIN && g_own_delay >= g_own_delay_said + LAG_SAY_MIN &&
+	/* (nor while a spike's delay comes back down, g_own_delay_fast: it said "Your ping (315 ms) is high: your controls lag
+	 * 483 ms" of a 669 ms spike's delay that was 133 ms a second later, 2026-12-06 f97bbe1; what stays is said once down.
+	 * Nor while another joiner's round trip isn't known yet, unknown: counted at the pass mark, the delay is mostly theirs;
+	 * at a session's start and after a catch-up it said "Your ping (171 ms) is high: your controls lag 116 ms", and 0 ticks
+	 * were wanted 4 s later, once the host had said it) */
+	if (own > NET_PING_PASS_MS && g_spike != 1 && !g_own_delay_fast && !unknown && g_own_delay >= LAG_SAY_MIN &&
+	    g_own_delay >= g_own_delay_said + LAG_SAY_MIN &&
 	    (!g_own_delay_said_at || now - g_own_delay_said_at >= LAG_SAY_MS) &&
 	    !(g_host_note_at && now - g_host_note_at < HL_QUIET_MS) && !(g_spike && host_note_covers(g_spike_from))) {
 		fmt(t, "Your ping (%d ms) is high: your controls lag %d ms so others don't wait", own, g_own_delay * 1000 / 60);
@@ -2228,6 +2243,7 @@ static int hist_room(u32 n)
 static void hist_reset(void)
 {
 	g_hist_ok = hist_alloc();
+	g_hist_cut = 0;
 	g_hist_n = g_hist_avail = g_hist_req_at = g_hist_req_to = 0;
 	g_hist_nplayers = 0;
 	if (!g_hist_ok) return;
@@ -2256,8 +2272,10 @@ static void hist_append(void)
 	while (g_hist_n < upto) {
 		u32 t = g_hist_n, *row;
 		if (t + RING - 8 < g_gen || !hist_room(t + 1)) {
-			log_msg("net: the session's inputs from tick %d couldn't be kept: from now on players join at the next reload", t);
+			log_msg("net: the session's inputs from tick %d couldn't be kept: from now on players join at the next reload "
+			        "(the recording keeps the ticks before it)", t);
 			g_hist_ok = 0;
+			g_hist_cut = 1;
 			return;
 		}
 		row = g_hist + t * HIST_TICK;
@@ -3854,7 +3872,8 @@ static void mark_gone(int p, int left, const char *why, int said)
 	g_gone |= 1u << p;
 	if (left) g_left |= 1u << p;
 	g_link[p].chat_out_n = 0;
-	g_link[p].admin = 0;   /* (back in, the console names it again) */
+	if (g_link[p].admin) g_link[p].adm_off = 1;   /* (back in, the console names it again; its PC is told, admin_frame) */
+	g_link[p].admin = 0;
 	if (g_off_from[p] > g_gen) g_off_from[p] = g_gen;
 	log_msg("net: %s (player %d) %s; their player stands still from tick %d and is out of the game from tick %d", mp_name(p),
 	        p + 1, why, g_have[p], g_gen);
@@ -7289,7 +7308,9 @@ static void back_to_lobby(const char *why)
 	log_msg("net: back to the lobby (%s): reloading level %d", why, level);
 	g_over_lost = 1;   /* no goodbye: the other PCs go back too */
 	g_match_pending = 0;
-	session_end("match over");
+	/* (its reason, for the level's end line and the recording's "ended:": "match over" was said of a warm-up the host
+	 * went on with after this PC lost it, 2026-12-06 f97bbe1) */
+	session_end(why);
 	/* Out of the session: if the host lets this PC in again, it's into the same session number
 	 * (a warm-up goes on), which must not read as a repeat. A failed catch-up keeps it: HELLO
 	 * says catchup_failed for that session. */
@@ -7302,6 +7323,9 @@ static void end_received(int l, const PktEnd *p)
 {
 	if (p->level != g_level) return;
 	if (g_mode == NET_HOST) {
+		/* Only on the end screen: a joiner sends END until the next start reaches it, and one that came after the reload
+		 * for the warm-up logged "pressed fire" again (2026-12-06 a0f93a6; begin_run cleared it, so only the line) */
+		if (g_state != S_OVER) return;
 		if (g_link[l].end_ready != (int)p->ready && p->ready) log_msg("net: %s (player %d) pressed fire", mp_name(l), l + 1);
 		g_link[l].end_ready = p->ready;
 		return;
@@ -7579,6 +7603,11 @@ static void joining_live(int l, u32 from)
 	k->own_ack = k->own_sent = k->real_hi = from;
 	k->near_since = 0;
 	k->held_logged = 0;
+	/* Its input packets count from here, as its PC's own count started with its level's load ("Lost input packets"; in_hi
+	 * stays): a player who came back into a session went on from its first time in it, and its PC logged "10 of 13990 to
+	 * it" in 30 s (2026-12-06 f97bbe1, after the freeze: 10375 of them from before it left) */
+	k->in_got = k->in_lost = k->their_got = k->their_lost = 0;
+	k->log_got = k->log_lost = k->log_tgot = k->log_tlost = 0;
 	log_msg("net: %s (player %d) caught up to tick %d (the session is at %d): in sync, coming in", mp_name(l), l + 1, from,
 	        g_ticks);
 }
@@ -7630,8 +7659,9 @@ static void joining_frame(void)
 		g_off_from[l] = 0xffffffffu;
 		k->joining = 0;
 		k->ready = 0;
-		log_msg("net: %s (player %d) comes into the game at tick %d (now %d), with %d players", mp_name(l), l + 1, t, g_ticks,
-		        bits(present_mask()));
+		int n = bits(present_mask());
+		log_msg("net: %s (player %d) comes into the game at tick %d (now %d), with %d player%s", mp_name(l), l + 1, t, g_ticks,
+		        n, n == 1 ? "" : "s");
 	}
 }
 
@@ -8252,7 +8282,14 @@ static void receive(void)
 			end_received(l, (const PktEnd *)buf);
 		} else if (h->type == PKT_INPUT && (g_state == S_RUN || g_state == S_OVER)) {
 			g_link[l].last_recv = GetTickCount();
-			if (!g_ninputs_recv++) log_msg("net: first input from %s", g_mode == NET_HOST ? "a joiner" : "the host");
+			if (!g_ninputs_recv++) {
+				log_msg("net: first input from %s", g_mode == NET_HOST ? "a joiner" : "the host");
+				/* joiner: the host runs the session from here; what this PC sent before may have waited in the host's socket
+				 * while its level loaded, so those round trips aren't the connection (as a stall of this PC's: g_stall_at).
+				 * A slow host's load came out as an 899 ms round trip at a warm-up's tick 0: inputs made 30 ticks ahead,
+				 * the controls 500 ms late for 11 s (2026-12-06, a0f93a6) */
+				if (g_mode == NET_JOIN) g_stall_at = g_link[l].last_recv ? g_link[l].last_recv : 1;
+			}
 			on_input(l, (const u8 *)buf, (u32)n);
 		} else if (h->type == PKT_INPUT) {
 			static PktInput pk;
@@ -8475,8 +8512,8 @@ static void session_begin(u32 level)
 		}
 		log_msg("net: level %d loaded: lobby (F3: ready)%s", level, g_mode == NET_HOST ? ", waiting for players to join" : "");
 	} else {
-		log_msg("net: level %d reloaded for the %s (tick %d, state %08x, %d characters, %d players, this PC's is player %d); %s",
-		        level, g_warm ? "warm-up" : "match", g_start_tick, g_start_hash, n, g_nplayers, g_slot + 1,
+		log_msg("net: level %d reloaded for the %s (tick %d, state %08x, %d characters, %d player%s, this PC's is player %d); %s",
+		        level, g_warm ? "warm-up" : "match", g_start_tick, g_start_hash, n, g_nplayers, g_nplayers == 1 ? "" : "s", g_slot + 1,
 		        g_mode == NET_HOST ? "waiting for the joiners" : g_catchup ? "catching up with the host" : "joining the host");
 		if (g_catchup && g_mode == NET_JOIN) catchup_begin();
 	}
@@ -8488,7 +8525,7 @@ static void begin_run(void)
 	g_match_pending = 0;
 	g_load_players = g_nplayers;
 	if (ROLLING) hist_reset();   /* the host serves it to joiners; every PC records it (rec_write) */
-	else g_hist_ok = 0;
+	else g_hist_ok = g_hist_cut = 0;
 	if (!g_warm) g_ready = 0;
 	g_gen = g_delay;   /* ticks 0..delay-1: no input from any PC */
 	for (int l = 0; l < NPL; l++) {
@@ -8754,7 +8791,8 @@ static void rec_write(const char *why) { rec_write_to(0, why, 1); }
 /* bug.c: this session's recording so far (the session goes on), 0 if there is none */
 int net_rec_snapshot(const char *path)
 {
-	if (!g_hist_ok || !g_hist || !g_hist_n || !g_session[0] || (g_state != S_RUN && g_state != S_LOST && g_state != S_OVER)) return 0;
+	if ((!g_hist_ok && !g_hist_cut) || !g_hist || !g_hist_n || !g_session[0] || (g_state != S_RUN && g_state != S_LOST && g_state != S_OVER))
+		return 0;
 	rec_write_to(path, "a /bug report (the session went on)", 0);
 	return 1;
 }
@@ -8764,11 +8802,13 @@ static void rec_write_to(const char *given, const char *why, int send)
 	char path[MAX_PATH], line[256], name[MAX_PATH];
 	static char text[8192];
 	Compat c;
-	u32 ticks = g_hist_n, cap, used = 0, w, nh, hdr[3], tail[3];
+	u32 ticks = g_hist_n, cap, used = 0, w, nh, hdr[3], tail[3], top = 0;
 	u8 *enc;
 	HANDLE f;
 
-	if (!g_hist_ok || !g_hist || (!given && ticks < REC_MIN_TICKS) || !g_session[0]) return;
+	/* (a history that filled up (g_hist_cut) still has its first ticks: a session over 43 minutes kept no recording and
+	 * sent no match report, 2026-12-06: the host's of a 65-minute warm-up) */
+	if ((!g_hist_ok && !g_hist_cut) || !g_hist || (!given && ticks < REC_MIN_TICKS) || !g_session[0]) return;
 	str_cpy(name, sizeof name, log_path());
 	{
 		u32 n = str_len(name);
@@ -8798,6 +8838,7 @@ static void rec_write_to(const char *given, const char *why, int send)
 				for (int x = 0; x < 12; x++)
 					if (row[p * 12 + x] != prev[p * 12 + x]) words |= (u16)(1 << x);
 				if (!words) continue;
+				if ((u32)p >= top) top = (u32)p + 1;   /* (a player who had input: named below) */
 				enc[used + p / 8] |= (u8)(1 << (p & 7));
 				memcpy(enc + k, &words, 2);
 				k += 2;
@@ -8811,7 +8852,9 @@ static void rec_write_to(const char *given, const char *why, int send)
 	compat_mine(&c);
 	fmt(line, "arklite: %s, source %08x", ARKLITE_VERSION, (u32)ARKLITE_SRC_HASH); rec_line(text, sizeof text, line);
 	fmt(line, "session: %s (%s)", g_session, g_rec_warm ? "warm-up" : "match"); rec_line(text, sizeof text, line);
-	fmt(line, "ended: %s", why); rec_line(text, sizeof text, line);
+	if (g_hist_cut) fmt(line, "ended: %s; its inputs from tick %u couldn't be kept", why, ticks);
+	else fmt(line, "ended: %s", why);
+	rec_line(text, sizeof text, line);
 	fmt(line, "level: %d, map %s (%s), files %08x", g_level, custom_game_level_name(g_level), custom_game_level_folder(g_level), g_map_hash);
 	rec_line(text, sizeof text, line);
 	fmt(line, "compat: version %s, files %08x %08x %08x %08x, source %08x, map %08x, players %u, mods %08x", c.version, c.files[0],
@@ -8826,7 +8869,10 @@ static void rec_write_to(const char *given, const char *why, int send)
 	fmt(line, "load: players %u, match seeds %08x %08x, start tick %u, start state %08x, dedicated host %d", g_load_players,
 	    g_rec_mseed[0], g_rec_mseed[1], g_start_tick, g_start_hash, g_mode == NET_HOST ? g_dedicated != 0 : g_ded_host != 0);
 	rec_line(text, sizeof text, line);
-	for (int p = 0; p < (int)g_nplayers && p < PLS; p++) { fmt(line, "player %d: %s", p + 1, mp_name(p)); rec_line(text, sizeof text, line); }
+	/* every player who had input, the ones who left included: the host's recording of a warm-up named only its own
+	 * player after the joiner who played in it had left (its players went back to 1), 2026-12-06 f97bbe1 */
+	if (top < g_nplayers) top = g_nplayers;
+	for (int p = 0; p < (int)top && p < PLS; p++) { fmt(line, "player %d: %s", p + 1, mp_name(p)); rec_line(text, sizeof text, line); }
 	nh = ticks / HASH_EVERY + 1;
 	f = CreateFileA(path, 0x40000000, 1, 0, 2 /* CREATE_ALWAYS */, 0x80, 0);
 	if (f == INVALID_HANDLE_VALUE) { VirtualFree(enc, 0, 0x8000); return; }
@@ -9083,6 +9129,8 @@ static void pb_end(const char *how)
 	}
 }
 
+static void stall_window_reset(void);
+
 static void session_end(const char *why)
 {
 	if (g_state == S_IDLE) return;
@@ -9132,6 +9180,7 @@ static void session_end(const char *why)
 	}
 	else if (g_state == S_WAIT)
 		log_msg("net: level %d ended (%s) before the match started", g_level, why);
+	stall_window_reset();   /* (the next level's first 30 s lines are its own) */
 	lockstep_fpu_watch(0);
 	g_state = S_IDLE;
 }
@@ -9162,7 +9211,10 @@ static void host_check_silence(u32 now)
 			lobby_leave(l);
 	for (int l = 1; l < (int)g_nplayers; l++)
 		if (g_link[l].used && !gone(l) && (int)(now - g_link[l].last_recv) > limit) {
-			if (limit != LOST_MS) log_msg("net: %s (player %d) silent for %d s in a game of %u players", mp_name(l), l + 1, limit / 1000, players_playing());
+			if (limit != LOST_MS) {
+				u32 n = players_playing();
+				log_msg("net: %s (player %d) silent for %d s in a game of %u player%s", mp_name(l), l + 1, limit / 1000, n, n == 1 ? "" : "s");
+			}
 			mark_gone(l, 0, "stopped answering", 1);
 			report_net(REPORT_DROP, g_session, net_local_slot(), g_ticks, 0, 0, 0);
 		}
@@ -9373,9 +9425,10 @@ static void start_match(void)
 		rules_take();    /* (the Admin page's mutators, the same way) */
 		for (int i = 0; i < 3; i++) send_lobby_all(1);   /* and again for each HELLO that still says lobby */
 	}
-	log_msg("net: the %s starts: reloading level %d for %d players, this PC's is player %d (RNG %08x/%08x)",
-	        g_warm ? "warm-up" : "match", level, g_nplayers, g_slot + 1, g_match_seed, g_match_local_seed);
-	if (g_dedicated && g_mode == NET_HOST) server_print(g_warm ? "Warm-up (%d players)." : "The match starts (%d players).", g_nplayers - 1);
+	log_msg("net: the %s starts: reloading level %d for %d player%s, this PC's is player %d (RNG %08x/%08x)",
+	        g_warm ? "warm-up" : "match", level, g_nplayers, g_nplayers == 1 ? "" : "s", g_slot + 1, g_match_seed, g_match_local_seed);
+	if (g_dedicated && g_mode == NET_HOST)   /* ("1 players" on the server's console, 2026-12-06 f97bbe1) */
+		server_print(g_warm ? "Warm-up (%d player%s)." : "The match starts (%d player%s).", g_nplayers - 1, g_nplayers == 2 ? "" : "s");
 	g_match_pending = 1;
 	g_quiet_end = 1;
 	session_end(g_warm ? "warm-up starting" : "match starting");
@@ -9574,7 +9627,8 @@ static int ready_frame(u32 now)
 	}
 	if (g_change_until && (g_state != S_LOBBY || lobby_players() >= g_change_players || (int)(now - g_change_until) >= 0)) {
 		if (g_state == S_LOBBY)
-			log_msg("net: %d of the %d players are back after the map change", lobby_players(), g_change_players);
+			log_msg("net: %d of the %d player%s %s back after the map change", lobby_players(), g_change_players,
+			        g_change_players == 1 ? "" : "s", lobby_players() == 1 ? "is" : "are");
 		g_change_until = 0;
 	}
 	if ((g_state == S_LOBBY ? (solo_session() ? lobby_players() >= 1 : players >= 2) : newcomers()) && !g_countdown_end &&
@@ -10052,6 +10106,30 @@ static void frame_log(void)
 	memset(g_fr_slow_rb, 0, sizeof g_fr_slow_rb);
 	memset(g_fr_slow_rb_us, 0, sizeof g_fr_slow_rb_us);
 	g_fr_n = g_fr_max_us = g_fr_sum_ms = g_fr_rb_ms = 0;
+}
+
+/* A level's end (session_end) starts the 30 s lines over. What the window held since its last lines belongs to
+ * the level that ended (its end lines give the totals); it came out as the next level's first "last 30 s",
+ * before that level's "rollback on" even (2026-12-06, f97bbe1: "player 3: ... 62 rollbacks", "a tick's parts:
+ * ... over 328 ticks", "frames in the last 30 s: 373" from the match that had just ended). Each link's packet
+ * counts start over with the level (session_begin). */
+static void stall_window_reset(void)
+{
+	char ph[640];
+	rollback_phase_text(ph, sizeof ph);   /* (its sums start over) */
+	memset(g_fr_hist, 0, sizeof g_fr_hist);
+	memset(g_fr_slow, 0, sizeof g_fr_slow);
+	memset(g_fr_slow_rb, 0, sizeof g_fr_slow_rb);
+	memset(g_fr_slow_rb_us, 0, sizeof g_fr_slow_rb_us);
+	g_fr_n = g_fr_max_us = g_fr_sum_ms = g_fr_rb_ms = 0;
+	memset(g_wait_by, 0, sizeof g_wait_by);
+	memset(g_rb_by, 0, sizeof g_rb_by);
+	g_rb_restore_us_sum = g_rb_rerun_us_sum = g_rb_rerun_ticks = 0;
+	g_rb_us_sum = g_rb_us_max = g_rb_restore_us_max = g_rb_timed = 0;
+	g_stall_frames = g_stall_ticks = 0;
+	g_aim_saved = 0;
+	memset(g_seen_30, 0, sizeof g_seen_30);
+	g_last_stall_log = GetTickCount();
 }
 static int g_lag_waited;  /* this frame waited for inputs */
 
@@ -12404,8 +12482,8 @@ static int vote_frame(u32 now)
 			g_vote.shown_to = now + (pass ? VOTE_ACT_MS : 0) + VOTE_SHOW_MS;
 			g_vote.last_send = 0;
 			vote_what(what, sizeof what, g_vote.kind, g_vote.subject, g_vote.reason);
-			log_msg("net: the vote to %s %s: %d yes, %d no, %d players%s", what, pass ? "passed" : "failed", yes, no, voters,
-			        toss ? " (a tie: the coin said so)" : "");
+			log_msg("net: the vote to %s %s: %d yes, %d no, %d player%s%s", what, pass ? "passed" : "failed", yes, no, voters,
+			        voters == 1 ? "" : "s", toss ? " (a tie: the coin said so)" : "");
 			vote_note(g_vote.id, g_vote.state, g_vote.kind, g_vote.caller_name, g_vote.subject, g_vote.reason);
 		}
 	}
@@ -12737,10 +12815,22 @@ static void admin_state_send(int l)
 	chat_queue(l, CHAT_SERVER, CHAT_ADMIN, t);
 }
 
-/* host, each frame: the settings changed (the console, an admin, the next match's limits): every admin gets them */
+/* host, each frame: an admin whose grant ended as it went (mark_gone: it stopped answering or went back to its lobby)
+ * and that came back on the same link hears "off" once it's in again, so its F1 Admin page goes (2026-12-06, f97bbe1:
+ * a dedicated server's admin whose PC stood still 10 s, went back to its lobby and caught up again kept the page 34
+ * minutes, and its next Apply was refused); and when the settings changed (the console, an admin, the next match's
+ * limits), every admin gets them */
 static void admin_frame(void)
 {
-	if (g_mode != NET_HOST || !g_adm_dirty) return;
+	if (g_mode != NET_HOST) return;
+	for (int l = 1; l < NPL; l++)
+		if (g_link[l].used && g_link[l].adm_off && !g_link[l].admin && chat_link(l)) {
+			g_link[l].adm_off = 0;
+			chat_queue(l, CHAT_SERVER, CHAT_ADMIN, "off");
+			chat_queue(l, CHAT_SERVER, CHAT_ALL, "You're no longer an admin on this server: you were gone.");
+			log_msg("net: %s (player %d) is back: told they're no longer an admin", mp_name(l), l + 1);
+		}
+	if (!g_adm_dirty) return;
 	g_adm_dirty = 0;
 	for (int l = 1; l < NPL; l++)
 		if (g_link[l].used && g_link[l].admin) admin_state_send(l);
@@ -12833,7 +12923,10 @@ static void admin_received(const char *text)
 		s = text + 3;
 		for (int i = 0; i < 5; i++)
 			if (!admin_number(&s, &v[i])) return;
-		if (!g_adm_me) log_msg("net: the host made this PC's player an admin (the F1 screen's Admin page)");
+		if (!g_adm_me) {
+			log_msg("net: the host made this PC's player an admin (the F1 screen's Admin page)");
+			g_adm_re = -1;   /* (an answer of an earlier grant isn't this one's: 2026-12-06, the new page showed a refusal) */
+		}
 		memset(&g_adm_rx, 0, sizeof g_adm_rx);
 		str_cpy(g_adm_rx.name, sizeof g_adm_rx.name, g_adm_rx_name);
 		str_cpy(g_adm_rx.motd, sizeof g_adm_rx.motd, g_adm_rx_motd);
@@ -12846,6 +12939,7 @@ static void admin_received(const char *text)
 	} else if (same_text(text, "off")) {
 		if (g_adm_me) log_msg("net: this PC's player is no longer an admin");
 		g_adm_me = 0;
+		g_adm_re = -1;   /* (the Admin page goes: an answer it didn't show goes with it) */
 	} else if (str_ieq_n(text, "re ", 3) && text[3] >= '0' && text[3] <= '3') {
 		g_adm_re = text[3] - '0';
 		str_cpy(g_adm_re_text, sizeof g_adm_re_text, skip_space(text + 4));
@@ -13021,6 +13115,7 @@ const char *net_server_admin(int l, int on)
 		return out;
 	}
 	g_link[l].admin = 1;
+	g_link[l].adm_off = 0;   /* (its "on" below says it all) */
 	g_link[l].adm_pend = 0;
 	log_msg("net: the console: %s (player %d) is an admin", mp_name(l), l + 1);
 	admin_state_send(l);
@@ -13904,11 +13999,12 @@ void net_main_menu(void)
 #define IAT_ExitProcess    0x52914c
 static void (WINAPI *g_exit_process)(u32);
 
+static int g_bye_said;   /* goodbye_now said it: net_exit doesn't again */
+
 static void goodbye_now(const char *why)
 {
-	static int said;
-	if (said || g_sock == INVALID_SOCKET) return;
-	said = 1;
+	if (g_bye_said || g_sock == INVALID_SOCKET) return;
+	g_bye_said = 1;
 	log_msg("net: %s: goodbye now", why);
 	lobby_goodbye();
 	if (g_state != S_LOBBY && !g_quiet_end && (g_state == S_RUN || g_state == S_CATCHUP || (g_state == S_OVER && !g_over_lost))) send_bye();
@@ -13937,7 +14033,9 @@ void net_window_closing(void) { goodbye_now("Windows is logging off"); }
 
 void net_exit(void)
 {
-	lobby_goodbye();
+	/* (once: after goodbye_now's, the BYE went out again here, "goodbye to 1 player(s)" twice, 2026-12-06 a0f93a6) */
+	if (!g_bye_said) lobby_goodbye();
+	else g_quiet_end = 1;
 	session_end("game closed");
 	upnp_stop();
 	net_query_close();

@@ -34,7 +34,9 @@ FPS_DAODAN_LINES = [
     re.compile(r"^flare depth: unexpected code at 0x[0-9a-f]+, left alone"),
 ]
 AE_LINE = re.compile(r"^character limits: \d+ characters, all active")
-NET_LINE = re.compile(r"^net: Arklite source [0-9a-f]{8}, Daodan ([0-9a-f]{8}), its settings ([0-9a-f]{8})")
+# (from 1ebcb8d, 2026-12: "net: Arklite source 961a61b8 (game code 3c453e49, client side c2d8f12b), Daodan ...": the
+# brackets kept this from matching, and every log since read as "no Daodan fingerprint")
+NET_LINE = re.compile(r"^net: Arklite source [0-9a-f]{8}(?: \([^)]*\))?, Daodan ([0-9a-f]{8}), its settings ([0-9a-f]{8})")
 
 
 def check(path):

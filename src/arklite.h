@@ -1004,6 +1004,7 @@ u32  players_spectate_word(void);             /* net.c make_input: PLAYERS_SPECT
 int  players_spectating(int who);             /* tick state: slot who watches */
 u32  players_spectators(void);                /* a bit per slot */
 int  players_hidden(u8 *c);                   /* not drawn: a watching host's parked Konoko */
+int  players_parked(const u8 *c);             /* tick state: c is a watching host's parked Konoko (dead in place) */
 void players_set_dedicated(int on);           /* net.c: the host is a dedicated server: one more player, from Konoko's placement */
 void char_menu_install(void);
 void char_menu_level0_changed(void);   /* class numbers changed: the roster is resolved again */

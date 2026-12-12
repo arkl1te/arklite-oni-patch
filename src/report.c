@@ -72,6 +72,8 @@ static char g_sent_session[40];
 typedef struct {
 	u32 reason, slot, tick;
 	char session[40];
+	char version[32];   /* the build that made the files: a crash's run, not always this one (send_pending) */
+	u32 src;            /* its source hash */
 	int nfiles;
 	char files[MAX_FILES][MAX_PATH];
 } Job;
@@ -329,8 +331,8 @@ static u32 WINAPI report_thread(void *arg)
 		goto done;
 	}
 	memset(body, 0, 0x60);
-	str_cpy((char *)body, 32, ARKLITE_VERSION);
-	u32 head[4] = { ARKLITE_SRC_HASH, j->reason, j->slot, j->tick };
+	str_cpy((char *)body, 32, j->version);
+	u32 head[4] = { j->src, j->reason, j->slot, j->tick };
 	memcpy(body + 32, head, 16);
 	str_cpy((char *)body + 48, 40, j->session);
 	len = 32 + 16 + 40 + 4;
@@ -443,6 +445,8 @@ static Job *job_new(u32 reason)
 	j = VirtualAlloc(0, sizeof *j, 0x3000, 4);
 	if (!j) return 0;
 	j->reason = reason;
+	str_cpy(j->version, sizeof j->version, ARKLITE_VERSION);
+	j->src = ARKLITE_SRC_HASH;
 	return j;
 }
 
@@ -525,20 +529,23 @@ int report_net_sent(u32 reason, const char *session)
 /* crash_log.c's fault handler: this log is sent at the next start (no threads or sockets now) */
 void report_crash(void)
 {
-	char line[MAX_PATH + 64];
+	char line[MAX_PATH + 160];
 	u32 w;
 	HANDLE f;
 	if (!g_on) return;
 	f = CreateFileA(PENDING, 0x40000000, 0, 0, 2 /* CREATE_ALWAYS */, 0x80, 0);
 	if (f == INVALID_HANDLE_VALUE) return;
-	fmt(line, "%s\r\n%s\r\n%d\r\n%u\r\n", log_path(), net_session_id(), net_local_slot(), crash_game_tick());   /* (the tick: from 2026-12-05) */
+	/* (the tick: from 2026-12-05; this build's version and source: the next start may be another build's, which sent the
+	 * report under its own: a tester's a0f93a6 crash came in as f97bbe1's, 2026-12-07) */
+	fmt(line, "%s\r\n%s\r\n%d\r\n%u\r\n%s\r\n%08x\r\n", log_path(), net_session_id(), net_local_slot(), crash_game_tick(),
+	    ARKLITE_VERSION, (u32)ARKLITE_SRC_HASH);
 	WriteFile(f, line, str_len(line), &w, 0);
 	CloseHandle(f);
 }
 
 static void send_pending(void)
 {
-	char text[MAX_PATH + 64], *lines[4] = { 0 };
+	char text[MAX_PATH + 160], *lines[6] = { 0 };
 	u32 got = 0, k = 0;
 	HANDLE f = CreateFileA(PENDING, 0x80000000, 1, 0, 3, 0x80, 0);
 	Job *j;
@@ -548,7 +555,7 @@ static void send_pending(void)
 	DeleteFileA(PENDING);
 	text[got] = 0;
 	lines[k++] = text;
-	for (char *c = text; *c && k < 4; c++)
+	for (char *c = text; *c && k < 6; c++)
 		if (*c == '\n') { *c = 0; if (c > text && c[-1] == '\r') c[-1] = 0; lines[k++] = c + 1; }
 	if (k < 3 || !(j = job_new(REPORT_CRASH))) return;
 	for (char *c = lines[2]; *c; c++) if (*c == '\r' || *c == '\n') *c = 0;
@@ -559,6 +566,19 @@ static void send_pending(void)
 	}
 	if (k > 3)   /* the game's tick at the crash (a pending file from before 2026-12-05 has none) */
 		for (const char *c = lines[3]; digit(*c); c++) j->tick = j->tick * 10 + (u32)(*c - '0');
+	if (k > 5) {   /* the crashed run's build (from 2026-12-12; before: this one's, as it was) */
+		u32 src = 0, nd = 0;
+		for (char *c = lines[4]; *c; c++) if (*c == '\r' || *c == '\n') *c = 0;
+		for (const char *c = lines[5]; nd < 8; c++, nd++) {
+			u32 d = digit(*c) ? (u32)(*c - '0') : (*c >= 'a' && *c <= 'f') ? (u32)(*c - 'a' + 10) : 16;
+			if (d == 16) break;
+			src = src << 4 | d;
+		}
+		if (lines[4][0] && nd == 8) {
+			str_cpy(j->version, sizeof j->version, lines[4]);
+			j->src = src;
+		}
+	}
 	str_cpy(j->session, sizeof j->session, lines[1]);
 	job_add(j, lines[0]);
 	{
@@ -566,7 +586,10 @@ static void send_pending(void)
 		sysinfo_path_for_log(lines[0], prof, sizeof prof);
 		job_add(j, prof);
 	}
-	log_msg("report: the last run crashed: sending its log (%s)", lines[0]);
+	if (j->src != ARKLITE_SRC_HASH || !str_ieq_n(j->version, ARKLITE_VERSION, sizeof j->version))
+		log_msg("report: the last run crashed: sending its log (%s), made by Arklite %s (source %08x)", lines[0], j->version, j->src);
+	else
+		log_msg("report: the last run crashed: sending its log (%s)", lines[0]);
 	job_go(j);
 }
 

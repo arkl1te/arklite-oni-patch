@@ -376,7 +376,15 @@ static void dump_os(void)
 			reg_str(HKLM, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "ReleaseId", b, sizeof b);
 		reg_str(HKLM, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber", c, sizeof c);
 		reg_str(HKLM, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "UBR", d, sizeof d);
-		LINE("windows: %s %s, build %s.%s", a, b, c, d);
+		{   /* Windows 11 keeps ProductName "Windows 10 ...": its builds are 22000 and up ("Windows 10 Home 25H2, build
+			 * 26200", 2026-12-06 f97bbe1) */
+			u32 build = 0;
+			for (const char *s = c; *s >= '0' && *s <= '9'; s++) build = build * 10 + (u32)(*s - '0');
+			if (build >= 22000 && str_ieq_n(a, "Windows 10", 10)) a[9] = '1';
+		}
+		/* (Wine has no DisplayVersion or ReleaseId, and as Windows 7 no UBR: "Microsoft Windows 10 , build 19045.5796",
+		 * 2026-12-06 507344f*, and "Microsoft Windows 7 , build 7601.", 2026-11-21 v0.6.0) */
+		LINE("windows: %s%s%s, build %s%s%s", a, b[0] ? " " : "", b, c, d[0] ? "." : "", d);
 	}
 	memset(&v, 0, sizeof v);
 	v.size = sizeof v;
@@ -475,8 +483,10 @@ static void oni_dir(char *dir)
 static void dump_files(void)
 {
 	char dir[MAX_PATH], path[MAX_PATH + 64], hex[40];
-	static const char *const names[] = { "Oni.exe", "binkw32.dll", "bink_orig.dll", "realbink.dll", "Arklite.dll", "xinput1_3.dll",
-	                                     "opengl32.dll", "dinput8.dll", "dsound.dll", "d3d9.dll", "dxgi.dll", "winmm.dll" };
+	/* (Oni-4GB.exe: the installers make it; without it the 4GB popup never asks, and a 2 GB Oni under Wine started with
+	 * 487 MB free and was at 6 MB by a warm-up's start, 2026-12-06 a0f93a6) */
+	static const char *const names[] = { "Oni.exe", "Oni-4GB.exe", "binkw32.dll", "bink_orig.dll", "realbink.dll", "Arklite.dll",
+	                                     "xinput1_3.dll", "opengl32.dll", "dinput8.dll", "dsound.dll", "d3d9.dll", "dxgi.dll", "winmm.dll" };
 	u32 size;
 	oni_dir(dir);
 	section("oni files (beside Oni.exe)");

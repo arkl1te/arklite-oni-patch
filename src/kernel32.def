@@ -55,6 +55,8 @@ EXPORTS
   ResumeThread@4
   GetThreadContext@8
   GetLocalTime@4
+  SystemTimeToFileTime@8
+  FileTimeToSystemTime@8
   TerminateProcess@8
   AllocConsole@0
   SetStdHandle@8

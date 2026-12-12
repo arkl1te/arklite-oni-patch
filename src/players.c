@@ -1185,8 +1185,11 @@ static u32 ONI_FC spawn_players(u32 type, void *callback, u32 param)
 		memcpy(OBJ_POS(obj), pos, sizeof pos);
 		OBJ_FACING(obj) = facing;
 		g_taken[g_ntaken++] = (const float *)OBJ_POS(g_spawn[point]);
-		log_msg("players: multiplayer map, %d spawn points, %d players; Konoko at spawn point %d", g_nspawn,
-		        g_count < (u32)g_nspawn ? g_count : (u32)g_nspawn, point);
+		{
+			u32 n = g_count < (u32)g_nspawn ? g_count : (u32)g_nspawn;
+			log_msg("players: multiplayer map, %d spawn points, %u player%s; Konoko at spawn point %d", g_nspawn, n,
+			        n == 1 ? "" : "s", point);
+		}
 	} else {
 		r = OBJrEnumerate(type, callback, param);
 	}
@@ -1440,7 +1443,8 @@ u32  players_spectate_word(void) { return g_spect_want ? PLAYERS_SPECTATE_FLAG :
 int  players_spectating(int who) { return who >= 0 && who < PL && (g_spect >> who & 1); }
 u32  players_spectators(void) { return g_spect; }
 
-int players_hidden(u8 *c) { return ((g_spect & 1) && c && c == player_char(0)) || mutators_body_gone(c); }
+int players_parked(const u8 *c) { return (g_spect & 1) && c && c == player_char(0); }
+int players_hidden(u8 *c) { return players_parked(c) || mutators_body_gone(c); }
 
 /* No Weapons (mutators.c): the spawn placements' weapons (CHAR OSD weapon_class_name, object
  * +0x90) blanked for the level, so no player spawns with one, and put back at its end. With them

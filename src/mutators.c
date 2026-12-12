@@ -177,6 +177,9 @@ void *memcpy(void *, const void *, unsigned);
 #define PLASMA_DELAY            55
 #define BOMB_PARTICLE           "mad_e01"
 #define SCORCH_DECAL            "d_SCORCH"
+#define SCORCH_TEXTURE          "SCORCH"   /* its texture: in levels 4, 6, 8 and 10, not in level0 */
+#define TAG_TXMP                0x54584d50
+#define TAG_TXAN                0x5458414e
 #define SCORCH_SCALE            12.0f      /* the decal's size against the class's 1 */
 #define CLASSES_MAX             1024
 
@@ -691,6 +694,15 @@ void mutators_level(void)
 	memset(g_reloads, 0, sizeof g_reloads);   /* (every level: the last one's characters are gone) */
 	g_bomb_class = P3rGetParticleClass(BOMB_PARTICLE);
 	g_scorch = P3rGetParticleClass(SCORCH_DECAL);
+	if (g_scorch) {   /* (a decal without its texture is Oni's NOT FOUND square: "Am I the only one seeing the NOT FOUND squares?"
+	                   * where characters blew up, on a map of its own files alone; 2026-12-06 a0f93a6, Dragons' Arena Beta) */
+		void *t = 0;
+		if ((TMrInstance_GetDataPtr(TAG_TXMP, SCORCH_TEXTURE, &t) || !t) && (TMrInstance_GetDataPtr(TAG_TXAN, SCORCH_TEXTURE, &t) || !t)) {
+			g_scorch = 0;
+			if (multiplayer_map() && net_mutator(NET_MUT_BOMBS))
+				log_msg("mutators: no scorches where bombs go off: this map doesn't load their texture (%s)", SCORCH_TEXTURE);
+		}
+	}
 	if (!multiplayer_map()) return;
 	if (net_mutator(NET_MUT_NO_WEAPONS)) {
 		int had = players_spawn_weapons(1);
@@ -798,7 +810,10 @@ void mutators_tick(void)
 		int age = bomb_age(c), delay;
 		if (age < 0) continue;
 		delay = ONCC_DELETE_DELAY(CHR_CLASS(c));
-		if (age == delay - 1) {
+		/* (a watching host's parked Konoko died in place with no death particle, players.c "Spectating": no blast, so no
+		 * scorch either; 2026-12-06, f97bbe1: every session of a dedicated server with Bombs For Days left a black scorch
+		 * at Konoko's spawn point 190 ticks in) */
+		if (age == delay - 1 && !players_parked(c)) {
 			scorch(c);
 			log_msg("mutators: %s blew up (tick %u)", (const char *)c + 0x14, GS_TICK(gs));
 		}

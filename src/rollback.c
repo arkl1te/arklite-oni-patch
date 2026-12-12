@@ -972,7 +972,11 @@ static void rb_start(void)
 	hash_regions(g_h0, e->regs, e->nregs);
 	hash_regions(g_h1, e->regs, e->nregs);
 	hash_t0 = GetTickCount() - hash_t0;
-	e->npages = e->overflow = e->order_n = 0;
+	/* (shared and foreign too: flag[] starts over above, so they count this session's pages as "known pages"
+	 * does; they went on from session to session, "874 shared" then "900 shared" with 149 known pages, and the
+	 * same pages logged shared again, 2026-12-06 f97bbe1) */
+	e->npages = e->overflow = e->order_n = e->nshared = e->nforeign_pages = 0;
+	u32 start_shared = 0;
 	{
 		u32 n = 0, logged = 0;
 		for (u32 i = 0; i < g_nregions; i++)
@@ -996,6 +1000,7 @@ static void rb_start(void)
 			}
 		if (n) log_msg("rollback: %d page(s) changed by other threads at the start are known and shared (put back where ticks "
 		               "alone write)", n);
+		start_shared = n;
 	}
 	for (u32 s = 0; s < RB_SLOTS; s++) e->slot_valid[s] = 0;
 	for (u32 c = 0; c < RB_CKPTS; c++) e->ck_valid[c] = 0;
@@ -1017,8 +1022,11 @@ static void rb_start(void)
 	e->active = 1;
 	u32 pages = 0;
 	for (u32 i = 0; i < e->nregs; i++) pages += e->regs[i].size >> PAGE_SHIFT;
+	/* (both kinds: it counted only the foreign ones, "0 pages changed" right after "1 page(s) changed ... known and
+	 * shared", 2026-12-07 a0f93a6) */
 	log_msg("rollback: snapshots on: %d allocations of Oni's runtime, %d candidate regions (%d KB), %d pages changed by "
-	        "other threads at the start (hashed in %u ms)", e->noni, e->nregs, pages * 4, e->nforeign_pages, hash_t0);
+	        "other threads at the start (%d shared, %d foreign; hashed in %u ms)", e->noni, e->nregs, pages * 4,
+	        start_shared + e->nforeign_pages, start_shared, e->nforeign_pages, hash_t0);
 }
 
 /* A candidate page the system says is shut (no access, read-only, execute or execute-read), or 0 */
