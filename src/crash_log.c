@@ -36,6 +36,75 @@ static void log_stack(u32 esp)
 	}
 }
 
+/* A stack overflow's whole stack (c00000fd). 2026-12-06, the test build a0f93a6: a Windows host on the F1 screen
+ * overflowed in its GL driver, and the 40 values above esp were one window's text drawing, 23 KB of the 1 MB stack:
+ * what had filled the rest wasn't in the log (2026-11-14's, with less on top, showed Oni's window drawing 0x476400
+ * recursing). Every value from esp to the stack's base that points into Oni.exe, Daodan or Arklite is counted: the
+ * most frequent are logged with their counts (a recursion is a few return addresses thousands of times), then the 16
+ * after the most frequent one's outermost place (what the recursion grew from), then the 8 nearest the base. Static
+ * tables: an overflow leaves the handler a few KB of stack. */
+#define OVF_SLOTS 1024   /* (a power of 2) */
+static struct { u32 a, n; } g_ovf[OVF_SLOTS];
+
+static void log_stack_whole(u32 esp)
+{
+	u32 top, total = 0, distinct = 0;
+	const u32 *nearest[16];
+	int nn = 0;
+	__asm__ volatile("movl %%fs:4, %0" : "=r"(top));   /* TEB StackBase */
+	if (top <= esp) return;
+	for (const u32 *p = (const u32 *)(esp & ~3u); (u32)p < top; p++) {
+		u32 v = *p, h;
+		if (!module_of(v)) continue;
+		total++;
+		h = (v * 2654435761u) >> 22;   /* (10 bits) */
+		for (u32 k = 0; k < OVF_SLOTS; k++, h = (h + 1) & (OVF_SLOTS - 1)) {
+			if (!g_ovf[h].a) g_ovf[h].a = v, distinct++;
+			if (g_ovf[h].a == v) {
+				g_ovf[h].n++;
+				break;
+			}
+		}
+	}
+	log_msg("  the whole stack: %u KB from esp to its base, %u values point into Oni.exe, Daodan or Arklite (%u different); "
+	        "the most frequent:", (top - esp) / 1024, total, distinct);
+	u32 first = 0;
+	for (int r = 0; r < 12; r++) {
+		u32 best = 0, bi = 0;
+		for (u32 i = 0; i < OVF_SLOTS; i++)
+			if (g_ovf[i].n > best) best = g_ovf[i].n, bi = i;
+		if (!best) break;
+		const Module *m = module_of(g_ovf[bi].a);
+		log_msg("    %s+%x (%08x): %u times", m->name, g_ovf[bi].a - m->base, g_ovf[bi].a, best);
+		if (!r) first = g_ovf[bi].a;
+		g_ovf[bi].n = 0;
+	}
+	/* what the recursion grew from: the values above the most frequent one's outermost place */
+	const u32 *outer = 0;
+	for (const u32 *p = (const u32 *)(top - 4); (u32)p >= esp && first; p--)
+		if (*p == first) {
+			outer = p;
+			break;
+		}
+	if (outer) {
+		log_msg("  above its outermost place ([base-%05x]):", top - (u32)outer);
+		for (const u32 *p = outer + 1; (u32)p < top && nn < 16; p++) {
+			const Module *m = module_of(*p);
+			if (!m) continue;
+			log_msg("  [base-%05x] %s+%x (%08x)", top - (u32)p, m->name, *p - m->base, *p);
+			nn++;
+		}
+	}
+	nn = 0;
+	for (const u32 *p = (const u32 *)(top - 4); (u32)p >= esp && nn < 8; p--)
+		if (module_of(*p)) nearest[nn++] = p;
+	if (nn) log_msg("  nearest the stack's base:");
+	for (int i = nn - 1; i >= 0; i--) {
+		const Module *m = module_of(*nearest[i]);
+		log_msg("  [base-%05x] %s+%x (%08x)", top - (u32)nearest[i], m->name, *nearest[i] - m->base, *nearest[i]);
+	}
+}
+
 /* A fault outside those three: which module it's in, from the loader's list (read without its
  * lock, which the crash may hold), else what the memory is. 2026-11-21, a Linux player's crash
  * at 7bcda6b0 logged "?+0": none of Wine's DLLs had that address at its preferred base. Every
@@ -132,6 +201,10 @@ static long WINAPI fault_handler(u32 **info)
 		for (int i = 0; i < 6; i++) heap_check_fault(names[i], R(offs[i]));
 	}
 	log_stack(R(0xc4));
+	if (code == 0xc00000fdu) {   /* STATUS_STACK_OVERFLOW: once */
+		static int whole;
+		if (!whole++) log_stack_whole(R(0xc4));
+	}
 	if (g_faults == 1) {
 		log_msg("  game tick %u, session %s, this PC's slot %d", crash_game_tick(), net_session_id(), net_local_slot());
 		memory_log("at the fault");

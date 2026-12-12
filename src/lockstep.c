@@ -1266,19 +1266,20 @@ static u32 g_quality_mask;   /* network games: definition flags2 bits this PC's 
  * PCs' effects seeds apart from tick 811, every character equal). A particle's reference (header +0x2c, what
  * emitters, links and attractors keep of it) packs: bit 31 valid, bits 24-30 its memory block, bits 14-23 its place
  * in the block / 64, bits 4-13 its class number, bits 0-3 a count of the slot's uses. Ten bits of class: 1024
- * classes, but the class table holds 2048 (0x65c520), AE's level0 alone fills 1024, and a level's own class is
- * number 1024 or more. Making a particle ORs the class number in (P3rNewParticleStorage; P3rFindFreeParticle,
- * the reuse of a freed slot, clears bits 4-13 first; both inside P3rCreateParticle, 0x455e40), so a class past
- * 1023 sets bit 14: the place's lowest bit. A slot at an even place then names the slot after it, and keeps doing
- * so for every particle made in it later, of any class: the reference never matches the particle, so every link
- * to it reads as broken. A Distance emitter (the dust a moving body raises, h2h_dust_e01: one more h2h_dust_p01
- * once the last is 1 unit away, 0x45d0f2's test of the reference) whose last particle sits in such a slot stops
- * emitting. Which slots a level's own class (rain, here: 623 drops) went through is each PC's: its particles
- * only look, so their lives come from this PC's stream and what it draws. The same dust, emitted in different
- * ticks on two PCs, drew differently from the tick's stream.
+ * classes, but the class table holds 2048 (0x65c520): level0 holds as many as its AE packages bring (1024 in that
+ * lab, 928 and 1045 on two installs on 2026-12-12), and a level's own classes come after them. Making a particle ORs
+ * the class number in (P3rNewParticleStorage; P3rFindFreeParticle, the reuse of a freed slot, clears bits 4-13 first;
+ * both inside P3rCreateParticle, 0x455e40), so a class past 1023 sets bit 14: the place's lowest bit. A slot at an
+ * even place then names the slot after it, and keeps doing so for every particle made in it later, of any class: the
+ * reference never matches the particle, so every link to it reads as broken. A Distance emitter (the dust a moving
+ * body raises, h2h_dust_e01: one more h2h_dust_p01 once the last is 1 unit away, 0x45d0f2's test of the reference)
+ * whose last particle sits in such a slot stops emitting. Which slots a level's own class (rain, here: 623 drops)
+ * went through is each PC's: its particles only look, so their lives come from this PC's stream and what it draws.
+ * The same dust, emitted in different ticks on two PCs, drew differently from the tick's stream.
  * Every particle made gets its place written back into its reference: the slot's address is known. A reference to
- * a particle of a class past 1023 still names the class 1024 below it (Oni has no room for more); what reads it
- * does the same on every PC. weapon_check.c names such classes at every level load. */
+ * a particle of a class past 1023 still names the class 1024 below it (Oni has no room for more), but what follows
+ * one reads the particle's own class (particle_table.c ref_class_install). weapon_check.c names such classes at
+ * every level load. */
 #define P3gMemoryBlocks       ((u8 **)0x659b0c)   /* P3gMemory.block[]: a reference's block (bits 24-30) */
 
 static u32 g_ref_made, g_ref_high, g_ref_fixed;   /* this level's particles: all, of classes past 1023, references put right */

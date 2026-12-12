@@ -158,6 +158,58 @@ static void ONI_FC delete_particle(u8 *cls, u8 *particle)
 	P3rDeleteParticle(cls, particle);
 }
 
+/* A link to a particle of a class past 1023 reads its own class (two crashes of 2026-12-07, test builds a0f93a6 and
+ * f97bbe1, single player, a level0 with 1070 classes: 0x4339ea, read 0x18; also x-crash 204 of 2026-12-01). A particle's
+ * reference has 10 bits of class (lockstep.c "Particle references past 1024 classes"), and the 9 places that follow
+ * one unpack it with `shr eax, 4; and eax, 0x3ff`, so class 1054's particle is read with class 30's layout. In the
+ * crash, the Distance emitter's test (0x45d0bf; OniFoxed P3iCheckEmitter) found class 30's dynamic matrix slot
+ * in the last emitted particle, read the 0 there as the matrix and multiplied by it (ebx 0x65d6f0 = class 30). Players'
+ * games held 1045 to 1106 classes. But the particle knows its class: Oni writes its number, 16 bits, at its start
+ * (0x455ea7). Each `and` becomes a call that gives that number when the particle at the reference's place is the one
+ * referenced (its own reference matches) and its low 10 bits are the reference's; otherwise the 10 bits, as before.
+ * EAX still holds the reference past its 4 bits of salt there. The contrail's check at 0x462522 ("contrail-link
+ * points to a different class") stops failing for such classes too. The same level0 on every PC: the same results. */
+#define P3gMemoryBlocks     ((u8 **)0x659b0c)
+static const u32 g_ref_class_sites[] = { 0x453611, 0x45ac1d, 0x45d0c4, 0x462510, 0x462f3f, 0x46362b, 0x4653f1, 0x4654b9,
+	0x4674dc };
+
+u32 particle_table_ref_class(u32 ref4)   /* ref4: the reference >> 4 */
+{
+	u32 cls = ref4 & 0x3ff, own;
+	u8 *p = P3gMemoryBlocks[(ref4 >> 20) & 0x7f];
+
+	if (!p) return cls;
+	p += (ref4 >> 4) & 0xffc0;
+	if (*(u32 *)(p + 0x2c) >> 4 != ref4) return cls;
+	own = *(u16 *)p;
+	return (own & 0x3ff) == cls && own < P3gClassCount ? own : cls;
+}
+
+__attribute__((naked)) static void ref_class_eax(void)   /* in place of `and eax, 0x3ff`: only EAX changes */
+{
+	__asm__ volatile("pushl %ecx\n\tpushl %edx\n\tpushl %eax\n\tcall _particle_table_ref_class\n\taddl $4, %esp\n\t"
+	                 "popl %edx\n\tpopl %ecx\n\tret");
+}
+
+static void ref_class_install(void)
+{
+	static const u8 expected[8] = { 0xc1, 0xe8, 0x04, 0x25, 0xff, 0x03, 0x00, 0x00 };   /* shr eax, 4; and eax, 0x3ff */
+	const u32 n = sizeof g_ref_class_sites / sizeof g_ref_class_sites[0];
+
+	for (u32 i = 0; i < n; i++)   /* all or none: one place left would read another class than the rest */
+		if (!code_matches(g_ref_class_sites[i] - 3, expected, sizeof expected)) {
+			log_msg("particles: unexpected code at 0x%x: links past class 1023 left as Oni reads them", g_ref_class_sites[i]);
+			return;
+		}
+	for (u32 i = 0; i < n; i++) {
+		u8 call[5] = { 0xe8 };
+		u32 rel = (u32)ref_class_eax - (g_ref_class_sites[i] + 5);
+		memcpy(call + 1, &rel, 4);
+		patch_write(g_ref_class_sites[i], call, 5);
+	}
+	log_msg("particles: a link to a particle reads the particle's own class, past 1023 too (%u of %u places)", n, n);
+}
+
 static void death_loop_install(void)
 {
 	u32 n = 0, total = sizeof g_delete_calls / sizeof g_delete_calls[0];
@@ -169,6 +221,7 @@ static void death_loop_install(void)
 void particle_table_install(void)
 {
 	death_loop_install();
+	ref_class_install();
 	/* mov ecx, [esp+30h]; add esp, 10h; shl ecx, 2 */
 	static const u8 expected[10] = { 0x8b, 0x4c, 0x24, 0x30, 0x83, 0xc4, 0x10, 0xc1, 0xe1, 0x02 };
 	/* add esp, 10h; mov ecx, P3cMaxClasses * 4; nop; nop */

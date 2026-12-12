@@ -68,16 +68,18 @@ static void character_check_level(void)
 	if (bad > MAX_NAMED) log_msg("characters: %u more character classes without animations", bad - MAX_NAMED);
 }
 
-/* A particle's reference has 10 bits for its class (lockstep.c "Particle references past 1024 classes"); AE's
- * level0 has exactly 1024 classes, so a level's or a package's own are past them */
+/* A particle's reference has 10 bits for its class (lockstep.c "Particle references past 1024 classes"): 1024
+ * classes. A game holds level0's, as many as its AE packages bring (928 on one install, 1045 on another, 2026-12-12),
+ * then the level's own; players' games held up to 1106. The ones past the first 1024 are counted here, the first of
+ * them named; links to their particles read the particle's own class (particle_table.c ref_class_install). */
 static void particle_class_check(void)
 {
 	u32 count = P3gClassCount;
 
 	if (count <= P3cRefClasses) return;
-	log_msg("particles: %u classes, %u past the %u a particle's reference can name (%.60s%s): Oni reads a link to such a particle as the class %u below it",
+	log_msg("particles: %u classes, %u past the %u a particle's reference can name (%.60s%s)",
 	        count, count - P3cRefClasses, P3cRefClasses, (const char *)(P3cClasses + P3cRefClasses * P3cClassSize),
-	        count > P3cRefClasses + 1 ? ", ..." : "", P3cRefClasses);
+	        count > P3cRefClasses + 1 ? ", ..." : "");
 }
 
 void weapon_check_level(void)
